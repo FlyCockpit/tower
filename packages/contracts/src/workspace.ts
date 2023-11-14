@@ -537,6 +537,12 @@ export interface MeetingRoomView {
   waitingRoomEnabled: boolean;
   allowGuests: boolean;
   recordingEnabled: boolean;
+  /**
+   * Whether AI transcription is enabled for the room. Carried on the view so a
+   * joiner can seed the "AI transcription is active" consent notice before any
+   * live `meeting.moderated` event arrives.
+   */
+  transcriptionEnabled?: boolean;
   locked?: boolean;
   hasPasscode?: boolean;
   joinUrl: string;

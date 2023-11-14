@@ -1,4 +1,4 @@
-import type { ChatMessageView, MeetingRoomView } from "@tower/contracts";
+import type { MeetingRoomView } from "@tower/contracts";
 import {
   GUEST_MEETING_MACHINE,
   type GuestMeetingEvent,
@@ -11,32 +11,29 @@ import {
   Clock,
   FileText,
   Lock,
-  MessageSquare,
   Mic,
   MicOff,
-  MonitorUp,
   Moon,
   PhoneOff,
   Radio,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Sun,
   UserCheck,
   Video,
   VideoOff,
-  Volume2,
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
-  isConcreteMediaDeviceId,
-  isRealtimeKitAuthToken,
-  TrackAudio,
-  TrackVideo,
-  useRealtimeMeeting,
-} from "../hooks/useRealtimeMeeting.ts";
-import { type MeetingChatChannelSummary, MeetingChatPanel } from "./MeetingChatPanel.tsx";
+  type MeetingViewerKind,
+  resolveMeetingViewerKind,
+  resolveSignedInMeetingPhase,
+  shouldRenderGuestTheater,
+} from "../../lib/meeting-session-state.ts";
+import { useMeetingRoomSession } from "../hooks/useMeetingRoomSession.ts";
+import { useMeetingTheaterPreview } from "../hooks/useMeetingTheaterPreview.ts";
+import { MeetingRoomTheaterSession } from "./MeetingRoomTheaterSession.tsx";
 
 interface DeviceOption {
   deviceId: string;
@@ -78,6 +75,14 @@ export interface GuestMeetingViewProps {
   meetingId: string;
   appName?: string;
   initialRoom?: GuestMeetingRoomState;
+  /**
+   * SSR/test seam mirroring `initialRoom`: skips the `/api/v1/auth/me` probe so
+   * a caller (or a static render) can pin the viewer kind. Production always
+   * lets the probe decide.
+   */
+  initialViewerKind?: MeetingViewerKind;
+  /** SSR/test seam: start on a specific guest screen. */
+  initialMeetingState?: GuestMeetingState;
 }
 
 const DEFAULT_AUDIO_INPUTS: DeviceOption[] = [
@@ -103,6 +108,8 @@ function getInitials(name: string): string {
 const GUEST_TOKEN_STORAGE_PREFIX = "tower-guest-token:";
 const LOBBY_POLL_INTERVAL_MS = 4_000;
 const ROOM_METADATA_POLL_INTERVAL_MS = 10_000;
+/** Re-probe `/token` while a signed-in joiner waits in the lobby. */
+const SIGNED_IN_LOBBY_POLL_INTERVAL_MS = 4_000;
 
 function readStoredGuestToken(roomId: string): string | null {
   if (typeof window === "undefined" || !roomId) return null;
@@ -149,6 +156,8 @@ export function GuestMeetingView({
   meetingId,
   appName = "Cockpit Tower",
   initialRoom,
+  initialViewerKind,
+  initialMeetingState,
 }: GuestMeetingViewProps) {
   const [dark, setDark] = useState(false);
   const [room, setRoom] = useState<GuestMeetingRoomState>(
@@ -167,7 +176,8 @@ export function GuestMeetingView({
       },
   );
 
-  const initialMachineState = resolveInitialMachineState(meetingId, initialRoom);
+  const initialMachineState =
+    initialMeetingState ?? resolveInitialMachineState(meetingId, initialRoom);
   const [meetingState, setMeetingState] = useState<GuestMeetingState>(initialMachineState);
   const meetingStateRef = useRef<GuestMeetingState>(initialMachineState);
 
@@ -182,18 +192,6 @@ export function GuestMeetingView({
   const [selectedMic, setSelectedMic] = useState("default-mic");
   const [selectedCam, setSelectedCam] = useState("default-cam");
   const [selectedSpeaker, setSelectedSpeaker] = useState("default-speaker");
-  const [inCallDevicesOpen, setInCallDevicesOpen] = useState(false);
-  const [inCallChatOpen, setInCallChatOpen] = useState(false);
-  const inCallChatOpenRef = useRef(inCallChatOpen);
-  inCallChatOpenRef.current = inCallChatOpen;
-  const [chatMessages, setChatMessages] = useState<ChatMessageView[]>([]);
-  const [chatChannel, setChatChannel] = useState<MeetingChatChannelSummary | null>(null);
-  const [chatLoading, setChatLoading] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
-  const [chatSending, setChatSending] = useState(false);
-  const [chatUnreadCount, setChatUnreadCount] = useState(0);
-  const seenChatMessageIdsRef = useRef<Set<string>>(new Set());
-
   const [nameError, setNameError] = useState<string | null>(null);
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -203,13 +201,28 @@ export function GuestMeetingView({
   const [mediaConfigured, setMediaConfigured] = useState<boolean | undefined>(undefined);
   const [selfParticipantId, setSelfParticipantId] = useState<string | null>(null);
 
-  // Honest local camera preview + preview screen share state for admitted_preview
-  const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const previewScreenStreamRef = useRef<MediaStream | null>(null);
-  const [previewScreenTrack, setPreviewScreenTrack] = useState<MediaStreamTrack | null>(null);
-  const [previewScreenError, setPreviewScreenError] = useState<string | null>(null);
-  const [localCameraActive, setLocalCameraActive] = useState(false);
+  // Honest local camera preview + preview screen share state for the preview
+  // fallback (RealtimeKit not configured) — handed to the shared theater by
+  // `useMeetingTheaterPreview`, the same hook the workspace host uses.
   const [reloadNonce, setReloadNonce] = useState(0);
+
+  // ---- Signed-in detection (canonical `/meet/<id>` opened in a new tab) ----
+  // `null` while the probe is in flight. A 200 from `GET /api/v1/auth/me`
+  // switches the page to the signed-in room (the server enforces lock / passcode
+  // / waiting room on `/token`); anything else keeps today's guest flow.
+  const [viewerKind, setViewerKind] = useState<MeetingViewerKind | null>(initialViewerKind ?? null);
+  const [signedInUser, setSignedInUser] = useState<{ id: string; displayName: string } | null>(
+    null,
+  );
+  const [signedInName, setSignedInName] = useState("");
+  const [signedInPasscode, setSignedInPasscode] = useState("");
+  const [signedInNameCommitted, setSignedInNameCommitted] = useState<string | null>(null);
+  const [signedInPasscodeCommitted, setSignedInPasscodeCommitted] = useState<string | null>(null);
+  const [signedInConfirmed, setSignedInConfirmed] = useState(false);
+  /** Latched after an explicit Leave so the room cannot re-open by itself. */
+  const [signedInLeft, setSignedInLeft] = useState(false);
+  const [signedInNotice, setSignedInNotice] = useState<string | null>(null);
+  const [tokenRequestNonce, setTokenRequestNonce] = useState(0);
 
   const dispatchMeeting = useCallback((event: GuestMeetingEvent): GuestMeetingState | null => {
     const result = transition(GUEST_MEETING_MACHINE, meetingStateRef.current, event);
@@ -221,228 +234,156 @@ export function GuestMeetingView({
     return result.to;
   }, []);
 
-  const stopPreviewScreenShare = useCallback(() => {
-    if (previewScreenStreamRef.current) {
-      for (const track of previewScreenStreamRef.current.getTracks()) {
-        track.onended = null;
-        track.stop();
-      }
-      previewScreenStreamRef.current = null;
-    }
-    setPreviewScreenTrack(null);
+  const clearGuestSessionCredentials = useCallback((roomId: string) => {
+    clearStoredGuestToken(roomId);
+    setGuestToken(null);
+    setMediaToken(null);
+    setMediaConfigured(undefined);
+    setSelfParticipantId(null);
   }, []);
 
-  const clearGuestSessionCredentials = useCallback(
-    (roomId: string) => {
-      clearStoredGuestToken(roomId);
-      setGuestToken(null);
-      setMediaToken(null);
-      setMediaConfigured(undefined);
-      setSelfParticipantId(null);
-      stopPreviewScreenShare();
-    },
-    [stopPreviewScreenShare],
-  );
+  const isSignedIn = viewerKind === "signed-in";
+  const isGuestViewer = viewerKind === "guest";
+  const trimmedGuestName = displayName.trim() || "Guest";
+  const guestTheaterVisible = shouldRenderGuestTheater({ viewerKind, meetingState });
 
-  const liveMediaToken =
-    meetingState === "admitted_preview" && isRealtimeKitAuthToken(mediaToken, mediaConfigured)
-      ? mediaToken
-      : null;
-
-  const rtk = useRealtimeMeeting({
-    authToken: liveMediaToken,
-    enabled: Boolean(liveMediaToken),
+  // ---- Guest room session (live theater) ----
+  // `/meet/<id>` owns its own session: the workspace shell is never mounted on
+  // this page, so there is no second RealtimeKit client to conflict with. A
+  // signed-in user who opens `/meet/<id>` in a new tab gets the session below
+  // instead (the workspace path owns its own when reached via pushState).
+  const guestSession = useMeetingRoomSession({
+    roomId: room.id || meetingId || null,
+    enabled: isGuestViewer && meetingState === "admitted_preview",
+    isGuest: true,
+    guestMediaToken: mediaToken,
+    guestToken,
+    guestConfigured: mediaConfigured,
+    participantId: selfParticipantId,
+    displayName: trimmedGuestName,
     initialAudio: !micMuted,
     initialVideo: !camMuted,
     initialCameraDeviceId: selectedCam,
     initialMicrophoneDeviceId: selectedMic,
     initialSpeakerDeviceId: selectedSpeaker,
+    initialRoomFlags: {
+      locked: room.locked,
+      recordingEnabled: room.recordingEnabled,
+      transcriptionEnabled: room.transcriptionEnabled,
+    },
     onKickedOrLeft: (reason) => {
+      clearGuestSessionCredentials(room.id);
       if (reason === "ended") {
-        clearGuestSessionCredentials(room.id);
         setErrorMessage("This meeting was ended by the host.");
         dispatchMeeting("ROOM_ENDED");
       } else if (reason === "kicked") {
-        clearGuestSessionCredentials(room.id);
         setErrorMessage("You were removed from this meeting by the host.");
         dispatchMeeting("DENIED");
       }
     },
   });
 
-  const rtkConnected = rtk.connectionState === "connected";
-  const rtkManagingMedia = Boolean(liveMediaToken && rtk.connectionState !== "error");
-
-  const fetchGuestChatMessages = useCallback(
-    async (silent = false) => {
-      const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
-      if (!activeGuestToken || !room.id) return;
-      if (!silent) {
-        setChatLoading(true);
-        setChatError(null);
-      }
-      try {
-        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/messages`, {
-          headers: {
-            Accept: "application/json",
-            "X-Tower-Guest-Token": activeGuestToken,
-          },
-          cache: "no-store",
-        });
-        if (res.status === 409) {
-          clearGuestSessionCredentials(room.id);
-          setErrorMessage("This meeting has ended.");
-          dispatchMeeting("ROOM_ENDED");
-          return;
-        }
-        const data = (await res.json().catch(() => null)) as {
-          channel?: MeetingChatChannelSummary | null;
-          messages?: ChatMessageView[];
-          error?: string;
-        } | null;
-        if (!res.ok) {
-          if (!silent) {
-            setChatError(data?.error ?? "Unable to load meeting chat.");
-          }
-          return;
-        }
-        const incoming = Array.isArray(data?.messages) ? data.messages : [];
-        const selfAuthorId = selfParticipantId ? `guest:${selfParticipantId}` : null;
-        let newUnread = 0;
-        for (const msg of incoming) {
-          if (!seenChatMessageIdsRef.current.has(msg.id)) {
-            seenChatMessageIdsRef.current.add(msg.id);
-            if (!inCallChatOpenRef.current && msg.authorId !== selfAuthorId) {
-              newUnread += 1;
-            }
-          }
-        }
-        if (newUnread > 0) {
-          setChatUnreadCount((n) => n + newUnread);
-        }
-        setChatChannel(data?.channel ?? null);
-        setChatMessages(incoming);
-        setChatError(null);
-      } catch {
-        if (!silent) {
-          setChatError("Unable to load meeting chat.");
-        }
-      } finally {
-        if (!silent) {
-          setChatLoading(false);
-        }
-      }
+  // ---- Signed-in room session (canonical `/meet/<id>` opened in a new tab) ----
+  // Only POSTs `/api/v1/meetings/:id/token`, which enforces host/cohost/
+  // participant/waiting/locked/passcode server-side via admitMeetingParticipant.
+  const signedInSession = useMeetingRoomSession({
+    roomId: isSignedIn ? meetingId || null : null,
+    enabled: isSignedIn,
+    isGuest: false,
+    displayName: signedInNameCommitted ?? signedInUser?.displayName ?? null,
+    currentUserId: signedInUser?.id ?? null,
+    tokenPasscode: signedInPasscodeCommitted,
+    tokenRequestNonce,
+    // The SDK only connects when a form of pre-join has been accepted: hosts and
+    // co-hosts pass immediately on a live token, everyone else after confirming
+    // (see `resolveSignedInMeetingPhase`).
+    connectRealtime: signedInConfirmed && !signedInLeft,
+    initialAudio: !micMuted,
+    initialVideo: !camMuted,
+    initialCameraDeviceId: selectedCam,
+    initialMicrophoneDeviceId: selectedMic,
+    initialSpeakerDeviceId: selectedSpeaker,
+    initialRoomFlags: {
+      locked: room.locked,
+      recordingEnabled: room.recordingEnabled,
+      transcriptionEnabled: room.transcriptionEnabled,
     },
-    [guestToken, room.id, selfParticipantId, clearGuestSessionCredentials, dispatchMeeting],
-  );
-
-  const handleSendGuestChatMessage = useCallback(
-    async (body: string): Promise<boolean> => {
-      const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
-      if (!activeGuestToken || !room.id) return false;
-      setChatSending(true);
-      setChatError(null);
-      try {
-        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/messages`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            "X-Tower-Guest-Token": activeGuestToken,
-          },
-          body: JSON.stringify({ body }),
-        });
-        if (res.status === 409) {
-          clearGuestSessionCredentials(room.id);
-          setErrorMessage("This meeting has ended.");
-          dispatchMeeting("ROOM_ENDED");
-          return false;
-        }
-        const data = (await res.json().catch(() => null)) as {
-          channel?: MeetingChatChannelSummary | null;
-          message?: ChatMessageView;
-          error?: string;
-        } | null;
-        if (!res.ok) {
-          setChatError(data?.error ?? "Unable to send message.");
-          return false;
-        }
-        if (data?.channel) {
-          setChatChannel(data.channel);
-        }
-        const sent = data?.message;
-        if (sent) {
-          seenChatMessageIdsRef.current.add(sent.id);
-          setChatMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
-        }
-        return true;
-      } catch {
-        setChatError("Unable to send message.");
-        return false;
-      } finally {
-        setChatSending(false);
-      }
+    onKickedOrLeft: (reason) => {
+      setSignedInConfirmed(false);
+      setSignedInLeft(true);
+      setSignedInNotice(
+        reason === "ended"
+          ? "This meeting was ended by the host."
+          : reason === "kicked"
+            ? "You were removed from this meeting by the host."
+            : "The host did not admit you to this meeting.",
+      );
     },
-    [guestToken, room.id, clearGuestSessionCredentials, dispatchMeeting],
-  );
+  });
 
+  const signedInPhase = resolveSignedInMeetingPhase({
+    tokenStatus: signedInSession.tokenState.status,
+    role: signedInSession.tokenState.role ?? null,
+    confirmed: signedInConfirmed,
+  });
+
+  // A signed-in joiner who lands in the lobby is admitted by the host out of
+  // band, so re-probe `/token` gently until the server says admitted. Reaching
+  // the lobby means the identity was already submitted, so mark it confirmed:
+  // admission must open the theater, not the pre-join form again.
   useEffect(() => {
-    if (meetingState !== "admitted_preview") {
-      setInCallDevicesOpen(false);
-      setInCallChatOpen(false);
-      setChatMessages([]);
-      setChatChannel(null);
-      setChatError(null);
-      setChatUnreadCount(0);
-      seenChatMessageIdsRef.current.clear();
-      return;
-    }
-    void fetchGuestChatMessages(false);
+    if (!isSignedIn || signedInSession.tokenState.status !== "waiting") return;
+    setSignedInConfirmed(true);
     if (typeof window === "undefined") return;
     const intervalId = window.setInterval(() => {
-      void fetchGuestChatMessages(true);
-    }, 3_500);
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, [meetingState, fetchGuestChatMessages]);
+      setTokenRequestNonce((n) => n + 1);
+    }, SIGNED_IN_LOBBY_POLL_INTERVAL_MS);
+    return () => window.clearInterval(intervalId);
+  }, [isSignedIn, signedInSession.tokenState.status]);
+
+  // Hosts and co-hosts are instant-join: a live token with a host/cohost role
+  // counts as confirmed, so the room opens without the compact pre-join.
+  useEffect(() => {
+    if (!isSignedIn || signedInLeft) return;
+    const instantJoin =
+      signedInSession.tokenState.status === "live" &&
+      (signedInSession.tokenState.role === "host" || signedInSession.tokenState.role === "cohost");
+    if (instantJoin) setSignedInConfirmed(true);
+  }, [
+    isSignedIn,
+    signedInLeft,
+    signedInSession.tokenState.status,
+    signedInSession.tokenState.role,
+  ]);
+
+  // The theater opens the moment the server admits this viewer AND the identity
+  // was submitted; `signedInLeft` keeps an explicit Leave sticky.
+  const signedInInCall = isSignedIn && !signedInLeft && signedInPhase === "in-call";
+
+  const signedInMediaNotice =
+    signedInSession.rtk.error ??
+    signedInSession.participantsError ??
+    (signedInSession.tokenState.status === "error" ? signedInSession.tokenState.detail : null) ??
+    signedInNotice;
+
+  // The active room session (guest after admission, or signed-in). Device lists
+  // come from whichever session owns the RealtimeKit client.
+  const activeSession = isSignedIn ? signedInSession : guestSession;
+  const activeRtk = activeSession.rtk;
+  const activeRtkConnected = activeRtk.connectionState === "connected";
 
   useEffect(() => {
-    if (!rtkConnected) return;
-    if (rtk.devices.cameras.length > 0) {
-      setVideoInputs(rtk.devices.cameras);
+    if (!activeRtkConnected) return;
+    if (activeRtk.devices.cameras.length > 0) setVideoInputs(activeRtk.devices.cameras);
+    if (activeRtk.devices.microphones.length > 0) setAudioInputs(activeRtk.devices.microphones);
+    if (activeRtk.devices.speakers.length > 0) setAudioOutputs(activeRtk.devices.speakers);
+    if (activeRtk.devices.selectedCameraId) setSelectedCam(activeRtk.devices.selectedCameraId);
+    if (activeRtk.devices.selectedMicrophoneId) {
+      setSelectedMic(activeRtk.devices.selectedMicrophoneId);
     }
-    if (rtk.devices.microphones.length > 0) {
-      setAudioInputs(rtk.devices.microphones);
-    }
-    if (rtk.devices.speakers.length > 0) {
-      setAudioOutputs(rtk.devices.speakers);
-    }
-    if (rtk.devices.selectedCameraId) {
-      setSelectedCam(rtk.devices.selectedCameraId);
-    }
-    if (rtk.devices.selectedMicrophoneId) {
-      setSelectedMic(rtk.devices.selectedMicrophoneId);
-    }
-    if (rtk.devices.selectedSpeakerId) {
-      setSelectedSpeaker(rtk.devices.selectedSpeakerId);
-    }
-  }, [rtkConnected, rtk.devices]);
-
-  const effectiveVideoInputs =
-    rtkConnected && rtk.devices.cameras.length > 0 ? rtk.devices.cameras : videoInputs;
-  const effectiveAudioInputs =
-    rtkConnected && rtk.devices.microphones.length > 0 ? rtk.devices.microphones : audioInputs;
-  const effectiveAudioOutputs =
-    rtkConnected && rtk.devices.speakers.length > 0 ? rtk.devices.speakers : audioOutputs;
-  const effectiveSelectedCam =
-    rtkConnected && rtk.devices.selectedCameraId ? rtk.devices.selectedCameraId : selectedCam;
-  const effectiveSelectedMic =
-    rtkConnected && rtk.devices.selectedMicrophoneId
-      ? rtk.devices.selectedMicrophoneId
-      : selectedMic;
-  const effectiveSelectedSpeaker =
-    rtkConnected && rtk.devices.selectedSpeakerId ? rtk.devices.selectedSpeakerId : selectedSpeaker;
+    if (activeRtk.devices.selectedSpeakerId)
+      setSelectedSpeaker(activeRtk.devices.selectedSpeakerId);
+  }, [activeRtkConnected, activeRtk.devices]);
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
@@ -455,6 +396,50 @@ export function GuestMeetingView({
     }
     setGuestToken(readStoredGuestToken(room.id));
   }, [room.id, meetingState, clearGuestSessionCredentials]);
+
+  // ---- Signed-in probe (once per page load) ----
+  // `/meet/<id>` must work for both a signed-in teammate and an anonymous guest,
+  // and the guest flow posts to session-less endpoints. `GET /api/v1/auth/me`
+  // is the only cheap check that distinguishes them: 200 with `user{id,
+  // displayName, role} + authKind` means a Tower session; 401 or any network
+  // failure falls back to today's guest flow.
+  useEffect(() => {
+    if (initialViewerKind) return;
+    let cancelled = false;
+    void fetch("/api/v1/auth/me", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (resolveMeetingViewerKind(res.status) !== "signed-in") {
+          setViewerKind("guest");
+          return;
+        }
+        const data = (await res.json().catch(() => null)) as {
+          user?: { id?: string; displayName?: string; role?: string };
+          authKind?: string;
+        } | null;
+        const user = data?.user;
+        if (!user || typeof user.id !== "string" || user.id.trim().length === 0) {
+          setViewerKind("guest");
+          return;
+        }
+        const displayName =
+          typeof user.displayName === "string" && user.displayName.trim().length > 0
+            ? user.displayName.trim()
+            : "";
+        setSignedInUser({ id: user.id, displayName });
+        setSignedInName(displayName);
+        setViewerKind("signed-in");
+      })
+      .catch(() => {
+        if (!cancelled) setViewerKind("guest");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Load public room metadata during "loading" or on explicit retry from "error"
   useEffect(() => {
@@ -666,23 +651,27 @@ export function GuestMeetingView({
     };
   }, [refreshGuestDevices]);
 
-  // Clean up preview screen share when leaving admitted state, switching to RealtimeKit, or unmounting
-  useEffect(() => {
-    if (meetingState !== "admitted_preview" || rtkManagingMedia) {
-      stopPreviewScreenShare();
-      setPreviewScreenError(null);
-    }
-  }, [meetingState, rtkManagingMedia, stopPreviewScreenShare]);
+  // The theater is the live-call surface for BOTH viewers: a guest after
+  // admission, or a signed-in user who reached `/meet/<id>` directly. The
+  // preview fallback (RealtimeKit not configured) keeps a local camera track
+  // and a `getDisplayMedia` share track alive here and hands them to the room.
+  const theaterVisible = isSignedIn ? signedInInCall : guestTheaterVisible;
+  const sdkManagesMedia = Boolean(
+    theaterVisible &&
+      (isSignedIn
+        ? signedInSession.rtk.connectionState === "connected"
+        : guestSession.connectionState === "connected"),
+  );
+  const previewActive =
+    theaterVisible &&
+    !sdkManagesMedia &&
+    (isSignedIn
+      ? signedInSession.tokenState.status === "preview"
+      : guestSession.tokenState.status === "preview");
 
+  // Best-effort leave notification if the guest closes the tab while admitted.
   useEffect(() => {
-    return () => {
-      stopPreviewScreenShare();
-    };
-  }, [stopPreviewScreenShare]);
-
-  // Best-effort leave notification if guest closes tab while admitted
-  useEffect(() => {
-    if (meetingState !== "admitted_preview" || typeof window === "undefined") return;
+    if (meetingState !== "admitted_preview" || isSignedIn || typeof window === "undefined") return;
     const handleBeforeUnload = () => {
       const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
       if (!activeGuestToken) return;
@@ -701,76 +690,20 @@ export function GuestMeetingView({
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
     };
-  }, [meetingState, guestToken, room.id]);
+  }, [meetingState, isSignedIn, guestToken, room.id]);
 
-  // Optional local camera preview in admitted_preview (preview mode only — never double-claims camera when RealtimeKit is active)
-  useEffect(() => {
-    if (
-      meetingState !== "admitted_preview" ||
-      rtkManagingMedia ||
-      camMuted ||
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia
-    ) {
-      setLocalCameraActive(false);
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = null;
-      }
-      return;
-    }
-
-    let cancelled = false;
-    let activeStream: MediaStream | null = null;
-
-    async function startLocalCameraPreview() {
-      try {
-        const videoConstraint: MediaTrackConstraints | boolean = isConcreteMediaDeviceId(
-          selectedCam,
-        )
-          ? { deviceId: { ideal: selectedCam } }
-          : true;
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraint,
-          audio: false,
-        });
-        if (cancelled) {
-          for (const track of stream.getTracks()) {
-            track.stop();
-          }
-          return;
-        }
-        activeStream = stream;
-        const videoEl = localVideoRef.current;
-        if (videoEl) {
-          videoEl.srcObject = stream;
-          void videoEl.play().catch(() => {
-            // Autoplay restrictions in headless browsers fall back silently.
-          });
-        }
-        setLocalCameraActive(true);
-        void refreshGuestDevices(stream);
-      } catch {
-        if (!cancelled) {
-          setLocalCameraActive(false);
-        }
-      }
-    }
-
-    void startLocalCameraPreview();
-
-    return () => {
-      cancelled = true;
-      setLocalCameraActive(false);
-      if (activeStream) {
-        for (const track of activeStream.getTracks()) {
-          track.stop();
-        }
-      }
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = null;
-      }
-    };
-  }, [meetingState, rtkManagingMedia, camMuted, selectedCam, refreshGuestDevices]);
+  // Local-media fallback for preview mode (RealtimeKit not configured): the
+  // shared hook opens the real camera + microphone and a `getDisplayMedia`
+  // share, exactly as the workspace host does, and never runs while the SDK
+  // owns the devices. Tracks are handed to the theater as preview tracks.
+  const theaterPreviewState = useMeetingTheaterPreview({
+    active: previewActive,
+    cameraDeviceId: selectedCam,
+    microphoneDeviceId: selectedMic,
+    micMuted,
+    camMuted,
+    onStreamAcquired: (stream) => void refreshGuestDevices(stream),
+  });
 
   function toggleTheme() {
     const next = !dark;
@@ -1029,38 +962,12 @@ export function GuestMeetingView({
     }
   }
 
-  async function handleTogglePreviewScreenShare() {
-    setPreviewScreenError(null);
-    if (previewScreenTrack) {
-      stopPreviewScreenShare();
-      return;
-    }
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getDisplayMedia) {
-      setPreviewScreenError("Screen sharing is not supported in this browser.");
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      const videoTrack = stream.getVideoTracks()[0] ?? null;
-      if (!videoTrack) {
-        for (const t of stream.getTracks()) t.stop();
-        return;
-      }
-      previewScreenStreamRef.current = stream;
-      videoTrack.onended = () => {
-        stopPreviewScreenShare();
-      };
-      setPreviewScreenTrack(videoTrack);
-    } catch {
-      setPreviewScreenError("Screen share canceled or permission denied.");
-    }
-  }
-
+  /** Guest leave: `/leave` POST + RealtimeKit leave, back to the greenroom. */
   async function handleLeaveRoom() {
-    stopPreviewScreenShare();
+    theaterPreviewState.onStopScreenShare();
     const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
     await Promise.allSettled([
-      rtk.leaveMeeting(),
+      guestSession.rtk.leaveMeeting(),
       activeGuestToken
         ? fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/leave`, {
             method: "POST",
@@ -1077,36 +984,62 @@ export function GuestMeetingView({
     dispatchMeeting("LEAVE");
   }
 
+  /** Signed-in leave from a directly-opened `/meet/<id>`. */
+  async function handleSignedInLeave() {
+    theaterPreviewState.onStopScreenShare();
+    setSignedInLeft(true);
+    setSignedInConfirmed(false);
+    await signedInSession.actions.leave().catch(() => {});
+    setSignedInNotice(`You left ${room.title}.`);
+  }
+
+  /** Submits the compact signed-in pre-join (display name + optional passcode). */
+  function handleSignedInPreJoin(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = signedInName.trim();
+    if (name.length < 2) {
+      setErrorMessage("Enter a display name (at least 2 characters) to join.");
+      return;
+    }
+    setErrorMessage(null);
+    setSignedInNotice(null);
+    setSignedInLeft(false);
+    setSignedInNameCommitted(name);
+    setSignedInPasscodeCommitted(signedInPasscode.trim() || null);
+    setSignedInConfirmed(true);
+    // Re-mint when the first `/token` attempt was refused (passcode, locked
+    // room, transient error), when a passcode was supplied, or when the chosen
+    // display name differs from the account name the first token was minted
+    // with; otherwise the existing token is reused and the SDK connects once.
+    const accountName = signedInUser?.displayName?.trim() ?? "";
+    const needsRemint =
+      signedInSession.tokenState.status === "error" ||
+      Boolean(signedInPasscode.trim()) ||
+      (accountName.length > 0 && name !== accountName);
+    if (needsRemint) setTokenRequestNonce((n) => n + 1);
+  }
+
   const busy = meetingState === "joining";
-  const trimmedGuestName = displayName.trim() || "Guest";
   const selectedMicLabel =
     audioInputs.find((d) => d.deviceId === selectedMic)?.label ?? "System Default Microphone";
   const selectedCamLabel =
     videoInputs.find((d) => d.deviceId === selectedCam)?.label ?? "System Default Camera";
 
-  const effectiveMicMuted = rtkConnected ? !rtk.self.audioEnabled : micMuted;
-  const effectiveCamMuted = rtkConnected ? !rtk.self.videoEnabled : camMuted;
-  const effectiveSharing = rtkConnected ? rtk.self.screenShareEnabled : previewScreenTrack !== null;
-
-  const remoteParticipants = rtk.remoteParticipants.filter((p) => {
-    if (rtk.self.id && p.id === rtk.self.id) return false;
-    if (selfParticipantId && p.customParticipantId === selfParticipantId) return false;
-    return true;
-  });
-
-  const spotlightScreenShare = rtkConnected
-    ? rtk.activeScreenShare
-    : previewScreenTrack
-      ? {
-          participantId: selfParticipantId ?? "self",
-          participantName: trimmedGuestName,
-          isSelf: true,
-          videoTrack: previewScreenTrack,
-          audioTrack: null,
-        }
-      : null;
-
-  const callMediaNotice = rtk.error ?? rtk.screenShareError ?? previewScreenError;
+  // ---- Theater wiring (shared by the guest and signed-in viewers) ----
+  const theaterRoomTitle = room.title || "Meeting Room";
+  const theaterPreview = previewActive
+    ? {
+        selfVideoTrack: theaterPreviewState.selfVideoTrack,
+        screenShareTrack: theaterPreviewState.screenShareTrack,
+        onToggleScreenShare: theaterPreviewState.onToggleScreenShare,
+        onStopScreenShare: theaterPreviewState.onStopScreenShare,
+        onToggleMic: () => setMicMuted((prev) => !prev),
+        onToggleCamera: () => setCamMuted((prev) => !prev),
+        micMuted,
+        camMuted,
+        error: theaterPreviewState.error,
+      }
+    : null;
 
   const recordingActive = Boolean(room.recordingEnabled);
   const transcriptionActive = Boolean(room.transcriptionEnabled);
@@ -1131,12 +1064,13 @@ export function GuestMeetingView({
     <div
       className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background"
       data-meeting-state={meetingState}
+      data-viewer-kind={viewerKind ?? "probing"}
     >
       {/* Top minimal FlyCockpit bar */}
       <header
         className={cn(
           "mx-auto flex w-full items-center justify-between gap-3",
-          meetingState === "admitted_preview" ? "max-w-5xl" : "max-w-3xl",
+          meetingState === "admitted_preview" && isGuestViewer ? "max-w-5xl" : "max-w-3xl",
         )}
       >
         <a
@@ -1171,11 +1105,235 @@ export function GuestMeetingView({
       <div
         className={cn(
           "mx-auto my-6 w-full",
-          meetingState === "admitted_preview" ? "max-w-5xl" : "max-w-3xl",
+          meetingState === "admitted_preview" && isGuestViewer ? "max-w-5xl" : "max-w-3xl",
         )}
       >
+        {/* Probing `GET /api/v1/auth/me` — neither flow renders until we know. */}
+        {viewerKind === null ? (
+          <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
+            <div className="space-y-4">
+              <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-border bg-muted/50 text-primary">
+                <Video className="size-7" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  Loading meeting room…
+                </h1>
+                <p className="text-sm text-muted-foreground">
+                  Checking room status for{" "}
+                  <code className="font-mono text-xs text-foreground">{meetingId}</code>.
+                </p>
+              </div>
+            </div>
+          </Card>
+        ) : null}
+
+        {/* ---- Signed-in viewer: canonical `/meet/<id>` opened in a new tab ----
+            A 200 from `GET /api/v1/auth/me` selects this path. Every screen below
+            is driven by the server's `/api/v1/meetings/:id/token` answer, which
+            owns host/cohost, lock, passcode and waiting-room policy. */}
+        {isSignedIn && meetingState === "ended" ? (
+          <Card className="mx-auto max-w-md p-6 text-center shadow-xs sm:p-7 dark:shadow-none">
+            <div role="status" className="space-y-4">
+              <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+                <PhoneOff className="size-6" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  This meeting has ended
+                </h1>
+                <p className="text-xs text-muted-foreground">
+                  {errorMessage ?? `${room.title} is no longer active.`}
+                </p>
+              </div>
+            </div>
+          </Card>
+        ) : isSignedIn && meetingState === "error" && !signedInInCall ? (
+          <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
+            <div className="space-y-4">
+              <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-destructive/30 bg-destructive/10 text-destructive">
+                <AlertCircle className="size-7" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  Unable to load meeting room
+                </h1>
+                <p className="text-sm text-muted-foreground">
+                  {errorMessage ?? "The meeting room details could not be loaded."}
+                </p>
+              </div>
+              <Button
+                variant="primary"
+                size="touch"
+                className="w-full"
+                onClick={() => setReloadNonce((n) => n + 1)}
+              >
+                <RefreshCw className="size-4" aria-hidden="true" />
+                <span>Try Again</span>
+              </Button>
+            </div>
+          </Card>
+        ) : isSignedIn ? (
+          signedInInCall ? (
+            <MeetingRoomTheaterSession
+              session={signedInSession}
+              roomId={meetingId}
+              roomTitle={theaterRoomTitle}
+              preview={theaterPreview}
+              currentUserId={signedInUser?.id ?? null}
+              onLeave={() => void handleSignedInLeave()}
+              onLeft={() => {
+                setSignedInLeft(true);
+                setSignedInConfirmed(false);
+              }}
+            />
+          ) : signedInPhase === "loading" ? (
+            <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
+              <div className="space-y-4">
+                <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-border bg-muted/50 text-primary">
+                  <Video className="size-7" aria-hidden="true" />
+                </div>
+                <div className="space-y-1.5">
+                  <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                    Connecting to the meeting room…
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    Verifying your seat in <strong>{theaterRoomTitle}</strong>.
+                  </p>
+                </div>
+                {signedInMediaNotice ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    {signedInMediaNotice}
+                  </p>
+                ) : null}
+              </div>
+            </Card>
+          ) : signedInPhase === "waiting" ? (
+            <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
+              <div className="space-y-5">
+                <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-primary/25 bg-accent text-primary">
+                  <Clock className="size-7" aria-hidden="true" />
+                </div>
+                <div className="space-y-1.5">
+                  <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                    Waiting for host to admit you…
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    You are in the waiting room for{" "}
+                    <strong className="font-medium text-foreground">{theaterRoomTitle}</strong>. You
+                    will enter automatically as soon as the host admits you.
+                  </p>
+                </div>
+                {signedInMediaNotice ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-left text-xs text-destructive"
+                  >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span>{signedInMediaNotice}</span>
+                  </div>
+                ) : null}
+              </div>
+            </Card>
+          ) : (
+            <Card className="mx-auto max-w-lg p-5 shadow-xs sm:p-7 dark:shadow-none">
+              <form onSubmit={handleSignedInPreJoin} className="space-y-4" noValidate>
+                <div className="space-y-1.5 border-b border-border pb-4">
+                  <h1 className="break-words text-xl font-semibold tracking-tight text-foreground">
+                    {theaterRoomTitle}
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    Signed in as{" "}
+                    <strong className="font-medium text-foreground">
+                      {signedInUser?.displayName || signedInName || "you"}
+                    </strong>
+                    . Confirm your name to join.
+                  </p>
+                </div>
+
+                {signedInMediaNotice || errorMessage ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+                  >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span>{signedInMediaNotice ?? errorMessage}</span>
+                  </div>
+                ) : null}
+
+                <Input
+                  label="Display name"
+                  type="text"
+                  required
+                  maxLength={80}
+                  autoComplete="name"
+                  value={signedInName}
+                  onChange={(e) => {
+                    setSignedInName(e.target.value);
+                    if (errorMessage) setErrorMessage(null);
+                  }}
+                  placeholder="Your name shown to participants"
+                />
+
+                {room.passcodeRequired || room.hasPasscode ? (
+                  <Input
+                    label="Meeting passcode (required)"
+                    type="password"
+                    maxLength={64}
+                    autoComplete="off"
+                    value={signedInPasscode}
+                    onChange={(e) => setSignedInPasscode(e.target.value)}
+                    placeholder="Enter room passcode"
+                  />
+                ) : null}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant={micMuted ? "destructive" : "outline"}
+                    size="touch"
+                    aria-pressed={micMuted}
+                    className="w-full"
+                    onClick={() => setMicMuted((prev) => !prev)}
+                  >
+                    {micMuted ? (
+                      <MicOff className="size-4" aria-hidden="true" />
+                    ) : (
+                      <Mic className="size-4" aria-hidden="true" />
+                    )}
+                    <span>{micMuted ? "Unmute Mic" : "Mute Mic"}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={camMuted ? "destructive" : "outline"}
+                    size="touch"
+                    aria-pressed={camMuted}
+                    className="w-full"
+                    onClick={() => setCamMuted((prev) => !prev)}
+                  >
+                    {camMuted ? (
+                      <VideoOff className="size-4" aria-hidden="true" />
+                    ) : (
+                      <Video className="size-4" aria-hidden="true" />
+                    )}
+                    <span>{camMuted ? "Start Camera" : "Stop Camera"}</span>
+                  </Button>
+                </div>
+
+                <Button type="submit" variant="primary" size="touch" className="w-full">
+                  <UserCheck className="size-4" aria-hidden="true" />
+                  <span>Join Meeting</span>
+                </Button>
+                <p className="text-center text-xs text-muted-foreground">
+                  Joined from your Tower workspace. Host controls apply automatically.
+                </p>
+              </form>
+            </Card>
+          )
+        ) : null}
+
         {/* STATE: LOADING */}
-        {meetingState === "loading" ? (
+        {isGuestViewer && meetingState === "loading" ? (
           <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-4">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-border bg-muted/50 text-primary">
@@ -1195,7 +1353,7 @@ export function GuestMeetingView({
         ) : null}
 
         {/* STATE: ERROR (recoverable metadata load failure) */}
-        {meetingState === "error" ? (
+        {isGuestViewer && meetingState === "error" ? (
           <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-4">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-destructive/30 bg-destructive/10 text-destructive">
@@ -1223,7 +1381,7 @@ export function GuestMeetingView({
         ) : null}
 
         {/* STATE: GREENROOM / JOINING */}
-        {meetingState === "greenroom" || meetingState === "joining" ? (
+        {isGuestViewer && (meetingState === "greenroom" || meetingState === "joining") ? (
           <Card className="p-5 shadow-xs sm:p-7 dark:shadow-none">
             <div className="space-y-5">
               {/* Room Header + Security Badges */}
@@ -1498,7 +1656,7 @@ export function GuestMeetingView({
         ) : null}
 
         {/* STATE: WAITING ROOM */}
-        {meetingState === "waiting_room" ? (
+        {isGuestViewer && meetingState === "waiting_room" ? (
           <Card className="mx-auto max-w-lg p-6 shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-5 text-center">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-primary/25 bg-accent text-primary">
@@ -1604,477 +1762,20 @@ export function GuestMeetingView({
           </Card>
         ) : null}
 
-        {/* STATE: ADMITTED (Live WebRTC or Local Preview Fallback) */}
-        {meetingState === "admitted_preview" ? (
-          <Card className="overflow-hidden border-primary/35 shadow-xs dark:shadow-none">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-3 sm:px-5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <Badge
-                  tone={
-                    rtkConnected
-                      ? "success"
-                      : rtk.connectionState === "error"
-                        ? "destructive"
-                        : liveMediaToken
-                          ? "info"
-                          : "warning"
-                  }
-                >
-                  {rtkConnected
-                    ? "Connected · Live"
-                    : rtk.connectionState === "connecting"
-                      ? "Connecting…"
-                      : rtk.connectionState === "error"
-                        ? "Connection interrupted"
-                        : liveMediaToken
-                          ? "Connecting to room…"
-                          : "Local Preview Mode"}
-                </Badge>
-                <h1 className="truncate text-sm font-semibold text-foreground">{room.title}</h1>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone={room.waitingRoomEnabled ? "neutral" : "info"}>
-                  <ShieldCheck className="size-3" aria-hidden="true" />
-                  <span>{room.waitingRoomEnabled ? "Waiting room on" : "Open room"}</span>
-                </Badge>
-                <Badge tone={recordingActive ? "destructive" : "neutral"}>
-                  <span>{recordingActive ? "Recording active" : "Recording off"}</span>
-                </Badge>
-                {transcriptionActive ? (
-                  <Badge tone="warning">
-                    <FileText className="size-3" aria-hidden="true" />
-                    <span>AI transcription</span>
-                  </Badge>
-                ) : null}
-              </div>
-            </div>
-
-            {consentBannerTitle ? (
-              <div
-                role="status"
-                aria-live="polite"
-                data-consent-banner="live-call"
-                className="flex flex-wrap items-center gap-2.5 border-b border-destructive/35 bg-destructive/12 px-4 py-2.5 text-xs text-foreground sm:px-5"
-              >
-                <span
-                  className="size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
-                  aria-hidden="true"
-                />
-                <span className="font-semibold text-destructive">{consentBannerTitle}</span>
-                <span className="text-muted-foreground">{consentBannerDetail}</span>
-              </div>
-            ) : null}
-
-            {rtk.autoplayBlocked ? (
-              <div
-                role="status"
-                className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/50 px-4 py-2.5 text-xs text-foreground sm:px-5"
-              >
-                <span className="flex items-center gap-2 font-medium">
-                  <Volume2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <span>Your browser paused call audio until you interact with the page.</span>
-                </span>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => void rtk.unlockAudio()}
-                >
-                  <Volume2 className="size-3.5" aria-hidden="true" />
-                  <span>Enable Call Audio</span>
-                </Button>
-              </div>
-            ) : null}
-
-            {callMediaNotice ? (
-              <div
-                role="alert"
-                className="border-b border-destructive/25 bg-destructive/10 px-4 py-2 text-xs font-medium text-destructive sm:px-5"
-              >
-                {callMediaNotice}
-              </div>
-            ) : null}
-
-            {/* Active Screen Share Spotlight Stage */}
-            {spotlightScreenShare ? (
-              <div className="border-b border-border bg-background/80 p-4 sm:p-5">
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-foreground">
-                    <MonitorUp className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                    <span className="truncate">
-                      {spotlightScreenShare.isSelf
-                        ? `${trimmedGuestName} is sharing their screen (You)`
-                        : `${spotlightScreenShare.participantName} is sharing their screen`}
-                    </span>
-                    {!rtkConnected ? <Badge tone="neutral">Local Preview</Badge> : null}
-                  </div>
-                  {spotlightScreenShare.isSelf ? (
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      className="min-h-11"
-                      onClick={() => {
-                        if (rtkConnected) {
-                          void rtk.toggleScreenShare();
-                        } else {
-                          stopPreviewScreenShare();
-                        }
-                      }}
-                    >
-                      <MonitorUp className="size-3.5" aria-hidden="true" />
-                      <span>Stop Sharing</span>
-                    </Button>
-                  ) : null}
-                </div>
-                <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-primary/35 bg-black/90">
-                  <TrackVideo
-                    track={spotlightScreenShare.videoTrack}
-                    muted={spotlightScreenShare.isSelf}
-                    className="size-full object-contain"
-                    ariaLabel={`${spotlightScreenShare.participantName} shared screen`}
-                  />
-                  {!spotlightScreenShare.isSelf && spotlightScreenShare.audioTrack ? (
-                    <TrackAudio
-                      track={spotlightScreenShare.audioTrack}
-                      sinkId={effectiveSelectedSpeaker}
-                      unlockNonce={rtk.audioUnlockNonce}
-                      onAutoplayBlocked={rtk.reportAutoplayBlocked}
-                    />
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-
-            {/* Multi-Party Video Grid */}
-            <div className="grid grid-cols-1 gap-3 bg-background/60 p-4 sm:grid-cols-2 sm:p-5">
-              {/* Self Guest Tile */}
-              <div className="relative flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-primary/35 bg-card p-4 text-center">
-                {rtkConnected ? (
-                  <TrackVideo
-                    track={rtk.self.videoTrack}
-                    muted
-                    ariaLabel={`${trimmedGuestName} camera`}
-                    className={cn(
-                      "absolute inset-0 size-full object-cover",
-                      rtk.self.videoEnabled && rtk.self.videoTrack ? "block" : "hidden",
-                    )}
-                  />
-                ) : (
-                  <video
-                    ref={localVideoRef}
-                    autoPlay
-                    muted
-                    playsInline
-                    aria-label="Local camera preview"
-                    className={cn(
-                      "absolute inset-0 size-full object-cover",
-                      (!localCameraActive || effectiveCamMuted) && "hidden",
-                    )}
-                  />
-                )}
-                {(
-                  rtkConnected
-                    ? !rtk.self.videoEnabled || !rtk.self.videoTrack
-                    : !localCameraActive || effectiveCamMuted
-                ) ? (
-                  <>
-                    <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
-                      {getInitials(trimmedGuestName)}
-                    </div>
-                    <p className="mt-3 max-w-full truncate text-sm font-medium text-foreground">
-                      {trimmedGuestName} (You)
-                    </p>
-                  </>
-                ) : null}
-                <div className="relative z-10 mt-auto flex flex-wrap items-center justify-center gap-1.5 rounded-lg bg-background/85 px-2.5 py-1 backdrop-blur-xs">
-                  <span className="max-w-36 truncate text-xs font-medium text-foreground">
-                    {trimmedGuestName}
-                  </span>
-                  <Badge tone="primary">You</Badge>
-                  {!rtkConnected ? <Badge tone="neutral">Local preview</Badge> : null}
-                  {effectiveMicMuted ? <Badge tone="destructive">Muted</Badge> : null}
-                  {effectiveCamMuted ? <Badge tone="warning">Camera off</Badge> : null}
-                  {effectiveSharing ? <Badge tone="info">Sharing screen</Badge> : null}
-                </div>
-              </div>
-
-              {/* Remote Participants (Live RealtimeKit or Standby Host Card) */}
-              {rtkConnected ? (
-                remoteParticipants.length > 0 ? (
-                  remoteParticipants.map((participant) => (
-                    <div
-                      key={participant.id}
-                      className="relative flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-border bg-card p-4 text-center"
-                    >
-                      {participant.videoEnabled && participant.videoTrack ? (
-                        <TrackVideo
-                          track={participant.videoTrack}
-                          muted
-                          ariaLabel={`${participant.name} video`}
-                          className="absolute inset-0 size-full object-cover"
-                        />
-                      ) : (
-                        <>
-                          <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
-                            {getInitials(participant.name)}
-                          </div>
-                          <p className="mt-3 max-w-full truncate text-sm font-medium text-foreground">
-                            {participant.name}
-                          </p>
-                        </>
-                      )}
-                      {participant.audioTrack ? (
-                        <TrackAudio
-                          track={participant.audioTrack}
-                          sinkId={effectiveSelectedSpeaker}
-                          unlockNonce={rtk.audioUnlockNonce}
-                          onAutoplayBlocked={rtk.reportAutoplayBlocked}
-                        />
-                      ) : null}
-                      <div className="relative z-10 mt-auto flex flex-wrap items-center justify-center gap-1.5 rounded-lg bg-background/85 px-2.5 py-1 backdrop-blur-xs">
-                        {participant.videoEnabled && participant.videoTrack ? (
-                          <span className="max-w-36 truncate text-xs font-medium text-foreground">
-                            {participant.name}
-                          </span>
-                        ) : null}
-                        <Badge tone={participant.isHost ? "primary" : "neutral"}>
-                          {participant.isHost ? "host" : "participant"}
-                        </Badge>
-                        {!participant.audioEnabled ? <Badge tone="destructive">Muted</Badge> : null}
-                        {participant.screenShareEnabled ? (
-                          <Badge tone="info">Sharing screen</Badge>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div className="flex aspect-video flex-col items-center justify-center rounded-xl border border-border bg-card p-4 text-center">
-                    <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
-                      {getInitials(room.hostName ?? "Meeting Host")}
-                    </div>
-                    <p className="mt-3 text-sm font-medium text-foreground">
-                      {room.hostName ?? "Meeting Host"}
-                    </p>
-                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
-                      <Badge tone="success">Connected</Badge>
-                    </div>
-                    <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
-                      Waiting for other participants to join.
-                    </p>
-                  </div>
-                )
-              ) : (
-                <div className="flex aspect-video flex-col items-center justify-center rounded-xl border border-border bg-card p-4 text-center">
-                  <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
-                    {getInitials(room.hostName ?? "Meeting Host")}
-                  </div>
-                  <p className="mt-3 text-sm font-medium text-foreground">
-                    {room.hostName ?? "Meeting Host"}
-                  </p>
-                  <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
-                    <Badge tone="primary">host</Badge>
-                    <Badge tone="neutral">
-                      <Volume2 className="size-3" aria-hidden="true" />
-                      <span>
-                        {rtk.connectionState === "connecting" ? "Connecting…" : "Preview mode"}
-                      </span>
-                    </Badge>
-                  </div>
-                  <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
-                    {rtk.connectionState === "connecting"
-                      ? "Connecting to the meeting room…"
-                      : "Live audio and video are not enabled on this server yet. You are viewing a local camera preview."}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border bg-card px-4 py-3">
-              <Button
-                variant={effectiveMicMuted ? "destructive" : "outline"}
-                size="touch"
-                aria-pressed={effectiveMicMuted}
-                onClick={() => {
-                  if (rtkConnected) {
-                    const nextMuted = !effectiveMicMuted;
-                    setMicMuted(nextMuted);
-                    void rtk.setAudioEnabled(!nextMuted);
-                  } else {
-                    setMicMuted((prev) => !prev);
-                  }
-                }}
-              >
-                {effectiveMicMuted ? (
-                  <MicOff className="size-4" aria-hidden="true" />
-                ) : (
-                  <Mic className="size-4" aria-hidden="true" />
-                )}
-                <span>{effectiveMicMuted ? "Unmute Mic" : "Mute Mic"}</span>
-              </Button>
-              <Button
-                variant={effectiveCamMuted ? "destructive" : "outline"}
-                size="touch"
-                aria-pressed={effectiveCamMuted}
-                onClick={() => {
-                  if (rtkConnected) {
-                    const nextMuted = !effectiveCamMuted;
-                    setCamMuted(nextMuted);
-                    void rtk.setVideoEnabled(!nextMuted);
-                  } else {
-                    setCamMuted((prev) => !prev);
-                  }
-                }}
-              >
-                {effectiveCamMuted ? (
-                  <VideoOff className="size-4" aria-hidden="true" />
-                ) : (
-                  <Video className="size-4" aria-hidden="true" />
-                )}
-                <span>{effectiveCamMuted ? "Start Camera" : "Stop Camera"}</span>
-              </Button>
-              <Button
-                variant={effectiveSharing ? "primary" : "outline"}
-                size="touch"
-                aria-pressed={effectiveSharing}
-                onClick={() => {
-                  if (rtkConnected) {
-                    void rtk.toggleScreenShare();
-                  } else {
-                    void handleTogglePreviewScreenShare();
-                  }
-                }}
-              >
-                <MonitorUp className="size-4" aria-hidden="true" />
-                <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
-              </Button>
-              <Button
-                variant={inCallChatOpen ? "secondary" : "outline"}
-                size="touch"
-                aria-expanded={inCallChatOpen}
-                aria-controls="guest-call-meeting-chat"
-                onClick={() => {
-                  const nextOpen = !inCallChatOpen;
-                  setInCallChatOpen(nextOpen);
-                  if (nextOpen) {
-                    setChatUnreadCount(0);
-                    void fetchGuestChatMessages(false);
-                  }
-                }}
-              >
-                <MessageSquare className="size-4" aria-hidden="true" />
-                <span>Chat</span>
-                {chatUnreadCount > 0 && !inCallChatOpen ? (
-                  <Badge tone="primary">{chatUnreadCount}</Badge>
-                ) : null}
-              </Button>
-              <Button
-                variant={inCallDevicesOpen ? "secondary" : "outline"}
-                size="touch"
-                aria-expanded={inCallDevicesOpen}
-                aria-controls="guest-call-device-settings"
-                onClick={() => {
-                  const nextOpen = !inCallDevicesOpen;
-                  setInCallDevicesOpen(nextOpen);
-                  if (nextOpen) {
-                    if (rtkConnected) {
-                      void rtk.refreshDevices();
-                    } else {
-                      void refreshGuestDevices();
-                    }
-                  }
-                }}
-              >
-                <SlidersHorizontal className="size-4" aria-hidden="true" />
-                <span>Devices</span>
-              </Button>
-              <Button variant="destructive" size="touch" onClick={() => void handleLeaveRoom()}>
-                <PhoneOff className="size-4" aria-hidden="true" />
-                <span>Leave Room</span>
-              </Button>
-            </div>
-            {inCallDevicesOpen ? (
-              <div
-                id="guest-call-device-settings"
-                className="grid grid-cols-1 gap-3 border-t border-border bg-muted/30 px-4 py-3 sm:grid-cols-3 sm:px-5"
-              >
-                <Select
-                  label="Camera"
-                  value={effectiveSelectedCam}
-                  disabled={rtk.switchingDevice === "camera"}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedCam(nextId);
-                    if (rtkConnected) {
-                      void rtk.setCameraDevice(nextId);
-                    }
-                  }}
-                >
-                  {effectiveVideoInputs.map((device) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.label}
-                    </option>
-                  ))}
-                </Select>
-
-                <Select
-                  label="Microphone"
-                  value={effectiveSelectedMic}
-                  disabled={rtk.switchingDevice === "microphone"}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedMic(nextId);
-                    if (rtkConnected) {
-                      void rtk.setMicrophoneDevice(nextId);
-                    }
-                  }}
-                >
-                  {effectiveAudioInputs.map((device) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.label}
-                    </option>
-                  ))}
-                </Select>
-
-                <Select
-                  label="Speaker output"
-                  value={effectiveSelectedSpeaker}
-                  disabled={rtk.switchingDevice === "speaker"}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedSpeaker(nextId);
-                    if (rtkConnected) {
-                      void rtk.setSpeakerDevice(nextId);
-                    }
-                  }}
-                >
-                  {effectiveAudioOutputs.map((device) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            ) : null}
-            {inCallChatOpen ? (
-              <MeetingChatPanel
-                id="guest-call-meeting-chat"
-                messages={chatMessages}
-                channel={chatChannel}
-                loading={chatLoading}
-                error={chatError}
-                sending={chatSending}
-                currentAuthorId={selfParticipantId ? `guest:${selfParticipantId}` : null}
-                isGuest
-                onSendMessage={handleSendGuestChatMessage}
-                onRefresh={() => void fetchGuestChatMessages(false)}
-                onClose={() => setInCallChatOpen(false)}
-              />
-            ) : null}
-          </Card>
+        {/* STATE: ADMITTED — the shared fullscreen theater room */}
+        {guestTheaterVisible ? (
+          <MeetingRoomTheaterSession
+            session={guestSession}
+            roomId={room.id}
+            roomTitle={room.title}
+            isGuest
+            preview={theaterPreview}
+            onLeave={() => void handleLeaveRoom()}
+          />
         ) : null}
 
         {/* TERMINAL STATE: DENIED */}
-        {meetingState === "denied" ? (
+        {isGuestViewer && meetingState === "denied" ? (
           <Card className="mx-auto max-w-md border-destructive/30 p-6 text-center shadow-xs sm:p-7 dark:shadow-none">
             <div role="alert" className="space-y-4">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-destructive/12 text-destructive">
@@ -2094,7 +1795,7 @@ export function GuestMeetingView({
         ) : null}
 
         {/* TERMINAL STATE: ENDED */}
-        {meetingState === "ended" ? (
+        {isGuestViewer && meetingState === "ended" ? (
           <Card className="mx-auto max-w-md p-6 text-center shadow-xs sm:p-7 dark:shadow-none">
             <div role="status" className="space-y-4">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted text-muted-foreground">

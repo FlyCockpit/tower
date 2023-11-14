@@ -61,6 +61,14 @@ import {
   useState,
 } from "react";
 import {
+  type MeetingRoomInfo,
+  meetingRoomIdFromPath,
+  meetingRoomInfoFromPublic,
+  meetingRoomPath,
+  meetingSessionActivation,
+  roomLeftNotice,
+} from "../lib/meeting-session-state.ts";
+import {
   type AdminTabId,
   buildWorkspacePath,
   isModifiedLinkClick,
@@ -69,6 +77,8 @@ import {
   type SettingsTabId,
   type WorkspaceSectionId,
 } from "../lib/workspace-routes.ts";
+import { useMeetingRoomSession } from "./hooks/useMeetingRoomSession.ts";
+import { useMeetingTheaterPreview } from "./hooks/useMeetingTheaterPreview.ts";
 import { type RealtimeEvent, useRealtimeSocket } from "./hooks/useRealtimeSocket.ts";
 import { isOrpcUnauthorizedError, towerRpc } from "./lib/orpc-client.ts";
 import { type ComposePrefill, MailView, type PendingSendJob } from "./views/MailView.tsx";
@@ -96,6 +106,11 @@ const SettingsConnectionsView = lazy(() =>
 const RichTextComposer = lazy(() =>
   import("./views/RichTextComposer.tsx").then((m) => ({
     default: m.RichTextComposer,
+  })),
+);
+const MeetingRoomTheaterSession = lazy(() =>
+  import("./views/MeetingRoomTheaterSession.tsx").then((m) => ({
+    default: m.MeetingRoomTheaterSession,
   })),
 );
 
@@ -481,6 +496,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   settingsTabRef.current = settingsTab;
   const adminTabRef = useRef(adminTab);
   adminTabRef.current = adminTab;
+  // Read by the popstate handler so a popped `/meet/<id>` can tell whether the
+  // room is still the live call without re-registering the listener.
+  const activeCallIdRef = useRef(activeCallId);
+  activeCallIdRef.current = activeCallId;
 
   const notify = useCallback((message: string, tone?: ToastTone, description?: string) => {
     const resolvedTone: ToastTone =
@@ -1104,6 +1123,199 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     };
   }, []);
 
+  // ---- Meeting room session (always mounted) ----
+  // The RealtimeKit client is created ONCE here and is never torn down by
+  // docking: `enabled` stays true while a call is docked and only hides the
+  // theater overlay (see `meetingSessionActivation`).
+  const meetingActivation = meetingSessionActivation({ activeCallId, callDocked });
+  // The workspace snapshot only carries the first page of visible rooms and
+  // never contains a room created through the oRPC `rooms.create` path, so the
+  // room row is resolved from `/public` as well. Without this the docked PiP and
+  // the theater title would silently point at nothing for those rooms.
+  const workspaceMeetingRoom = activeCallId
+    ? (workspace?.meetings.find((room) => room.id === activeCallId) ?? null)
+    : null;
+  const [fetchedMeetingRoom, setFetchedMeetingRoom] = useState<MeetingRoomInfo | null>(null);
+  // Only trust the fetched row when it belongs to the room we are in now: a
+  // payload for a previous call must never label the next one.
+  const activeFetchedMeetingRoom =
+    activeCallId && fetchedMeetingRoom?.id === activeCallId ? fetchedMeetingRoom : null;
+  const activeMeetingRoom = activeFetchedMeetingRoom ?? workspaceMeetingRoom;
+  const activeMeetingTitle = activeMeetingRoom?.title ?? "Meeting Room";
+  const [linkCopiedForRoom, setLinkCopiedForRoom] = useState<string | null>(null);
+  // Pre-join mic/camera intent from the greenroom; read once when the room
+  // session mints its token, then left alone so re-renders never re-mint.
+  const [preJoinMicMuted, setPreJoinMicMuted] = useState(false);
+  const [preJoinCamMuted, setPreJoinCamMuted] = useState(false);
+  // Greenroom device picks, applied by `useRealtimeMeeting` at connect time.
+  const [preJoinCamera, setPreJoinCamera] = useState<string | null>(null);
+  const [preJoinMic, setPreJoinMic] = useState<string | null>(null);
+  const [preJoinSpeaker, setPreJoinSpeaker] = useState<string | null>(null);
+
+  /** Rewrites a `/meet/<id>` address back to the workspace — never a reload. */
+  const closeTheaterUrl = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (meetingRoomIdFromPath(window.location.pathname) === null) return;
+    window.history.replaceState(null, "", buildWorkspacePath({ section: "meetings" }));
+  }, []);
+
+  // Seeds the room title and consent flags for ANY joined room. `/public` is
+  // session-less and carries title / locked / recordingEnabled /
+  // transcriptionEnabled, so a joiner of an already-recording or
+  // already-transcribing room gets the consent pill before any live
+  // `meeting.*` event arrives.
+  useEffect(() => {
+    if (!activeCallId) {
+      setFetchedMeetingRoom(null);
+      return;
+    }
+    let cancelled = false;
+    void fetch(`/api/v1/meetings/${encodeURIComponent(activeCallId)}/public`, {
+      headers: { Accept: "application/json" },
+    })
+      .then(async (res) => (res.ok ? await res.json().catch(() => null) : null))
+      .then((data) => {
+        if (cancelled) return;
+        const info = meetingRoomInfoFromPublic(data);
+        // Ignore a payload for a different room (e.g. a racing earlier join).
+        if (info && info.id === activeCallId) setFetchedMeetingRoom(info);
+      })
+      .catch(() => {
+        // Advisory only: the workspace row + live events still drive the UI.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCallId]);
+
+  const meetingSession = useMeetingRoomSession({
+    roomId: activeCallId,
+    enabled: meetingActivation.enabled,
+    isGuest: false,
+    displayName: workspace?.user.displayName ?? null,
+    currentUserId: workspace?.user.id ?? null,
+    initialAudio: !preJoinMicMuted,
+    initialVideo: !preJoinCamMuted,
+    initialCameraDeviceId: preJoinCamera,
+    initialMicrophoneDeviceId: preJoinMic,
+    initialSpeakerDeviceId: preJoinSpeaker,
+    initialRoomFlags: {
+      locked: activeMeetingRoom?.locked,
+      recordingEnabled: activeMeetingRoom?.recordingEnabled,
+      transcriptionEnabled: activeMeetingRoom?.transcriptionEnabled,
+    },
+    onKickedOrLeft: (reason) => {
+      // Only terminal states reach here (`ended` / `kicked` / `rejected`): the
+      // session hook drops transient `disconnected` / `failed` roomLeft blips so
+      // a socket hiccup can never end a healthy call.
+      const notice = roomLeftNotice(reason);
+      notify(notice?.message ?? "You left the meeting.", notice?.tone ?? "info");
+      setActiveCallId(null);
+      setCallDocked(false);
+      closeTheaterUrl();
+    },
+  });
+
+  // ---- Local-media fallback for preview mode ----
+  // When RealtimeKit is not configured (`/token` answers `mode: "preview"`, the
+  // default for any deployment without CF_REALTIME_APP_ID) there is no SDK to
+  // acquire devices, so the dock's Mute / camera / Share screen controls would
+  // only flip their own label. This opens the same devices locally and hands the
+  // tracks to the shared theater as its self tile + share spotlight.
+  //
+  // Keyed on the CALL being live (not on the theater being on screen) so Dock
+  // Call is teardown-free: like a real call, the camera and a running share stay
+  // alive while the room is docked to the PiP banner. It never runs once the SDK
+  // owns the media (`connectionState === "connected"`), so no device is claimed
+  // twice.
+  const previewActive = Boolean(
+    activeCallId &&
+      meetingSession.tokenState.status === "preview" &&
+      meetingSession.connectionState !== "connected",
+  );
+  const theaterPreview = useMeetingTheaterPreview({
+    active: previewActive,
+    cameraDeviceId: preJoinCamera,
+    microphoneDeviceId: preJoinMic,
+    micMuted: preJoinMicMuted,
+    camMuted: preJoinCamMuted,
+  });
+
+  const dockActiveCall = useCallback(() => {
+    setCallDocked(true);
+    closeTheaterUrl();
+  }, [closeTheaterUrl]);
+
+  /** Restores the theater overlay + the canonical `/meet/<id>` address. */
+  const returnToCall = useCallback(() => {
+    setCallDocked(false);
+    if (typeof window === "undefined") return;
+    const roomId = activeCallIdRef.current;
+    if (!roomId) return;
+    const target = meetingRoomPath(roomId);
+    if (window.location.pathname !== target) {
+      window.history.pushState(null, "", target);
+    }
+  }, []);
+
+  const leaveActiveCall = useCallback(() => {
+    setActiveCallId(null);
+    setCallDocked(false);
+    closeTheaterUrl();
+  }, [closeTheaterUrl]);
+
+  // Entering a call mirrors `/meet/<id>` with pushState only — the RealtimeKit
+  // client lives in this component, so a reload would drop the connection.
+  const joinCall = useCallback(
+    (
+      roomId: string,
+      preJoin?: {
+        micMuted?: boolean;
+        camMuted?: boolean;
+        cameraDeviceId?: string;
+        microphoneDeviceId?: string;
+        speakerDeviceId?: string;
+      },
+    ) => {
+      // Re-joining the room that is ALREADY live (a docked call's card) is a
+      // restore, not a fresh join: keep the pre-join mic/camera intent and the
+      // device picks the user set during the call.
+      const isRestore = activeCallIdRef.current === roomId;
+      if (!isRestore) {
+        setPreJoinMicMuted(Boolean(preJoin?.micMuted));
+        setPreJoinCamMuted(Boolean(preJoin?.camMuted));
+        setPreJoinCamera(preJoin?.cameraDeviceId ?? null);
+        setPreJoinMic(preJoin?.microphoneDeviceId ?? null);
+        setPreJoinSpeaker(preJoin?.speakerDeviceId ?? null);
+      }
+      setActiveCallId(roomId);
+      setCallDocked(false);
+      navigateWorkspace({ section: "meetings" }, { replace: true });
+      // A room created from the Meetings view is not in the mount-time
+      // workspace snapshot (the oRPC create path broadcasts nothing), so pull a
+      // fresh page. The `/public` fetch below is the guarantee; this keeps the
+      // room list itself in sync.
+      void refreshMeetingsSlice();
+      if (typeof window !== "undefined") {
+        const target = meetingRoomPath(roomId);
+        if (window.location.pathname !== target) {
+          window.history.pushState(null, "", target);
+        }
+      }
+    },
+    [navigateWorkspace, refreshMeetingsSlice],
+  );
+
+  const copyActiveCallLink = useCallback(() => {
+    if (!activeCallId || typeof window === "undefined") return;
+    const url = `${window.location.origin}${meetingRoomPath(activeCallId)}`;
+    void navigator.clipboard?.writeText(url).catch(() => {});
+    setLinkCopiedForRoom(activeCallId);
+    window.setTimeout(() => {
+      setLinkCopiedForRoom((current) => (current === activeCallId ? null : current));
+    }, 2400);
+  }, [activeCallId]);
+
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
     void refreshWorkspace();
@@ -1114,6 +1326,25 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     if (typeof window === "undefined") return;
 
     const applyLocationRoute = (replaceLegacyHash: boolean) => {
+      // A popped `/meet/<id>` URL is not a workspace route: it means the user
+      // navigated back into (or out of) the meeting room. With a live call we
+      // re-show the theater overlay instead of falling through to Mail; with no
+      // live call there is nothing to show, so rewrite the URL back to the
+      // workspace instead of leaving a dead meeting address in the bar.
+      const roomIdFromUrl = meetingRoomIdFromPath(window.location.pathname);
+      if (roomIdFromUrl !== null) {
+        if (activeCallIdRef.current !== null) {
+          setCallDocked(false);
+          return;
+        }
+        window.history.replaceState(null, "", buildWorkspacePath({ section: "meetings" }));
+      } else if (activeCallIdRef.current !== null) {
+        // Popped back out of the room URL into a workspace route: keep the call
+        // connected (the session hook never stops) and collapse to the PiP so
+        // the page the user navigated to stays readable.
+        setCallDocked(true);
+      }
+
       const parsed = parseWorkspaceRoute(window.location.pathname, window.location.hash);
       setSection(parsed.section);
       if (parsed.mailFolder) {
@@ -2385,9 +2616,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     if (res.ok) {
       const data = (await res.json()) as { meeting: MeetingRoomView };
       await refreshMeetingsSlice();
-      setActiveCallId(data.meeting.id);
-      setCallDocked(false);
-      navigateWorkspace({ section: "meetings" });
+      joinCall(data.meeting.id);
       notify(`Started video huddle: ${data.meeting.title}`);
     }
   }
@@ -2412,8 +2641,6 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     { id: "settings", label: "Settings", icon: Settings, group: "footer" },
     { id: "admin", label: "Admin", icon: Shield, group: "footer" },
   ];
-
-  const activeCall = workspace?.meetings.find((m) => m.id === activeCallId) ?? null;
 
   const activeMailbox = useMemo(
     () => liveMailboxes.find((m) => m.id === resolvedMailboxId) ?? liveMailboxes[0] ?? null,
@@ -2798,31 +3025,31 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     : "pb-8 md:pb-3.5",
               )}
             >
-              {/* Docked Active Video Call Banner when minimized */}
-              {activeCall && callDocked && (
-                <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5">
+              {/* Docked call banner — the PiP while the theater is minimised.
+                  Gated on `activeCallId` (never on the workspace room snapshot,
+                  which misses rooms created from the Meetings view or past the
+                  first page) so docking can never orphan a live call. The room
+                  session stays alive, so this only restores the overlay and the
+                  canonical room URL. */}
+              {callDocked && activeCallId && (
+                <div
+                  data-docked-call-banner
+                  className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5"
+                >
                   <div className="flex items-center gap-2 text-sm font-medium text-foreground">
                     <Radio className="size-4 text-state-success" aria-hidden="true" />
-                    <span>In call: {activeCall.title}</span>
+                    <span>In call: {activeMeetingTitle}</span>
                     <Badge tone="success">Cloudflare Realtime</Badge>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Button
-                      variant="primary"
-                      size="touch"
-                      onClick={() => {
-                        setCallDocked(false);
-                        navigateWorkspace({ section: "meetings" });
-                      }}
-                    >
+                    <Button variant="primary" size="touch" onClick={returnToCall}>
                       Return to call
                     </Button>
                     <Button
                       variant="destructive"
                       size="touch"
                       onClick={() => {
-                        setActiveCallId(null);
-                        setCallDocked(false);
+                        void meetingSession.actions.leave().finally(leaveActiveCall);
                       }}
                     >
                       Leave
@@ -3093,11 +3320,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                             ch.id,
                           )
                         }
-                        onJoinMeeting={(id) => {
-                          setActiveCallId(id);
-                          setCallDocked(false);
-                          navigateWorkspace({ section: "meetings" });
-                        }}
+                        onJoinMeeting={joinCall}
                         onOpenAgents={() => navigateWorkspace({ section: "agents" })}
                         onChannelMessagesLoaded={handleChannelMessagesLoaded}
                         onNotify={notify}
@@ -3122,26 +3345,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       mode={section}
                       events={workspace.calendarEvents}
                       meetings={workspace.meetings}
-                      activeCallId={callDocked ? null : activeCallId}
-                      currentUserId={workspace.user.id}
-                      currentUserName={workspace.user.displayName}
-                      onJoinCall={(id) => {
-                        setActiveCallId(id);
-                        setCallDocked(false);
-                        navigateWorkspace({ section: "meetings" });
-                      }}
-                      onLeaveCall={() => {
-                        setActiveCallId(null);
-                        setCallDocked(false);
-                      }}
-                      onMinimizeCall={() => setCallDocked(true)}
+                      activeCallId={activeCallId}
+                      onJoinCall={joinCall}
                       onCreateInstantMeeting={(title) => handleCreateMeeting(title)}
-                      onOpenChatChannel={(slug) => {
-                        if (activeCallId) {
-                          setCallDocked(true);
-                        }
-                        navigateWorkspace({ section: "chat", chatChannel: slug });
-                      }}
                     />
                   ) : section === "settings" ? (
                     <SettingsConnectionsView
@@ -4158,6 +4364,44 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             </div>
           </div>
         </div>
+      )}
+
+      {/* Fullscreen theater room overlay — mounted only while a call is live and
+          NOT docked. The session hook above stays mounted either way, so docking
+          collapses this overlay without ever dropping the WebRTC connection. */}
+      {meetingActivation.showTheater && activeCallId && (
+        <Suspense fallback={null}>
+          <MeetingRoomTheaterSession
+            session={meetingSession}
+            roomId={activeCallId}
+            roomTitle={activeMeetingTitle}
+            onDockCall={dockActiveCall}
+            onLeft={leaveActiveCall}
+            onOpenChatChannel={(slug) => {
+              setCallDocked(true);
+              closeTheaterUrl();
+              navigateWorkspace({ section: "chat", chatChannel: slug });
+            }}
+            currentUserId={workspace?.user.id ?? null}
+            onCopyGuestLink={copyActiveCallLink}
+            linkCopied={linkCopiedForRoom === activeCallId}
+            preview={
+              previewActive
+                ? {
+                    selfVideoTrack: theaterPreview.selfVideoTrack,
+                    screenShareTrack: theaterPreview.screenShareTrack,
+                    error: theaterPreview.error,
+                    micMuted: preJoinMicMuted,
+                    camMuted: preJoinCamMuted,
+                    onToggleMic: () => setPreJoinMicMuted((prev) => !prev),
+                    onToggleCamera: () => setPreJoinCamMuted((prev) => !prev),
+                    onToggleScreenShare: theaterPreview.onToggleScreenShare,
+                    onStopScreenShare: theaterPreview.onStopScreenShare,
+                  }
+                : null
+            }
+          />
+        </Suspense>
       )}
 
       {/* FlyCockpit Sileo Toast Container */}

@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   applyInitialRealtimeDevices,
   isConcreteMediaDeviceId,
+  parseActiveSpeakerPeerId,
   type RtkSelfLike,
 } from "./useRealtimeMeeting.ts";
 
@@ -174,5 +177,54 @@ describe("useRealtimeMeeting device selection helpers", () => {
     expect(calls).toEqual(["enableVideo", "enableAudio"]);
     expect(self.videoEnabled).toBe(true);
     expect(self.audioEnabled).toBe(true);
+  });
+});
+
+describe("parseActiveSpeakerPeerId", () => {
+  it("reads the peerId from a real activeSpeaker payload", () => {
+    expect(parseActiveSpeakerPeerId({ peerId: "peer-1", volume: 0.42 })).toBe("peer-1");
+  });
+
+  it("degrades to null for any payload the SDK could not have sent", () => {
+    expect(parseActiveSpeakerPeerId(null)).toBeNull();
+    expect(parseActiveSpeakerPeerId(undefined)).toBeNull();
+    expect(parseActiveSpeakerPeerId("peer-1")).toBeNull();
+    expect(parseActiveSpeakerPeerId({})).toBeNull();
+    expect(parseActiveSpeakerPeerId({ peerId: "" })).toBeNull();
+    expect(parseActiveSpeakerPeerId({ peerId: 42 })).toBeNull();
+    expect(parseActiveSpeakerPeerId({ volume: 0.9 })).toBeNull();
+  });
+});
+
+/**
+ * `@cloudflare/realtimekit` emits `roomLeft` for transient conditions
+ * (`disconnected` / `failed`) and then reconnects via `roomJoined
+ * { reconnected: true }`. Only terminal states may be surfaced as an exit —
+ * otherwise a brief socket blip ends a healthy call. There is no DOM env here,
+ * so this pins the guard in source.
+ */
+describe("roomLeft handling", () => {
+  const hookSource = readFileSync(resolve(import.meta.dirname, "useRealtimeMeeting.ts"), "utf8");
+
+  it("filters transient roomLeft states before signalling an exit", () => {
+    expect(hookSource).toContain("isTerminalRoomLeftState");
+    expect(hookSource).toMatch(/if \(!isTerminalRoomLeftState\(state\)\) \{/);
+    // The exit signal must sit after the transient early-return.
+    const guardIndex = hookSource.indexOf("if (!isTerminalRoomLeftState(state)) {");
+    const signalIndex = hookSource.indexOf("onKickedOrLeftRef.current?.(state);", guardIndex);
+    expect(signalIndex).toBeGreaterThan(guardIndex);
+  });
+
+  it("does not mark a transient blip as a completed leave", () => {
+    // `hasLeft` gates the unmount cleanup's `meeting.leave()`: setting it on a
+    // transient blip would skip leaving the room properly on unmount.
+    const guardIndex = hookSource.indexOf("if (!isTerminalRoomLeftState(state)) {");
+    const guardEnd = hookSource.indexOf("return;", guardIndex);
+    expect(guardEnd).toBeGreaterThan(guardIndex);
+    const transientBranch = hookSource.slice(guardIndex, guardEnd);
+    expect(transientBranch.indexOf("hasLeft = true")).toBe(-1);
+    // The terminal branch right after it is the one that sets `hasLeft`.
+    const terminalBranch = hookSource.slice(guardEnd, guardEnd + 300);
+    expect(terminalBranch).toContain("hasLeft = true;");
   });
 });

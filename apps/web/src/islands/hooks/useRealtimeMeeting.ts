@@ -1,4 +1,5 @@
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { isTerminalRoomLeftState } from "../../lib/meeting-session-state.ts";
 
 export type RealtimeConnectionState = "idle" | "connecting" | "connected" | "error";
 
@@ -71,6 +72,12 @@ export interface UseRealtimeMeetingResult {
   self: RealtimeSelfState;
   remoteParticipants: RealtimeRemoteParticipant[];
   activeScreenShare: RealtimeActiveScreenShare | null;
+  /**
+   * Peer id reported by the SDK `activeSpeaker` event (loudest speaker), or
+   * `null` when the SDK does not emit the event / nobody is speaking. Optional
+   * capability: degrades to `null` and never changes other behaviour.
+   */
+  activeSpeakerId: string | null;
   devices: RealtimeDevicesState;
   switchingDevice: "camera" | "microphone" | "speaker" | null;
   setAudioEnabled: (enabled: boolean) => Promise<void>;
@@ -154,6 +161,13 @@ export interface RtkClientLike {
   readonly self: RtkSelfLike;
   readonly participants: {
     readonly joined: RtkParticipantMapLike;
+    /**
+     * `Participants` is itself an emitter and publishes `activeSpeaker`
+     * (`{ peerId, volume }`). Older SDK builds may omit it, so both are
+     * optional and every call site feature-detects with `typeof … === "function"`.
+     */
+    on?(event: string, listener: (...args: unknown[]) => void): unknown;
+    off?(event: string, listener: (...args: unknown[]) => void): unknown;
   };
 }
 
@@ -351,6 +365,19 @@ export function isRealtimeKitAuthToken(
   return trimmed.split(".").length === 3;
 }
 
+/**
+ * Extracts the speaking peer id from a RealtimeKit `activeSpeaker` payload
+ * (`{ peerId, volume }`). Anything unexpected degrades to `null` so a missing or
+ * reshaped payload can never light up the wrong tile's speaker ring.
+ */
+export function parseActiveSpeakerPeerId(payload: unknown): string | null {
+  const peerId =
+    payload && typeof payload === "object" && "peerId" in payload
+      ? (payload as { peerId?: unknown }).peerId
+      : null;
+  return typeof peerId === "string" && peerId.length > 0 ? peerId : null;
+}
+
 export function useRealtimeMeeting({
   authToken,
   enabled,
@@ -371,6 +398,7 @@ export function useRealtimeMeeting({
   const [activeScreenShare, setActiveScreenShare] = useState<RealtimeActiveScreenShare | null>(
     null,
   );
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [devices, setDevices] = useState<RealtimeDevicesState>(EMPTY_DEVICES);
   const [switchingDevice, setSwitchingDevice] = useState<
     "camera" | "microphone" | "speaker" | null
@@ -523,6 +551,7 @@ export function useRealtimeMeeting({
       setSelfState(EMPTY_SELF);
       setRemoteParticipants([]);
       setActiveScreenShare(null);
+      setActiveSpeakerId(null);
       setDevices(EMPTY_DEVICES);
       setSwitchingDevice(null);
       return;
@@ -665,10 +694,23 @@ export function useRealtimeMeeting({
           }
         };
 
+        // Active-speaker ring: `participants` emits `activeSpeaker` with
+        // `{ peerId, volume }`. Absent on SDK builds without it — stay `null`.
+        const onActiveSpeaker = (payload: unknown) => {
+          if (cancelled) return;
+          setActiveSpeakerId(parseActiveSpeakerPeerId(payload));
+        };
+        const hasActiveSpeakerEvent = typeof meeting.participants.on === "function";
+        if (hasActiveSpeakerEvent) {
+          meeting.participants.on?.("activeSpeaker", onActiveSpeaker);
+        }
+
+        // The SDK emits `roomLeft` for transient conditions too (`disconnected`,
+        // `failed`) and then reconnects through `roomJoined { reconnected: true }`.
+        // Acting on those would end a healthy call, so only terminal states
+        // (`ended` / `kicked` / `rejected`) are surfaced as an exit.
         const onRoomLeft = (payload: unknown) => {
           if (cancelled) return;
-          hasLeft = true;
-          syncFromMeeting(meeting);
           const state =
             payload &&
             typeof payload === "object" &&
@@ -676,6 +718,14 @@ export function useRealtimeMeeting({
             typeof (payload as { state?: unknown }).state === "string"
               ? (payload as { state: string }).state
               : "left";
+          if (!isTerminalRoomLeftState(state)) {
+            // Transient: keep `hasLeft` false so the cleanup path still leaves
+            // the room properly if the component unmounts mid-reconnect.
+            syncFromMeeting(meeting);
+            return;
+          }
+          hasLeft = true;
+          syncFromMeeting(meeting);
           if (!userInitiatedLeaveRef.current) {
             onKickedOrLeftRef.current?.(state);
           }
@@ -714,6 +764,18 @@ export function useRealtimeMeeting({
           syncFromMeeting(meeting);
         };
 
+        // After a transient `roomLeft` the SDK reconnects and emits
+        // `roomJoined { reconnected: true }`. Resync so tiles, self state and
+        // the device list are accurate again without a component remount.
+        const onRoomJoined = () => {
+          if (cancelled) return;
+          hasLeft = false;
+          syncParticipantListeners(meeting);
+          syncFromMeeting(meeting);
+          void syncDevicesFromMeeting(meeting);
+          setConnectionState("connected");
+        };
+
         meeting.self.on("videoUpdate", onSelfUpdate);
         meeting.self.on("audioUpdate", onSelfUpdate);
         meeting.self.on("screenShareUpdate", onSelfUpdate);
@@ -721,6 +783,7 @@ export function useRealtimeMeeting({
         meeting.self.on("deviceListUpdate", onDeviceListUpdate);
         meeting.self.on("autoplayError", onAutoplayError);
         meeting.self.on("roomLeft", onRoomLeft);
+        meeting.self.on("roomJoined", onRoomJoined);
 
         meeting.participants.joined.on("participantJoined", onParticipantJoined);
         meeting.participants.joined.on("participantLeft", onParticipantLeft);
@@ -735,10 +798,14 @@ export function useRealtimeMeeting({
           () => meeting.self.off("deviceListUpdate", onDeviceListUpdate),
           () => meeting.self.off("autoplayError", onAutoplayError),
           () => meeting.self.off("roomLeft", onRoomLeft),
+          () => meeting.self.off("roomJoined", onRoomJoined),
           () => meeting.participants.joined.off("participantJoined", onParticipantJoined),
           () => meeting.participants.joined.off("participantLeft", onParticipantLeft),
           () => meeting.participants.joined.off("participantsUpdate", onParticipantsUpdate),
           () => meeting.participants.joined.off("participantsCleared", onParticipantsCleared),
+          ...(hasActiveSpeakerEvent
+            ? [() => meeting.participants.off?.("activeSpeaker", onActiveSpeaker)]
+            : []),
         );
 
         await meeting.join();
@@ -967,6 +1034,7 @@ export function useRealtimeMeeting({
     self: selfState,
     remoteParticipants,
     activeScreenShare,
+    activeSpeakerId,
     devices,
     switchingDevice,
     setAudioEnabled,

@@ -1,0 +1,29 @@
+---
+// Legacy alias: `/meet/<id>` is the canonical meeting room URL (copied guest
+// links, RSVP emails and calendar invites all emit it).
+//
+// This is a real page rather than an `astro.config` `redirects` entry because
+// Astro's build-time redirect renderer drops the query string, and meeting
+// links carry join parameters (`?mock=default&mockRole=user`, passcodes, ...).
+//
+// 302 (not 301/308) so browsers never cache the alias after the canonical URL
+// changes or the meeting is deleted.
+//
+// This static-prefix route outranks `[...workspace].astro`; `/meeting` is not a
+// workspace section (`isWorkspacePath("/meeting/abc") === false`), so the
+// workspace 404 gate needs no change.
+export const prerender = false;
+
+import { resolveMeetAliasPath } from "../../lib/meeting-session-state.ts";
+
+const target = resolveMeetAliasPath(Astro.url.pathname, Astro.url.search);
+
+if (!target) {
+  Astro.response.headers.set("Content-Type", "text/plain; charset=utf-8");
+  Astro.response.headers.set("Cache-Control", "no-store");
+  return new Response("Meeting room not found", { status: 404 });
+}
+
+Astro.response.headers.set("Cache-Control", "no-store");
+return Astro.redirect(target, 302);
+---
