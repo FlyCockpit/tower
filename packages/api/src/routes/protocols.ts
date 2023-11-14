@@ -57,6 +57,7 @@ import {
   type MailMessageStatus,
   type MeetingRecordingWithMeetingTitle,
   nowIso,
+  SendRateLimitExceededError,
   type TowerEnvBindings,
   type UserCalendarRecord,
 } from "@tower/db";
@@ -1025,21 +1026,11 @@ async function executeOutboundSendPipeline(
     };
   }
 
-  // 4. Send rate limits & mailbox storage quota
+  // 4. Mailbox storage quota (send rate limits are reserved atomically inside
+  // createQueuedSendAtomic below, whose SendRateLimitExceededError is mapped to the
+  // SEND_RATE_LIMIT_EXCEEDED contract — this also fixes the missing >0 guard, so a
+  // 0 limit now correctly means unlimited, and mailbox hour/day windows are enforced.)
   const settings = await repos.ops.getWorkspaceSettings();
-  const rateCounts = await repos.mail.getSendRateCounts(actor.user.id, mailbox.id);
-  if (
-    rateCounts.userLastMinute + deliverableCount > settings.sendingLimitPerMinute ||
-    rateCounts.userLastHour + deliverableCount > settings.sendingLimitPerHour ||
-    rateCounts.userLastDay + deliverableCount > settings.sendingLimitPerDay
-  ) {
-    return {
-      ok: false,
-      status: 429,
-      error: "Outbound sending rate limit exceeded",
-      code: "SEND_RATE_LIMIT_EXCEEDED",
-    };
-  }
 
   const attachmentBytes = parsedAttachments.reduce((sum, att) => sum + att.sizeBytes, 0);
   const estimatedBytes =
@@ -1471,6 +1462,12 @@ async function executeOutboundSendPipeline(
       textBody: input.text,
       htmlBody: sanitized?.html ?? null,
       transportId: input.transactional?.transportId ?? null,
+      sendRateLimit: {
+        userId: actor.user.id,
+        perMinute: settings.sendingLimitPerMinute,
+        perHour: settings.sendingLimitPerHour,
+        perDay: settings.sendingLimitPerDay,
+      },
     });
 
     let enqueued = false;
@@ -1525,7 +1522,6 @@ async function executeOutboundSendPipeline(
             ),
         ]);
       }
-      await repos.mail.recordSendRateEvent(actor.user.id, mailbox.id, deliverableCount);
       await repos.mail.bumpJmapState(mailbox.id, "email");
       const outboundQueue = getOutboundMailQueue(runtime.getEnv());
       if (outboundQueue) {
@@ -1568,6 +1564,14 @@ async function executeOutboundSendPipeline(
   } catch (err) {
     if (quotaReserve.reserved) {
       await releaseTransactionalQuota();
+    }
+    if (err instanceof SendRateLimitExceededError) {
+      return {
+        ok: false,
+        status: 429,
+        error: "Outbound sending rate limit exceeded",
+        code: "SEND_RATE_LIMIT_EXCEEDED",
+      };
     }
     if (err instanceof IdempotencyConflictError) {
       return {
@@ -8455,19 +8459,9 @@ ${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
         return 0;
       }
 
+      // Send rate limits are reserved atomically per recipient inside
+      // createQueuedSendAtomic below; the loop breaks when a limit is hit.
       const workspaceSettings = await repos.ops.getWorkspaceSettings();
-      const rateCounts = await repos.mail.getSendRateCounts(actor.user.id, senderMailbox.id);
-      if (
-        (workspaceSettings.sendingLimitPerMinute > 0 &&
-          rateCounts.userLastMinute + deliverable.length >
-            workspaceSettings.sendingLimitPerMinute) ||
-        (workspaceSettings.sendingLimitPerHour > 0 &&
-          rateCounts.userLastHour + deliverable.length > workspaceSettings.sendingLimitPerHour) ||
-        (workspaceSettings.sendingLimitPerDay > 0 &&
-          rateCounts.userLastDay + deliverable.length > workspaceSettings.sendingLimitPerDay)
-      ) {
-        return 0;
-      }
 
       const domain = await repos.mail.getDomainById(senderMailbox.domainId);
       const organizerEmail = `${senderMailbox.localPart}@${domain?.hostname ?? "tower.local"}`;
@@ -8536,6 +8530,12 @@ ${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
             subject: subjectLine,
             textBody: `${subjectLine}\nWhen: ${event.startsAt} - ${event.endsAt} (${event.timezone})`,
             transportId: activeTransport?.id ?? null,
+            sendRateLimit: {
+              userId: actor.user.id,
+              perMinute: workspaceSettings.sendingLimitPerMinute,
+              perHour: workspaceSettings.sendingLimitPerHour,
+              perDay: workspaceSettings.sendingLimitPerDay,
+            },
           });
           const icsBytes = utf8Encoder.encode(icsContent);
           const icsSha = await sha256Hex(icsBytes);
@@ -8560,7 +8560,6 @@ ${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
             r2Key: icsR2Key,
             sha256: icsSha,
           });
-          await repos.mail.recordSendRateEvent(actor.user.id, senderMailbox.id, 1);
           await outboundQueue.send({
             type: "outbound_mail",
             jobId: queued.sendJob.id,
@@ -8568,7 +8567,8 @@ ${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
             mailboxId: senderMailbox.id,
           });
           enqueued += 1;
-        } catch {
+        } catch (err) {
+          if (err instanceof SendRateLimitExceededError) break;
           // Non-fatal best-effort iMIP dispatch
         }
       }

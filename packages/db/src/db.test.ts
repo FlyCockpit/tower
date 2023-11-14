@@ -15,6 +15,7 @@ import {
   type LocalD1Database,
   MailRepository,
   PushEndpointOwnershipError,
+  SendRateLimitExceededError,
   seedDemoWorkspace,
   sha256Hex,
 } from "./index.ts";
@@ -3386,7 +3387,285 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
       mailboxLastDay: 18,
     });
 
+    // Atomically reserved send-rate events respect every window boundary
+    const reserveNow = new Date(nowMs).toISOString();
+    const reserveNowMs = nowMs;
+    const minuteRace = await Promise.all([
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 2,
+        perMinute: 4,
+        perHour: 100,
+        perDay: 100,
+        now: reserveNow,
+      }),
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 2,
+        perMinute: 4,
+        perHour: 100,
+        perDay: 100,
+        now: reserveNow,
+      }),
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 2,
+        perMinute: 4,
+        perHour: 100,
+        perDay: 100,
+        now: reserveNow,
+      }),
+    ]);
+    // Existing minute total is already 3, so a 2-recipient request straddles perMinute=4.
+    expect(minuteRace.filter((r) => r.reserved)).toHaveLength(0);
+    expect(minuteRace.filter((r) => !r.reserved)).toHaveLength(3);
+    const minuteRejected = minuteRace.find((r) => !r.reserved);
+    expect(minuteRejected?.exceededWindow).toBe("minute");
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, reserveNowMs)).userLastMinute,
+    ).toBe(3);
+
+    // A 1-recipient reservation fits exactly at the cap; releasing it is safe to repeat.
+    const reservedMinute = await mailRepo.reserveSendRateAtomic({
+      userId: user.id,
+      mailboxId: mailbox.id,
+      recipientCount: 1,
+      perMinute: 4,
+      perHour: 100,
+      perDay: 100,
+      now: reserveNow,
+    });
+    expect(reservedMinute.reserved).toBe(true);
+    if (!reservedMinute.reserved) throw new Error("Expected one minute reservation");
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, reserveNowMs)).userLastMinute,
+    ).toBe(4);
+    await mailRepo.releaseSendRateReservation(reservedMinute.eventId);
+    await mailRepo.releaseSendRateReservation(reservedMinute.eventId);
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, reserveNowMs)).userLastMinute,
+    ).toBe(3);
+
+    // A multi-recipient request that would straddle a limit is rejected without inserting a row
+    const straddle = await mailRepo.reserveSendRateAtomic({
+      userId: user.id,
+      mailboxId: mailbox.id,
+      recipientCount: 2,
+      perMinute: 4,
+      perHour: 100,
+      perDay: 100,
+      now: reserveNow,
+    });
+    expect(straddle).toEqual(
+      expect.objectContaining({ reserved: false, exceededWindow: "minute" }),
+    );
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, reserveNowMs)).userLastMinute,
+    ).toBe(3);
+
+    // Hour and day windows fail closed under concurrent distinct reservations
+    const hourRace = await Promise.all([
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 3,
+        perMinute: 100,
+        perHour: 10,
+        perDay: 100,
+        now: reserveNow,
+      }),
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 3,
+        perMinute: 100,
+        perHour: 10,
+        perDay: 100,
+        now: reserveNow,
+      }),
+    ]);
+    // Existing hour total is 8, so exactly one 3-recipient reservation would exceed 10.
+    expect(hourRace.filter((r) => r.reserved)).toHaveLength(0);
+    expect(hourRace.find((r) => !r.reserved)?.exceededWindow).toBe("hour");
+
+    const dayRace = await Promise.all([
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 1,
+        perMinute: 100,
+        perHour: 100,
+        perDay: 19,
+        now: reserveNow,
+      }),
+      mailRepo.reserveSendRateAtomic({
+        userId: user.id,
+        mailboxId: mailbox.id,
+        recipientCount: 1,
+        perMinute: 100,
+        perHour: 100,
+        perDay: 19,
+        now: reserveNow,
+      }),
+    ]);
+    expect(dayRace.filter((r) => r.reserved)).toHaveLength(1);
+    expect(dayRace.find((r) => !r.reserved)?.exceededWindow).toBe("day");
+    const reservedDay = dayRace.find((r) => r.reserved);
+    if (!reservedDay?.reserved) throw new Error("Expected one day reservation");
+    await mailRepo.releaseSendRateReservation(reservedDay.eventId);
+
+    // Mailbox-scoped hour/day predicates also block another user sharing the mailbox limits
+    const otherUser = await authRepo.createUser({
+      email: "rate-other@tower.local",
+      displayName: "Rate Other",
+    });
+    const mailboxBlocked = await mailRepo.reserveSendRateAtomic({
+      userId: otherUser.id,
+      mailboxId: mailbox.id,
+      recipientCount: 3,
+      perMinute: 100,
+      perHour: 10,
+      perDay: 100,
+      now: reserveNow,
+    });
+    expect(mailboxBlocked).toEqual(
+      expect.objectContaining({ reserved: false, exceededWindow: "hour" }),
+    );
+
+    // Zero limits mean unlimited without charging beyond the requested recipients
+    const unlimited = await mailRepo.reserveSendRateAtomic({
+      userId: otherUser.id,
+      mailboxId: mailbox.id,
+      recipientCount: 100,
+      perMinute: 0,
+      perHour: 0,
+      perDay: 0,
+      now: reserveNow,
+    });
+    expect(unlimited.reserved).toBe(true);
+    if (!unlimited.reserved) throw new Error("Expected unlimited reservation");
+    await mailRepo.releaseSendRateReservation(unlimited.eventId);
+
+    // createQueuedSendAtomic reserves atomically: concurrent distinct keys stop at the cap
+    const queuedNowMs = Date.UTC(2026, 10, 16, 15, 0, 0);
+    const queuedNow = new Date(queuedNowMs).toISOString();
+    const queuedInput = (key: string) => ({
+      mailboxId: mailbox.id,
+      idempotencyKey: key,
+      fromName: "Rate Sender",
+      fromAddress: "rate@suite.tower.local",
+      to: ["one@example.org", "two@example.org"],
+      subject: `Rate queued ${key}`,
+      textBody: "Rate-limited queued send",
+      now: queuedNow,
+      sendRateLimit: {
+        userId: user.id,
+        perMinute: 4,
+        perHour: 100,
+        perDay: 100,
+      },
+    });
+    const queuedResults = await Promise.allSettled([
+      mailRepo.createQueuedSendAtomic(queuedInput("rate-distinct-a")),
+      mailRepo.createQueuedSendAtomic(queuedInput("rate-distinct-b")),
+      mailRepo.createQueuedSendAtomic(queuedInput("rate-distinct-c")),
+    ]);
+    expect(queuedResults.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    const queuedRejected = queuedResults.filter((r) => r.status === "rejected");
+    expect(queuedRejected).toHaveLength(1);
+    expect(
+      queuedRejected.every(
+        (r) => r.status === "rejected" && r.reason instanceof SendRateLimitExceededError,
+      ),
+    ).toBe(true);
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, queuedNowMs)).userLastMinute,
+    ).toBe(4);
+
+    // Sequential replay at the cap returns the accepted send without another charge
+    const firstQueued = queuedResults.find((r) => r.status === "fulfilled");
+    if (!firstQueued || firstQueued.status !== "fulfilled") {
+      throw new Error("Expected one fulfilled queued send");
+    }
+    const firstKey =
+      firstQueued.value.message.subject === "Rate queued rate-distinct-a"
+        ? "rate-distinct-a"
+        : firstQueued.value.message.subject === "Rate queued rate-distinct-b"
+          ? "rate-distinct-b"
+          : "rate-distinct-c";
+    const replayAtCap = await mailRepo.createQueuedSendAtomic(queuedInput(firstKey));
+    expect(replayAtCap.replayed).toBe(true);
+    expect(replayAtCap.message.id).toBe(firstQueued.value.message.id);
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, queuedNowMs)).userLastMinute,
+    ).toBe(4);
+
+    // Concurrent same-key sends charge once and both observe the same accepted send
+    const sameKeyNowMs = Date.UTC(2026, 10, 17, 15, 0, 0);
+    const sameKeyNow = new Date(sameKeyNowMs).toISOString();
+    const sameKeyInput = {
+      mailboxId: mailbox.id,
+      idempotencyKey: "rate-same-key",
+      fromName: "Rate Sender",
+      fromAddress: "rate@suite.tower.local",
+      to: ["same@example.org"],
+      subject: "Same key rate queued",
+      textBody: "Concurrent same-key send",
+      now: sameKeyNow,
+      sendRateLimit: { userId: user.id, perMinute: 1, perHour: 100, perDay: 100 },
+    };
+    const [sameA, sameB] = await Promise.all([
+      mailRepo.createQueuedSendAtomic(sameKeyInput),
+      mailRepo.createQueuedSendAtomic(sameKeyInput),
+    ]);
+    expect(sameA.message.id).toBe(sameB.message.id);
+    expect([sameA.replayed, sameB.replayed].sort()).toEqual([false, true]);
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, sameKeyNowMs)).userLastMinute,
+    ).toBe(1);
+
+    // A forced batch failure releases the reservation instead of leaking a charge
+    const existingMessage = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      direction: "outbound",
+      status: "received",
+      fromName: "Existing",
+      fromAddress: "existing@suite.tower.local",
+      to: ["existing@example.org"],
+      subject: "Existing rate message",
+      textBody: "Existing body",
+    });
+    const failureNowMs = Date.UTC(2026, 10, 18, 15, 0, 0);
+    const failureNow = new Date(failureNowMs).toISOString();
+    await expect(
+      mailRepo.createQueuedSendAtomic({
+        mailboxId: mailbox.id,
+        messageId: existingMessage.id,
+        idempotencyKey: "rate-forced-failure",
+        fromName: "Rate Sender",
+        fromAddress: "rate@suite.tower.local",
+        to: ["failure@example.org"],
+        subject: "Forced failure send",
+        textBody: "This batch must fail",
+        now: failureNow,
+        sendRateLimit: { userId: user.id, perMinute: 10, perHour: 100, perDay: 100 },
+      }),
+    ).rejects.toThrow();
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, failureNowMs)).userLastMinute,
+    ).toBe(0);
+    expect(
+      await db
+        .prepare("SELECT COUNT(*) AS count FROM mail_send_rate_events WHERE created_at = ?")
+        .bind(failureNow)
+        .first("count"),
+    ).toBe(0);
+
     // Storage quotas recount + Snooze wake + Dual-slot FTS5 rebuild
+    const storageBeforeRate = await mailRepo.recountMailboxStorageUsed(mailbox.id);
     const m1 = await mailRepo.insertMessage({
       mailboxId: mailbox.id,
       direction: "inbound",
@@ -3408,8 +3687,10 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
       r2Key: "inbound/notes-quota.txt",
     });
 
+    // Rate-section queued sends also live in this mailbox, so assert the delta.
+    expect(storageBeforeRate).toBeGreaterThan(0);
     const usedBytes = await mailRepo.recountMailboxStorageUsed(mailbox.id);
-    expect(usedBytes).toBe(m1.sizeBytes + 500);
+    expect(usedBytes - storageBeforeRate).toBe(m1.sizeBytes + 500);
     const allUsed = await mailRepo.recountAllMailboxStorageUsed();
     expect(allUsed[mailbox.id]).toBe(usedBytes);
     expect((await mailRepo.getMailboxById(mailbox.id))?.storageUsedBytes).toBe(usedBytes);
@@ -3435,17 +3716,18 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
     // Dual-slot FTS5 rebuild: a -> b -> a
     const beforeFts = await mailRepo.getFtsStatus();
     expect(beforeFts.activeSlot).toBe("a");
-    expect(beforeFts.indexedCount).toBe(1);
+    // Rate-section queued sends are also indexed in this mailbox.
+    expect(beforeFts.indexedCount).toBeGreaterThanOrEqual(1);
 
     const job1 = await mailRepo.rebuildFtsIndex(user.id);
     expect(job1.status).toBe("completed");
     expect(job1.targetSlot).toBe("b");
-    expect(job1.processedCount).toBe(1);
+    expect(job1.processedCount).toBe(beforeFts.indexedCount);
 
     const afterFts1 = await mailRepo.getFtsStatus();
     expect(afterFts1.activeSlot).toBe("b");
     expect(afterFts1.rebuildingSlot).toBeNull();
-    expect(afterFts1.indexedCount).toBe(1);
+    expect(afterFts1.indexedCount).toBe(beforeFts.indexedCount);
     expect(afterFts1.recentJobs[0]?.id).toBe(job1.id);
     expect((await mailRepo.searchMessages(mailbox.id, "phoenix")).map((m) => m.id)).toEqual([
       m1.id,

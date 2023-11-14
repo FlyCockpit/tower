@@ -89,6 +89,7 @@ import {
   normalizeCollisionKey,
   nowIso,
   parseMboxrd,
+  SendRateLimitExceededError,
   type TowerEnvBindings,
   type UploadedAttachmentRecord,
 } from "@tower/db";
@@ -135,6 +136,10 @@ function isUniqueConstraintError(err: unknown): boolean {
 
 function isMailAdmin(actor: ActorContext): boolean {
   return isAdminOrOwner(actor) || actor.user.role === "mail_admin";
+}
+
+function sendRateLimitRetryAfter(window: "minute" | "hour" | "day"): string {
+  return window === "minute" ? "60" : window === "hour" ? "3600" : "86400";
 }
 
 function formatMailMessageView(
@@ -1680,52 +1685,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       );
     }
 
-    // Org sending rate limits check (only for new non-replayed sends)
+    // Org sending rate limits are now reserved atomically inside createQueuedSendAtomic
+    // (see the non-DLP queued-send call below); no read-compare pre-check here.
     const workspaceSettings = await repos.ops.getWorkspaceSettings();
-    if (!existingIdem) {
-      const rateCounts = await repos.mail.getSendRateCounts(actor.user.id, mailbox.id);
-      if (
-        workspaceSettings.sendingLimitPerMinute > 0 &&
-        rateCounts.userLastMinute + deliverableCount > workspaceSettings.sendingLimitPerMinute
-      ) {
-        return c.json(
-          {
-            error: "Sending rate limit per minute exceeded",
-            code: "RATE_LIMIT_EXCEEDED",
-          },
-          429,
-          { "Retry-After": "60" },
-        );
-      }
-      if (
-        workspaceSettings.sendingLimitPerHour > 0 &&
-        (rateCounts.userLastHour + deliverableCount > workspaceSettings.sendingLimitPerHour ||
-          rateCounts.mailboxLastHour + deliverableCount > workspaceSettings.sendingLimitPerHour)
-      ) {
-        return c.json(
-          {
-            error: "Sending rate limit per hour exceeded",
-            code: "RATE_LIMIT_EXCEEDED",
-          },
-          429,
-          { "Retry-After": "3600" },
-        );
-      }
-      if (
-        workspaceSettings.sendingLimitPerDay > 0 &&
-        (rateCounts.userLastDay + deliverableCount > workspaceSettings.sendingLimitPerDay ||
-          rateCounts.mailboxLastDay + deliverableCount > workspaceSettings.sendingLimitPerDay)
-      ) {
-        return c.json(
-          {
-            error: "Sending rate limit per day exceeded",
-            code: "RATE_LIMIT_EXCEEDED",
-          },
-          429,
-          { "Retry-After": "86400" },
-        );
-      }
-    }
 
     // Resolve threadId from inReplyTo / references if replying to an existing thread in this mailbox
     let resolvedThreadId: string | undefined;
@@ -2057,6 +2019,12 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         textBody: parsed.data.text,
         htmlBody: sanitized?.html ?? null,
         scheduledAt: normalizedScheduledAt,
+        sendRateLimit: {
+          userId: actor.user.id,
+          perMinute: workspaceSettings.sendingLimitPerMinute,
+          perHour: workspaceSettings.sendingLimitPerHour,
+          perDay: workspaceSettings.sendingLimitPerDay,
+        },
       });
 
       let boundAttachments: MailAttachmentRecord[] = [];
@@ -2077,7 +2045,6 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
             if (!(draftErr instanceof LegalHoldActiveError)) throw draftErr;
           }
         }
-        await repos.mail.recordSendRateEvent(actor.user.id, mailbox.id, deliverableCount);
         await repos.mail.bumpJmapState(mailbox.id, "email");
 
         const outboundQueue = getOutboundMailQueue(runtime.getEnv());
@@ -2144,6 +2111,11 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         result.replayed ? 200 : 201,
       );
     } catch (err) {
+      if (err instanceof SendRateLimitExceededError) {
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
+      }
       if (err instanceof IdempotencyConflictError) {
         return c.json({ error: err.message }, 409);
       }
@@ -2565,50 +2537,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       );
     }
 
-    // Org sending rate limits check
+    // Org sending rate limits are reserved atomically inside createQueuedSendAtomic
+    // below (this RSVP reply now charges 1 against the limits, as specified).
     const workspaceSettings = await repos.ops.getWorkspaceSettings();
-    const rateCounts = await repos.mail.getSendRateCounts(actor.user.id, mailbox.id);
-    if (
-      workspaceSettings.sendingLimitPerMinute > 0 &&
-      rateCounts.userLastMinute + 1 > workspaceSettings.sendingLimitPerMinute
-    ) {
-      return c.json(
-        {
-          error: "Sending rate limit per minute exceeded",
-          code: "RATE_LIMIT_EXCEEDED",
-        },
-        429,
-        { "Retry-After": "60" },
-      );
-    }
-    if (
-      workspaceSettings.sendingLimitPerHour > 0 &&
-      (rateCounts.userLastHour + 1 > workspaceSettings.sendingLimitPerHour ||
-        rateCounts.mailboxLastHour + 1 > workspaceSettings.sendingLimitPerHour)
-    ) {
-      return c.json(
-        {
-          error: "Sending rate limit per hour exceeded",
-          code: "RATE_LIMIT_EXCEEDED",
-        },
-        429,
-        { "Retry-After": "3600" },
-      );
-    }
-    if (
-      workspaceSettings.sendingLimitPerDay > 0 &&
-      (rateCounts.userLastDay + 1 > workspaceSettings.sendingLimitPerDay ||
-        rateCounts.mailboxLastDay + 1 > workspaceSettings.sendingLimitPerDay)
-    ) {
-      return c.json(
-        {
-          error: "Sending rate limit per day exceeded",
-          code: "RATE_LIMIT_EXCEEDED",
-        },
-        429,
-        { "Retry-After": "86400" },
-      );
-    }
 
     // Live agent external-mail approval policy check
     let agentExternalApprovalHold = false;
@@ -2908,8 +2839,19 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           replyMessageId: preReplyMessageId,
           sendJobId: preSendJobId,
         }),
+        sendRateLimit: {
+          userId: actor.user.id,
+          perMinute: workspaceSettings.sendingLimitPerMinute,
+          perHour: workspaceSettings.sendingLimitPerHour,
+          perDay: workspaceSettings.sendingLimitPerDay,
+        },
       });
     } catch (err) {
+      if (err instanceof SendRateLimitExceededError) {
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
+      }
       if (err instanceof IdempotencyConflictError) {
         return c.json({ error: err.message, code: "RSVP_IDEMPOTENCY_CONFLICT" }, 409);
       }
