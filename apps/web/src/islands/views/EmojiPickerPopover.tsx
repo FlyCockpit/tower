@@ -407,7 +407,7 @@ function EmojiPickerContent({ onSelect, onClose }: EmojiPickerContentProps) {
       )}
 
       {/* Emoji grid */}
-      <div className="mt-1.5 max-h-48 overflow-y-auto overscroll-contain">
+      <div className="mt-1.5 max-h-48 overflow-y-auto">
         {!trimmedQuery && activeCategoryMeta && (
           <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
             {activeCategoryMeta.label}

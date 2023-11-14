@@ -2647,6 +2647,7 @@ export function ChatView({
               <div
                 ref={messagesScrollRef}
                 onScroll={handleMessagesScroll}
+                data-overscroll-pane=""
                 className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overscroll-contain p-3 sm:p-4"
               >
                 {loadingChannelId === activeChannel.id && visibleMessages.length === 0 ? (
@@ -3214,7 +3215,10 @@ export function ChatView({
                   </Button>
                 </div>
 
-                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
+                <div
+                  data-overscroll-pane=""
+                  className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4"
+                >
                   {/* Root Message */}
                   <div className="rounded-xl border border-border bg-muted/35 p-3">
                     <div className="flex items-center gap-2">
@@ -3592,7 +3596,10 @@ export function ChatView({
                   </Button>
                 </div>
 
-                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
+                <div
+                  data-overscroll-pane=""
+                  className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4"
+                >
                   {membersError && (
                     <div
                       role="alert"
