@@ -373,10 +373,20 @@ export async function sendViaCloudflareEdge(
           "permanent" in err &&
           (err as { permanent?: unknown }).permanent === true
         ) {
+          const permanentMessage =
+            err instanceof Error ? err.message.slice(0, 256) : "Binding rejected";
+          if (messageIds.length > 0) {
+            return {
+              outcome: "unknown",
+              providerMessageId: messageIds.join(","),
+              errorCode: "binding_rejected",
+              errorMessage: permanentMessage,
+            };
+          }
           return {
             outcome: "permanent_failed",
             errorCode: "binding_rejected",
-            errorMessage: err instanceof Error ? err.message.slice(0, 256) : "Binding rejected",
+            errorMessage: permanentMessage,
           };
         }
         if (

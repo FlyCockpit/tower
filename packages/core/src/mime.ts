@@ -309,8 +309,15 @@ function splitHeaderAndBody(raw: string): { headerBlock: string; body: string } 
 function parseHeaderBlock(
   headerBlock: string,
   state: { headerBytes: number; maxHeaderBytes: number },
+  wireByteLength?: number,
 ): Record<string, string[]> {
-  state.headerBytes += utf8Encoder.encode(headerBlock).byteLength;
+  // Charge the header region in original wire bytes when the caller knows
+  // them: re-encoding a UTF-8-decoded header string inflates every
+  // non-ASCII char to 2-4 bytes and rejects legitimate long headers,
+  // while a latin1-carried string charges one byte per char (exactly its
+  // wire length). Plain string input keeps the UTF-8 measurement, so the
+  // cap charges identically on both input paths.
+  state.headerBytes += wireByteLength ?? utf8Encoder.encode(headerBlock).byteLength;
   if (state.headerBytes > state.maxHeaderBytes) {
     throw new MimeError(
       "HEADERS_TOO_LARGE",
@@ -356,13 +363,52 @@ interface ParsedHeaderParams {
   params: Record<string, string>;
 }
 
+function decodeRfc2231Value(charset: string, percentEncoded: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i !== percentEncoded.length; i++) {
+    const ch = percentEncoded.charAt(i);
+    if (ch === "%") {
+      if (percentEncoded.length > i + 2) {
+        const parsed = Number.parseInt(percentEncoded.slice(i + 1, i + 3), 16);
+        if (!Number.isNaN(parsed)) {
+          bytes.push(parsed);
+          i += 2;
+          continue;
+        }
+      }
+    }
+    const code = ch.charCodeAt(0);
+    if (code > 127) {
+      for (const encoded of utf8Encoder.encode(ch)) bytes.push(encoded);
+    } else {
+      bytes.push(code);
+    }
+  }
+  const byteArray = Uint8Array.from(bytes);
+  if (charset) {
+    try {
+      return new TextDecoder(charset, { fatal: false }).decode(byteArray);
+    } catch {
+      try {
+        return decodeURIComponent(percentEncoded);
+      } catch {
+        return utf8Decoder.decode(byteArray);
+      }
+    }
+  }
+  try {
+    return decodeURIComponent(percentEncoded);
+  } catch {
+    return utf8Decoder.decode(byteArray);
+  }
+}
+
 function parseParameterizedHeader(rawValue: string | undefined): ParsedHeaderParams {
   if (!rawValue) return { value: "", params: {} };
   const parts: string[] = [];
   let current = "";
   let inQuotes = false;
   let escaped = false;
-
   for (let i = 0; i < rawValue.length; i++) {
     const ch = rawValue.charAt(i);
     if (escaped) {
@@ -405,12 +451,8 @@ function parseParameterizedHeader(rawValue: string | undefined): ParsedHeaderPar
       const baseKey = key.slice(0, -1);
       const match = /^([^']*)'[^']*'(.*)$/.exec(val);
       if (match) {
-        try {
-          params[baseKey] = decodeURIComponent(match[2] ?? "");
-          continue;
-        } catch {
-          // fallback below
-        }
+        params[baseKey] = decodeRfc2231Value(match[1] ?? "", match[2] ?? "");
+        continue;
       }
       params[baseKey] = val;
     } else {
@@ -527,6 +569,8 @@ function splitMultipartBody(body: string, boundary: string): string[] {
     if (trimmedRight === closing) {
       if (inPart) {
         parts.push(buffer.join("\n"));
+        inPart = false;
+        buffer = [];
       }
       break;
     }
@@ -541,6 +585,9 @@ function splitMultipartBody(body: string, boundary: string): string[] {
     if (inPart) {
       buffer.push(line);
     }
+  }
+  if (inPart) {
+    parts.push(buffer.join("\n"));
   }
   return parts;
 }
@@ -581,7 +628,51 @@ export function parseMimeMessage(
     );
   }
 
-  const rawString = typeof rawInput === "string" ? rawInput : bytesToLatin1(rawInput);
+  let rawString: string;
+  let rootHeaderWireBytes: number | undefined;
+  const inputWasBytes = typeof rawInput !== "string";
+  if (typeof rawInput === "string") {
+    rawString = rawInput;
+  } else {
+    let headerByteEnd = -1;
+    let separator = "";
+    for (let i = 0; i !== Math.max(0, rawInput.length - 3); i++) {
+      if (
+        rawInput[i] === 13 &&
+        rawInput[i + 1] === 10 &&
+        rawInput[i + 2] === 13 &&
+        rawInput[i + 3] === 10
+      ) {
+        headerByteEnd = i;
+        separator = "\r\n\r\n";
+        break;
+      }
+    }
+    if (headerByteEnd === -1) {
+      for (let i = 0; i !== Math.max(0, rawInput.length - 1); i++) {
+        if (rawInput[i] === 10 && rawInput[i + 1] === 10) {
+          headerByteEnd = i;
+          separator = "\n\n";
+          break;
+        }
+      }
+    }
+    const headerEnd = headerByteEnd === -1 ? rawInput.length : headerByteEnd;
+    const headerBytes = rawInput.subarray(0, headerEnd);
+    let headerDecoded: string;
+    try {
+      headerDecoded = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
+    } catch {
+      headerDecoded = bytesToLatin1(headerBytes);
+    }
+    // Charge the root header region in original wire bytes on both decode
+    // outcomes: UTF-8 re-encoding inflates multi-byte chars, and latin1
+    // fallback chars above U+007F would likewise re-encode to 2+ bytes.
+    rootHeaderWireBytes = headerBytes.byteLength;
+    const bodyByteStart = headerByteEnd === -1 ? rawInput.length : headerByteEnd + separator.length;
+    const bodyLatin1 = bytesToLatin1(rawInput.subarray(bodyByteStart));
+    rawString = headerDecoded + separator + bodyLatin1;
+  }
 
   const state = {
     headerBytes: 0,
@@ -595,7 +686,7 @@ export function parseMimeMessage(
   };
 
   const { headerBlock: rootHeaderBlock, body: rootBody } = splitHeaderAndBody(rawString);
-  const rootHeaders = parseHeaderBlock(rootHeaderBlock, state);
+  const rootHeaders = parseHeaderBlock(rootHeaderBlock, state, rootHeaderWireBytes);
 
   function recordAttachment(
     content: Uint8Array<ArrayBuffer>,
@@ -674,7 +765,15 @@ export function parseMimeMessage(
       const subParts = splitMultipartBody(body, boundary);
       for (const subPart of subParts) {
         const split = splitHeaderAndBody(subPart);
-        const subHeaders = parseHeaderBlock(split.headerBlock, state);
+        // On the bytes path, sub-part header blocks ride in the latin1
+        // body string where one char is exactly one wire byte; charge the
+        // char length. String input keeps the UTF-8 measurement inside
+        // parseHeaderBlock, so both paths charge the same wire total.
+        const subHeaders = parseHeaderBlock(
+          split.headerBlock,
+          state,
+          inputWasBytes ? split.headerBlock.length : undefined,
+        );
         walkEntity(subHeaders, split.body, depth + 1);
       }
       return;

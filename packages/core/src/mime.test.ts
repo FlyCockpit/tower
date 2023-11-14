@@ -449,4 +449,194 @@ describe("@tower/core MIME parser & composer", () => {
       extractDmarcXmlFromAttachment("bomb.xml.gz", "application/gzip", bombGzip),
     ).rejects.toThrow(/exceeds/i);
   });
+
+  it("flushes final part when closing boundary is missing (EOF after last part body)", () => {
+    const rawTwoParts = [
+      'Content-Type: multipart/mixed; boundary="b1"',
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "first part text",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "second part text",
+      // No closing "--b1--" line; EOF right after second part body
+    ].join("\r\n");
+    const parsedTwo = parseMimeMessage(rawTwoParts);
+    expect(parsedTwo.text).toContain("first part text");
+    expect(parsedTwo.text).toContain("second part text");
+
+    const rawSingle = [
+      'Content-Type: multipart/mixed; boundary="b1"',
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "only part text",
+    ].join("\r\n");
+    expect(parseMimeMessage(rawSingle).text).toContain("only part text");
+
+    // Normal closing-delimiter case still works
+    const rawClosed = [
+      'Content-Type: multipart/mixed; boundary="b1"',
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "first part text",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "second part text",
+      "--b1--",
+    ].join("\r\n");
+    const parsedClosed = parseMimeMessage(rawClosed);
+    expect(parsedClosed.text).toContain("first part text");
+    expect(parsedClosed.text).toContain("second part text");
+  });
+
+  it("preserves raw UTF-8 headers when input is a Uint8Array", () => {
+    const subject = "Caf\u00e9 \u{1F680} launch";
+    const raw = [
+      "From: Caf\u00e9 User \u003ccafe@example.com\u003e",
+      "To: bob@example.com",
+      `Subject: ${subject}`,
+      'Content-Type: multipart/mixed; boundary="u1"',
+      "",
+      "--u1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "plain body",
+      "--u1",
+      "Content-Type: application/octet-stream",
+      'Content-Disposition: attachment; filename="data.bin"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      toB64("attachment-data"),
+      "--u1--",
+    ].join("\r\n");
+    const parsed = parseMimeMessage(enc.encode(raw));
+    expect(parsed.subject).toBe(subject);
+    expect(parsed.from?.name).toContain("Caf\u00e9");
+    expect(parsed.text).toContain("plain body");
+    expect(parsed.attachments).toHaveLength(1);
+    expect(dec.decode(parsed.attachments[0]?.content)).toBe("attachment-data");
+  });
+
+  it("charges header size identically for string and UTF-8 Uint8Array input", () => {
+    const longValue = "\u00e9\u{1F680}".repeat(1000); // 6 UTF-8 bytes per repeat
+    const raw = `Subject: ${longValue}\r\nFrom: a@example.com\r\n\r\nbody`;
+    const byString = parseMimeMessage(raw, { maxHeaderBytes: 7000 });
+    const byBytes = parseMimeMessage(enc.encode(raw), { maxHeaderBytes: 7000 });
+    expect(byBytes.subject).toBe(byString.subject);
+    expect(byBytes.headerBytes).toBe(byString.headerBytes);
+    // Header-size cap still fires on both input paths
+    expect(() => parseMimeMessage(raw, { maxHeaderBytes: 1000 })).toThrowError(
+      /Cumulative MIME headers/,
+    );
+    expect(() => parseMimeMessage(enc.encode(raw), { maxHeaderBytes: 1000 })).toThrowError(
+      /Cumulative MIME headers/,
+    );
+  });
+
+  it("charges multipart sub-part headers in wire bytes on Uint8Array input", () => {
+    const longValue = "\u00e9".repeat(2000);
+    const raw = [
+      'Content-Type: multipart/mixed; boundary="hp"',
+      "",
+      "--hp",
+      "Content-Type: text/plain; charset=utf-8",
+      `X-Long-Header: ${longValue}`,
+      "",
+      "part body",
+      "--hp--",
+    ].join("\r\n");
+    // Wire total: UTF-8 byte length of root block + sub-part block.
+    const expectedWireBytes =
+      enc.encode('Content-Type: multipart/mixed; boundary="hp"').byteLength +
+      enc.encode(`Content-Type: text/plain; charset=utf-8\nX-Long-Header: ${longValue}`).byteLength;
+    const byString = parseMimeMessage(raw, { maxHeaderBytes: 6000 });
+    const byBytes = parseMimeMessage(enc.encode(raw), { maxHeaderBytes: 6000 });
+    expect(byBytes.text).toContain("part body");
+    expect(byBytes.headerBytes).toBe(expectedWireBytes);
+    expect(byBytes.headerBytes).toBe(byString.headerBytes);
+    expect(() => parseMimeMessage(enc.encode(raw), { maxHeaderBytes: 1000 })).toThrowError(
+      /Cumulative MIME headers/,
+    );
+  });
+
+  it("charges raw latin1 header bytes by wire length on Uint8Array input", () => {
+    const subjectValue = "caf\u00e9 ".repeat(1000);
+    const raw = `Subject: ${subjectValue}\r\nFrom: a@example.com\r\n\r\nbody`;
+    const latin1Bytes = new Uint8Array(raw.length);
+    for (let i = 0; i !== raw.length; i++) {
+      latin1Bytes[i] = raw.charCodeAt(i) & 0xff;
+    }
+    const headerWireLength = raw.indexOf("\r\n\r\n");
+    const byString = parseMimeMessage(raw, { maxHeaderBytes: 7000 });
+    const byLatin1 = parseMimeMessage(latin1Bytes, { maxHeaderBytes: 6000 });
+    expect(byLatin1.subject).toBe(byString.subject);
+    expect(byLatin1.headerBytes).toBe(headerWireLength);
+    expect(byLatin1.headerBytes).toBeLessThan(byString.headerBytes);
+    expect(() => parseMimeMessage(latin1Bytes, { maxHeaderBytes: 1000 })).toThrowError(
+      /Cumulative MIME headers/,
+    );
+  });
+
+  it("decodes RFC 2231 filename* (ISO-8859-1, UTF-8, Windows-1252) and name*", () => {
+    const cases: { header: string; expected: string }[] = [
+      {
+        header: "Content-Disposition: attachment; filename*=ISO-8859-1''caf%E9.txt",
+        expected: "caf\u00e9.txt",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''caf%C3%A9-%F0%9F%9A%80.txt",
+        expected: "caf\u00e9-\u{1F680}.txt",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=Windows-1252''caf%E9.txt",
+        expected: "caf\u00e9.txt",
+      },
+    ];
+    for (const c of cases) {
+      const raw = [
+        'Content-Type: multipart/mixed; boundary="r1"',
+        "",
+        "--r1",
+        "Content-Type: text/plain",
+        "",
+        "see attached",
+        "--r1",
+        "Content-Type: application/octet-stream",
+        c.header,
+        "Content-Transfer-Encoding: base64",
+        "",
+        toB64("data"),
+        "--r1--",
+      ].join("\r\n");
+      const parsed = parseMimeMessage(raw);
+      expect(parsed.attachments).toHaveLength(1);
+      expect(parsed.attachments[0]?.filename).toBe(c.expected);
+      expect(dec.decode(parsed.attachments[0]?.content)).toBe("data");
+    }
+
+    const rawNameStar = [
+      'Content-Type: multipart/mixed; boundary="r2"',
+      "",
+      "--r2",
+      "Content-Type: text/plain",
+      "",
+      "see attached",
+      "--r2",
+      "Content-Type: application/octet-stream; name*=ISO-8859-1''caf%E9.txt",
+      "Content-Disposition: attachment",
+      "Content-Transfer-Encoding: base64",
+      "",
+      toB64("data"),
+      "--r2--",
+    ].join("\r\n");
+    expect(parseMimeMessage(rawNameStar).attachments[0]?.filename).toBe("caf\u00e9.txt");
+  });
 });
