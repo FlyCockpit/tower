@@ -369,6 +369,92 @@ describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Harden
     });
     expect(blockedInvite.status).toBe(409);
     expect(((await blockedInvite.json()) as { code: string }).code).toBe("ADDRESS_ERASED_RESERVED");
+
+    const firstInviteResponse = await api.request(
+      "https://tower.example.com/api/v1/admin/invites",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: bootCookie },
+        body: JSON.stringify({
+          email: "invitee@example.com",
+          displayName: "Invitee",
+          roles: ["mail_admin"],
+        }),
+      },
+    );
+    expect(firstInviteResponse.status).toBe(201);
+    const firstInvite = (await firstInviteResponse.json()) as {
+      invite: { id: string };
+      token: string;
+    };
+    const secondInviteResponse = await api.request(
+      "https://tower.example.com/api/v1/admin/invites",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: bootCookie },
+        body: JSON.stringify({
+          email: "INVITEE@EXAMPLE.COM",
+          displayName: "Invitee",
+          roles: ["user"],
+        }),
+      },
+    );
+    expect(secondInviteResponse.status).toBe(201);
+    const secondInvite = (await secondInviteResponse.json()) as {
+      invite: { id: string };
+      token: string;
+    };
+
+    expect(
+      (
+        await api.request(
+          `https://tower.example.com/api/v1/auth/invite/${encodeURIComponent(firstInvite.token)}`,
+        )
+      ).status,
+    ).toBe(404);
+    const newestInviteLookup = await api.request(
+      `https://tower.example.com/api/v1/auth/invite/${encodeURIComponent(secondInvite.token)}`,
+    );
+    expect(newestInviteLookup.status).toBe(200);
+    expect(((await newestInviteLookup.json()) as { role: string }).role).toBe("user");
+
+    const acceptOldInvite = await api.request(
+      "https://tower.example.com/api/v1/auth/invite/accept",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: firstInvite.token,
+          password: "test-password",
+          recoveryEmail: "invitee-recovery@example.com",
+        }),
+      },
+    );
+    expect(acceptOldInvite.status).toBe(404);
+    const acceptNewInvite = await api.request(
+      "https://tower.example.com/api/v1/auth/invite/accept",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: secondInvite.token,
+          password: "test-password",
+          recoveryEmail: "invitee-recovery@example.com",
+        }),
+      },
+    );
+    expect(acceptNewInvite.status).toBe(201);
+    expect(((await acceptNewInvite.json()) as { user: { role: string } }).user.role).toBe("user");
+
+    const listedInvites = await api.request("https://tower.example.com/api/v1/admin/invites", {
+      headers: { Cookie: bootCookie },
+    });
+    expect(listedInvites.status).toBe(200);
+    const listedIds = (
+      (await listedInvites.json()) as { invites: Array<{ id: string }> }
+    ).invites.map((invite) => invite.id);
+    expect(listedIds).toContain(secondInvite.invite.id);
+    expect(listedIds).not.toContain(firstInvite.invite.id);
   });
 
   it("executes emergency revoke-all kill switch and break-glass IP allowlist reset", async () => {

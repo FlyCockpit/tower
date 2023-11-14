@@ -2546,30 +2546,55 @@ export class AuthRepository {
   }): Promise<AccountInviteRecord> {
     const id = input.id ?? createId("inv");
     const now = nowIso();
-    await this.#db
-      .prepare(
-        `INSERT INTO account_invites (
-          id, email, display_name, role, mfa_required, token_hash, invited_by_user_id, expires_at, accepted_at, accepted_user_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
-      )
-      .bind(
-        id,
-        input.email.trim().toLowerCase(),
-        input.displayName ?? "",
-        input.role ?? "user",
-        fromBool(input.mfaRequired ?? true),
-        input.tokenHash,
-        input.invitedByUserId,
-        input.expiresAt,
-        now,
-      )
-      .run();
-    const row = await this.#db
-      .prepare("SELECT * FROM account_invites WHERE id = ?")
-      .bind(id)
-      .first<RawInviteRow>();
-    if (!row) throw new Error("Failed to load created invite.");
-    return mapInvite(row);
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const displayName = input.displayName ?? "";
+    const role: PresetRole = input.role ?? "user";
+    const mfaRequired = input.mfaRequired ?? true;
+    // Atomically supersede any prior pending invites for the same normalized
+    // email so only the newest invite link remains usable (mirrors the DELETE
+    // semantics of revokeInvite; accepted invites are kept as the audit trail).
+    // Delete-first inside ONE batch() so an INSERT failure (e.g. token_hash
+    // UNIQUE) rolls back the whole transaction and leaves the prior pending
+    // invite valid instead of stranded with no usable link.
+    await this.#db.batch([
+      this.#db
+        .prepare("DELETE FROM account_invites WHERE email = ? AND accepted_at IS NULL AND id != ?")
+        .bind(normalizedEmail, id),
+      this.#db
+        .prepare(
+          `INSERT INTO account_invites (
+            id, email, display_name, role, mfa_required, token_hash, invited_by_user_id, expires_at, accepted_at, accepted_user_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        )
+        .bind(
+          id,
+          normalizedEmail,
+          displayName,
+          role,
+          fromBool(mfaRequired),
+          input.tokenHash,
+          input.invitedByUserId,
+          input.expiresAt,
+          now,
+        ),
+    ]);
+    // Return the record constructed from the bound inputs rather than re-SELECTing
+    // by id: a concurrent re-invite for the same email could supersede this row
+    // between the batch and a follow-up read, which would otherwise surface a
+    // spurious "Failed to load created invite" after a successful insert.
+    return {
+      id,
+      email: normalizedEmail,
+      displayName,
+      role,
+      mfaRequired,
+      tokenHash: input.tokenHash,
+      invitedByUserId: input.invitedByUserId,
+      expiresAt: input.expiresAt,
+      acceptedAt: null,
+      acceptedUserId: null,
+      createdAt: now,
+    };
   }
 
   async getInviteByTokenHash(tokenHash: string): Promise<AccountInviteRecord | null> {

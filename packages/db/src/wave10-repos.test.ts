@@ -140,6 +140,80 @@ describe("@tower/db — Wave 10 Auth, IdP, Compliance & Ops Repositories", () =>
     expect(await authRepo.getInviteByTokenHash(expiredHash)).toBeNull();
   });
 
+  it("atomically supersedes pending invites for the same normalized email", async () => {
+    const admin = await authRepo.bootstrapAdmin({
+      email: "admin@tower.local",
+      displayName: "Admin",
+      passwordHash: "hash",
+    });
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    const oldHash = await sha256Hex("superseded-invite-token");
+    const newHash = await sha256Hex("replacement-invite-token");
+    const otherHash = await sha256Hex("other-person-invite-token");
+
+    const oldInvite = await authRepo.createInvite({
+      email: "person@example.com",
+      displayName: "Person",
+      role: "mail_admin",
+      tokenHash: oldHash,
+      invitedByUserId: admin.id,
+      expiresAt: future,
+    });
+    const otherInvite = await authRepo.createInvite({
+      email: "other@example.com",
+      tokenHash: otherHash,
+      invitedByUserId: admin.id,
+      expiresAt: future,
+    });
+
+    const replacement = await authRepo.createInvite({
+      email: "  PERSON@EXAMPLE.COM  ",
+      displayName: "Person Reinvited",
+      role: "user",
+      tokenHash: newHash,
+      invitedByUserId: admin.id,
+      expiresAt: future,
+    });
+    expect(replacement.email).toBe("person@example.com");
+    const inviteIds = (await authRepo.listInvites()).map((invite) => invite.id);
+    expect(inviteIds).not.toContain(oldInvite.id);
+    expect(inviteIds).toContain(replacement.id);
+    expect(inviteIds).toContain(otherInvite.id);
+    expect(await authRepo.getInviteByTokenHash(oldHash)).toBeNull();
+    expect(await authRepo.acceptInviteAtomic({ tokenHash: oldHash })).toBeNull();
+    expect(await authRepo.getUserByEmail("person@example.com")).toBeNull();
+    expect((await authRepo.getInviteByTokenHash(newHash))?.id).toBe(replacement.id);
+    expect((await authRepo.getInviteByTokenHash(otherHash))?.id).toBe(otherInvite.id);
+
+    const acceptedUser = await authRepo.acceptInviteAtomic({ tokenHash: newHash });
+    expect(acceptedUser?.role).toBe("user");
+    const acceptedInvite = await authRepo.getInviteByTokenHash(newHash);
+    expect(acceptedInvite?.acceptedAt).not.toBeNull();
+
+    // A later invitation must leave accepted invite rows intact for the audit trail.
+    const laterHash = await sha256Hex("later-invite-token");
+    await authRepo.createInvite({
+      email: "person@example.com",
+      tokenHash: laterHash,
+      invitedByUserId: admin.id,
+      expiresAt: future,
+    });
+    expect((await authRepo.getInviteByTokenHash(newHash))?.id).toBe(replacement.id);
+    expect((await authRepo.getInviteByTokenHash(laterHash))?.id).toBeDefined();
+
+    // A failed INSERT rolls back the preceding DELETE, preserving the pending link.
+    await expect(
+      authRepo.createInvite({
+        email: "person@example.com",
+        tokenHash: otherHash,
+        invitedByUserId: admin.id,
+        expiresAt: future,
+      }),
+    ).rejects.toThrow();
+    expect((await authRepo.getInviteByTokenHash(laterHash))?.email).toBe("person@example.com");
+    expect((await authRepo.getInviteByTokenHash(newHash))?.acceptedAt).not.toBeNull();
+  });
+
   it("atomically consumes password reset tokens, bumps auth_generation, and revokes active sessions", async () => {
     const user = await authRepo.bootstrapAdmin({
       email: "reset@tower.local",
