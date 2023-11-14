@@ -46,6 +46,7 @@ import {
   createId,
   type DavCollectionType,
   type DlpPolicyRecord,
+  DraftLimitExceededError,
   DraftRevisionConflictError,
   type EffectiveCalendarPermission,
   EncryptedObjectIntegrityError,
@@ -4022,6 +4023,9 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             });
           } catch (err) {
             if (err instanceof DraftRevisionConflictError) {
+              return makeRpcError(rpcId, -32000, err.message, 409);
+            }
+            if (err instanceof DraftLimitExceededError) {
               return makeRpcError(rpcId, -32000, err.message, 409);
             }
             throw err;

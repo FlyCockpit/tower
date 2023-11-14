@@ -26,6 +26,7 @@ import {
   generateAuditCheckpointKeypair,
   hasAlignedAuthPass,
   hasAlignedDkimOrDmarcPass,
+  hasAlignedDkimPass,
   hasAlignedSpfOrDkimPass,
   importBackupAesKey,
   isAutomatedOrBulkInbound,
@@ -1001,19 +1002,82 @@ async function userHasInboundMailboxReadAccess(
   if (mailbox.ownerUserId === userId) {
     return true;
   }
-  const now = nowIso();
   const { results } = await db
     .prepare(
-      `SELECT permission FROM mailbox_delegations
-       WHERE mailbox_id = ? AND delegate_user_id = ?
-         AND revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)`,
+      `SELECT permission FROM mailbox_grants g
+       WHERE g.mailbox_id = ?
+         AND (
+           (g.grantee_type = 'user' AND g.grantee_id = ?)
+           OR (
+             g.grantee_type = 'group'
+             AND g.grantee_id IN (SELECT group_id FROM scim_group_members WHERE user_id = ?)
+           )
+         )`,
     )
-    .bind(mailbox.id, userId, now)
+    .bind(mailbox.id, userId, userId)
     .all<{ permission: string }>();
   return results.some((row) =>
     READ_DELEGATION_PERMISSIONS.has(row.permission.trim().toLowerCase()),
   );
+}
+
+function configuredDmarcRuaAddresses(dnsAuditJson: string | null, hostname: string): Set<string> {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, "");
+  const addresses = new Set<string>();
+  if (host) {
+    addresses.add("dmarc@" + host);
+    addresses.add("rua@" + host);
+  }
+  if (dnsAuditJson) {
+    // Only `rua=mailto:` occurrences contribute. Do NOT admit arbitrary
+    // strings containing "@": a real dns_audit_json is a DomainDnsStatusView
+    // whose records[].observedValues hold live TXT values, so a stray
+    // observed value must not widen the accepted-report set. When present,
+    // also restrict observedValues to the record whose expectedValue carries
+    // a rua=mailto: (i.e. the configured DMARC record); expectedValue itself
+    // is always scanned because it is our configured value.
+    const addRuaMatches = (v: unknown): void => {
+      if (typeof v !== "string") return;
+      const m = /rua\s*=\s*mailto:([^;"\s]+)/gi;
+      for (const mm of v.matchAll(m)) {
+        const addr = mm[1];
+        if (addr) addresses.add(addr.trim().toLowerCase());
+      }
+    };
+    try {
+      const parsed = JSON.parse(dnsAuditJson) as Record<string, unknown>;
+      let usedExplicit = false;
+      for (const key of ["rua", "ruaAddresses", "dmarcRua"]) {
+        if (parsed[key] !== undefined) {
+          addRuaMatches(
+            typeof parsed[key] === "string" ? (parsed[key] as string) : JSON.stringify(parsed[key]),
+          );
+          usedExplicit = true;
+        }
+      }
+      if (!usedExplicit) {
+        const records = Array.isArray(parsed.records) ? parsed.records : null;
+        if (records) {
+          for (const rec of records as Array<Record<string, unknown>>) {
+            if (!rec || typeof rec !== "object") continue;
+            const expected = typeof rec.expectedValue === "string" ? rec.expectedValue : "";
+            addRuaMatches(expected);
+            if (/rua\s*=\s*mailto:/i.test(expected)) {
+              const observed = Array.isArray(rec.observedValues) ? rec.observedValues : [];
+              for (const v of observed) addRuaMatches(v);
+            }
+          }
+        } else {
+          // No records array: scan the raw JSON text for rua=mailto: only
+          // (still no bare-@ admission).
+          addRuaMatches(dnsAuditJson);
+        }
+      }
+    } catch {
+      // Malformed audit JSON contributes no configured rua addresses.
+    }
+  }
+  return addresses;
 }
 
 function normalizeAuthStatus(value: string): "pass" | "fail" | "none" {
@@ -1644,6 +1708,8 @@ interface HydratedMailboxRow {
   wrapped_dek_json: string;
   domain_hostname: string | null;
   default_transport_id: string | null;
+  domain_status: string | null;
+  domain_outbound_enabled: number | null;
 }
 
 interface HydratedOutboundTransportRow {
@@ -2157,7 +2223,8 @@ async function handleOutboundMailJob(
         .first<HydratedMailMessageRow>(),
       env.TOWER_DB.prepare(
         `SELECT m.id, m.owner_user_id, m.domain_id, m.local_part, m.display_name, m.disabled,
-                m.wrapped_dek_json, d.hostname AS domain_hostname, d.default_transport_id
+                m.wrapped_dek_json, d.hostname AS domain_hostname, d.default_transport_id,
+                d.status AS domain_status, d.outbound_enabled AS domain_outbound_enabled
          FROM mailboxes m
          LEFT JOIN domains d ON d.id = m.domain_id
          WHERE m.id = ?
@@ -2205,6 +2272,27 @@ async function handleOutboundMailJob(
     resolvedMessageId = messageRow.id;
     resolvedMailboxId = mailboxRow.id;
     resolvedTransactionalAccountId = jobRow.transactional_account_id ?? null;
+    if (mailboxRow.domain_status !== "active" || mailboxRow.domain_outbound_enabled !== 1) {
+      const outcome = resolveOutboundOutcomeTransition(
+        currentMailState,
+        "PROVIDER_PERMANENT_ERROR",
+      );
+      const persisted = await persistNonSentOutcomeOrRetry(
+        msg,
+        env.TOWER_DB,
+        { jobId: job.jobId, messageId: resolvedMessageId },
+        {
+          jobStatus: outcome.jobStatus as "failed",
+          messageStatus: outcome.messageStatus as "failed",
+          lastError: "Sending domain is inactive or outbound disabled",
+        },
+        currentAttempts,
+      );
+      if (persisted) {
+        msg.ack();
+      }
+      return;
+    }
     hydratedMailboxForDek = { id: mailboxRow.id, wrappedDekJson: mailboxRow.wrapped_dek_json };
     currentAttempts = jobRow.attempts;
     maxAttempts = Math.max(1, jobRow.max_attempts || 5);
@@ -2258,6 +2346,30 @@ async function handleOutboundMailJob(
     }> = [];
     let calendarIcs: string | undefined;
 
+    let attachmentFailure: string | null = null;
+    if (linkedAttachments.length > 0 && !env.MAIL_BUCKET) {
+      // Fail closed: attachments exist but cannot be read without the bucket.
+      // Sending would deliver the message incomplete while marking it sent.
+      const outcome = resolveOutboundOutcomeTransition(
+        currentMailState,
+        "PROVIDER_PERMANENT_ERROR",
+      );
+      const persisted = await persistNonSentOutcomeOrRetry(
+        msg,
+        env.TOWER_DB,
+        { jobId: job.jobId, messageId: resolvedMessageId },
+        {
+          jobStatus: outcome.jobStatus as "failed",
+          messageStatus: outcome.messageStatus as "failed",
+          lastError: `Attachment storage unavailable: MAIL_BUCKET binding is not configured (${linkedAttachments.length} linked attachments)`,
+        },
+        currentAttempts,
+      );
+      if (persisted) {
+        msg.ack();
+      }
+      return;
+    }
     if (linkedAttachments.length > 0 && env.MAIL_BUCKET) {
       // Cost/DoS guard: enforce attachment count and aggregate size cap BEFORE reading/decrypting R2 blobs.
       const totalLinkedBytes = linkedAttachments.reduce(
@@ -2375,6 +2487,7 @@ async function handleOutboundMailJob(
             rawBytes: decrypted.bytes,
           });
         } catch (err) {
+          attachmentFailure = err instanceof Error ? err.message : "Decrypt failed";
           console.error(
             JSON.stringify({
               event: "queue.outbound_mail.attachment_decrypt_error",
@@ -2386,6 +2499,26 @@ async function handleOutboundMailJob(
           );
         }
       }
+    }
+
+    if (attachmentFailure !== null) {
+      const outcome = resolveOutboundOutcomeTransition(
+        currentMailState,
+        "PROVIDER_PERMANENT_ERROR",
+      );
+      const persisted = await persistNonSentOutcomeOrRetry(
+        msg,
+        env.TOWER_DB,
+        { jobId: job.jobId, messageId: resolvedMessageId },
+        {
+          jobStatus: outcome.jobStatus as "failed",
+          messageStatus: outcome.messageStatus as "failed",
+          lastError: "Attachment decrypt failed: " + attachmentFailure.slice(0, 200),
+        },
+        currentAttempts,
+      );
+      if (persisted) msg.ack();
+      return;
     }
 
     const formattedFrom = fromName
@@ -4701,6 +4834,7 @@ export default {
               ...(fromAddress.includes("@") ? { replyTo: fromAddress } : {}),
               subject: fwdSubject,
               text: fwdText,
+              // Sanitized HTML only: never forward raw parsed.html (see sanitizeEmailHtml allowlist).
               ...(sanitized?.html ? { html: sanitized.html } : {}),
               extraHeaders: {
                 "Auto-Submitted": "auto-forwarded",
@@ -4714,6 +4848,7 @@ export default {
                 to: [normalizedDest],
                 subject: fwdSubject,
                 text: fwdText,
+                // Sanitized HTML only: never forward raw parsed.html (see sanitizeEmailHtml allowlist).
                 ...(sanitized?.html ? { html: sanitized.html } : {}),
                 rawMime: composedForward.raw,
               },
@@ -4734,6 +4869,7 @@ export default {
       }
       if (!forwarded && typeof message.forward === "function") {
         try {
+          // Native fallback forwards the raw message as-is; preferred path above uses sanitized HTML.
           await message.forward(normalizedDest);
           forwarded = true;
         } catch (err) {
@@ -5053,6 +5189,20 @@ export default {
         }
 
         const report = parseDmarcAggregateXml(xmlText);
+        const reportDomain = report.domain.trim().toLowerCase();
+        const configuredDomain = await mailRepo.getDomainByHostname(reportDomain).catch(() => null);
+        const ruaAddresses = configuredDomain
+          ? configuredDmarcRuaAddresses(configuredDomain.dnsAuditJson, configuredDomain.hostname)
+          : new Set<string>();
+        const recipientNormalized = recipientTrimmed.trim().toLowerCase();
+        const fromDomainForDmarc = fromAddress.includes("@") ? fromAddress.split("@")[1] : "";
+        if (
+          !configuredDomain ||
+          !ruaAddresses.has(recipientNormalized) ||
+          !hasAlignedDkimPass(auth, fromDomainForDmarc)
+        ) {
+          continue;
+        }
         const existingReport = await db
           .prepare("SELECT id FROM dmarc_reports WHERE org_name = ? AND report_id = ?")
           .bind(report.orgName, report.reportId)
@@ -5461,7 +5611,26 @@ export default {
         );
 
         // 4. Extract & encrypt every parsed attachment into MAIL_BUCKET.
-        for (const att of parsed.attachments) {
+        for (const [attIndex, att] of parsed.attachments.entries()) {
+          // Content hash + loop index: two same-name+same-size attachments with
+          // different bytes (e.g. duplicate exports) must not collide on one
+          // key/AAD (which would overwrite the first object and corrupt the
+          // first row's AAD), while identical retries reuse the same keys.
+          const attContentSha256 = await sha256Hex(att.content);
+          const attDigest = await sha256Hex(
+            mailbox.id +
+              ":" +
+              messageId +
+              ":" +
+              attIndex +
+              ":" +
+              att.filename +
+              ":" +
+              att.sizeBytes +
+              ":" +
+              attContentSha256,
+          );
+          const deterministicAttKey = "obj/att_" + attDigest.slice(0, 32);
           const storedAtt = await stores.mail.putEncryptedObject(
             mailbox.id,
             dekB64,
@@ -5469,6 +5638,7 @@ export default {
             att.content,
             att.contentType || "application/octet-stream",
             {
+              key: deterministicAttKey,
               customMetadata: {
                 filename: att.filename.slice(0, 200),
                 messageId,
@@ -5504,6 +5674,14 @@ export default {
       }
 
       try {
+        const capInlineBody = (v: string | null): string | null => {
+          if (v === null) return null;
+          const enc = new TextEncoder().encode(v);
+          if (enc.byteLength <= MAIL_LIMITS.maxInlineBodyBytes) return v;
+          return new TextDecoder("utf-8", { fatal: false }).decode(
+            enc.subarray(0, MAIL_LIMITS.maxInlineBodyBytes),
+          );
+        };
         const insertedMsg = await mailRepo.insertMessage({
           id: messageId,
           mailboxId: mailbox.id,
@@ -5520,8 +5698,8 @@ export default {
           cc: ccList,
           replyTo: parsed.replyTo[0]?.address ?? null,
           subject,
-          textBody,
-          htmlBody: sanitized?.html ?? null,
+          textBody: capInlineBody(textBody) ?? "",
+          htmlBody: capInlineBody(sanitized?.html ?? null),
           hasRemoteImages: sanitized?.hasRemoteImages ?? false,
           read: false,
           spamScore: spam.score,
@@ -5800,6 +5978,7 @@ export default {
               spamScore: spam.score,
               spamVerdict: spam.verdict,
               receivedAt: nowIso(),
+              // Webhook htmlBody is the sanitized copy only (never raw parsed.html).
               ...(canIncludeBody ? { textBody, htmlBody: sanitized?.html ?? null } : {}),
             };
             const delivery = await idpOpsRepo.createWebhookDelivery({
@@ -5975,12 +6154,48 @@ export default {
           .bind(cutoffIso, MAINTENANCE_PRUNE_BATCH_LIMIT)
           .run();
         const pruned = res.meta?.changes ?? 0;
-        prunedByTable[table] = pruned;
+        if (pruned > 0 && table) prunedByTable[table] = pruned;
         totalPruned += pruned;
       } catch (err) {
         console.error(
           JSON.stringify({
             event: `scheduled.prune_${table}.error`,
+            error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
+          }),
+        );
+      }
+    }
+
+    const retentionCutoffIso = new Date(nowMs - 90 * 86_400_000).toISOString();
+    const retentionPrunes = [
+      ["provider_feedback_events", "received_at"],
+      ["ooo_reply_log", "replied_at"],
+      ["mail_soft_bounces", "recorded_at"],
+    ];
+    for (const [table, tsColumn] of retentionPrunes) {
+      try {
+        const res = await runtimeEnv.TOWER_DB.prepare(
+          "DELETE FROM " +
+            table +
+            " WHERE rowid IN (SELECT rowid FROM " +
+            table +
+            " WHERE " +
+            tsColumn +
+            " " +
+            String.fromCharCode(60) +
+            " ? ORDER BY " +
+            tsColumn +
+            " ASC LIMIT ?)",
+        )
+          .bind(retentionCutoffIso, MAINTENANCE_PRUNE_BATCH_LIMIT)
+          .run();
+        const pruned = res.meta?.changes ?? 0;
+        if (pruned > 0) prunedByTable[table as string] = pruned;
+        totalPruned += pruned;
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.retention_prune_" + table + ".error",
             error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
           }),
         );

@@ -64,11 +64,13 @@ import {
 } from "@tower/core";
 import {
   type AddressBookRecord,
+  AttachmentBindingError,
   ContactCardEtagConflictError,
   type ContactCardRecord,
   createId,
   type DistributionListRecord,
   type DlpPolicyRecord,
+  DraftLimitExceededError,
   type DraftRecord,
   DraftRevisionConflictError,
   EncryptedObjectIntegrityError,
@@ -637,7 +639,29 @@ function sanitizeAttachmentFilename(filename: string): string {
     .replace(/[\r\n\0"\\]/g, "")
     .replace(/[/]/g, "_")
     .trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 200) : "attachment";
+  // Truncate by code point: UTF-16 .slice() can split a surrogate pair and
+  // leave a lone high surrogate, which later makes encodeURIComponent throw.
+  const truncated = Array.from(cleaned).slice(0, 200).join("");
+  return truncated.length > 0 ? truncated : "attachment";
+}
+
+function buildContentDisposition(
+  dispositionType: "attachment" | "inline",
+  filename: string,
+): string {
+  const safe = sanitizeAttachmentFilename(filename);
+  const isAscii = /^[\x20-\x7E]*$/.test(safe);
+  if (isAscii) return dispositionType + '; filename="' + safe + '"';
+  const fallback = Array.from(safe, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code >= 0x20 && code <= 0x7e && ch !== '"' ? ch : "_";
+  }).join("");
+  const asciiName = fallback.length > 0 ? fallback : "attachment";
+  const encoded = encodeURIComponent(safe).replace(
+    /['()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
+  );
+  return dispositionType + '; filename="' + asciiName + "\"; filename*=UTF-8''" + encoded;
 }
 
 function decodeBase64Attachment(
@@ -1474,6 +1498,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     if (!authMbx.mailbox) return c.json({ error: authMbx.error }, authMbx.status);
     const mailbox = authMbx.mailbox;
 
+    const outboundDomain = await repos.mail.getDomainById(mailbox.domainId);
+    if (!outboundDomain || outboundDomain.status !== "active" || !outboundDomain.outboundEnabled) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this mailbox domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
+    }
+
     const defaultFrom = await resolveMailboxFromAddress(repos, mailbox, actor.user.displayName);
     let fromAddress = defaultFrom.fromAddress;
     const fromName = defaultFrom.fromName;
@@ -1545,6 +1580,8 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     }
 
     // Expand local distribution lists (cycle-safe) and filter suppressed recipients
+    let distributionListTruncated = false;
+    let distributionListTotal = 0;
     const expandRecipientList = async (list: string[]): Promise<string[]> => {
       const expanded: string[] = [];
       const seen = new Set<string>();
@@ -1562,9 +1599,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
               senderEmail: fromAddress,
               isOrgSender: true,
             });
+            if (dlExpanded.truncated) distributionListTruncated = true;
+            if (dlExpanded.totalRecipientCount > distributionListTotal) {
+              distributionListTotal = dlExpanded.totalRecipientCount;
+            }
             for (const memberEmail of dlExpanded.emails) {
               const memberLower = memberEmail.trim().toLowerCase();
-              if (!seen.has(memberLower) && expanded.length < MAIL_LIMITS.maxRecipients) {
+              if (!seen.has(memberLower)) {
                 seen.add(memberLower);
                 expanded.push(memberLower);
               }
@@ -1572,7 +1613,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
             continue;
           }
         }
-        if (!seen.has(lower) && expanded.length < MAIL_LIMITS.maxRecipients) {
+        if (!seen.has(lower)) {
           seen.add(lower);
           expanded.push(rawAddr);
         }
@@ -1583,6 +1624,22 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const expandedTo = await expandRecipientList(parsed.data.to);
     const expandedCc = await expandRecipientList(parsed.data.cc);
     const expandedBcc = await expandRecipientList(parsed.data.bcc);
+
+    const combinedRecipientCount = expandedTo.length + expandedCc.length + expandedBcc.length;
+    const cappedRecipientCount = distributionListTruncated
+      ? Math.max(combinedRecipientCount, distributionListTotal)
+      : combinedRecipientCount;
+    if (distributionListTruncated || cappedRecipientCount > MAIL_LIMITS.maxRecipients) {
+      return c.json(
+        {
+          error: `Combined recipients exceed the ${MAIL_LIMITS.maxRecipients} recipient limit`,
+          code: "BAD_REQUEST",
+          recipientCount: cappedRecipientCount,
+          maxRecipients: MAIL_LIMITS.maxRecipients,
+        },
+        400,
+      );
+    }
 
     const allRecipients = [...expandedTo, ...expandedCc, ...expandedBcc];
     const allowedTo: string[] = [];
@@ -1648,6 +1705,36 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         storedResponse = JSON.parse(existingIdem.response_json || "{}") as Record<string, unknown>;
       } catch {
         storedResponse = {};
+      }
+      if (uniqueAttachmentIds.length > 0) {
+        const replayBound = await repos.mail.listMessageAttachments(existingIdem.message_id);
+        const replayJob = await repos.db
+          .prepare("SELECT status FROM mail_send_jobs WHERE id = ?")
+          .bind(existingIdem.send_job_id)
+          .first();
+        const replayMsg = await repos.db
+          .prepare("SELECT status FROM mail_messages WHERE id = ?")
+          .bind(existingIdem.message_id)
+          .first();
+        const replayFailed =
+          (replayMsg && replayMsg.status === "failed") ||
+          (replayJob && replayJob.status === "failed") ||
+          replayBound.length !== uniqueAttachmentIds.length;
+        if (replayFailed) {
+          const replayError = new AttachmentBindingError(
+            uniqueAttachmentIds.length,
+            replayBound.length,
+          );
+          return c.json(
+            {
+              error: replayError.message,
+              code: replayError.code,
+              requestedCount: replayError.requestedCount,
+              boundCount: replayError.boundCount,
+            },
+            replayError.status,
+          );
+        }
       }
       if (storedResponse.status === "awaiting_dlp") {
         return c.json(
@@ -1924,13 +2011,63 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           }
         }
 
+        if (held.replayed && uniqueAttachmentIds.length > 0) {
+          const boundOnReplay = await repos.mail.listMessageAttachments(held.message.id);
+          const bindingFailedOnReplay =
+            held.message.status === "failed" ||
+            held.sendJob.status === "failed" ||
+            boundOnReplay.length !== uniqueAttachmentIds.length;
+          if (bindingFailedOnReplay) {
+            const replayError = new AttachmentBindingError(
+              uniqueAttachmentIds.length,
+              boundOnReplay.length,
+            );
+            return c.json(
+              {
+                error: replayError.message,
+                code: replayError.code,
+                requestedCount: replayError.requestedCount,
+                boundCount: replayError.boundCount,
+              },
+              replayError.status,
+            );
+          }
+        }
         if (!held.replayed) {
           if (uniqueAttachmentIds.length > 0) {
-            await repos.mail.bindUploadedAttachmentsToMessage(
-              mailbox.id,
-              uniqueAttachmentIds,
-              held.message.id,
-            );
+            try {
+              const heldBound = await repos.mail.bindUploadedAttachmentsToMessage(
+                mailbox.id,
+                uniqueAttachmentIds,
+                held.message.id,
+              );
+              if (heldBound.length !== uniqueAttachmentIds.length) {
+                throw new AttachmentBindingError(uniqueAttachmentIds.length, heldBound.length);
+              }
+            } catch (bindErr) {
+              if (bindErr instanceof AttachmentBindingError) {
+                // The message + awaiting_dlp job are already committed: fence them so
+                // they can never be released and sent without the requested files.
+                await repos.mail
+                  .failOutboundSendForAttachmentBinding(
+                    mailbox.id,
+                    held.message.id,
+                    held.sendJob.id,
+                    bindErr.message,
+                  )
+                  .catch(() => undefined);
+                return c.json(
+                  {
+                    error: bindErr.message,
+                    code: bindErr.code,
+                    requestedCount: bindErr.requestedCount,
+                    boundCount: bindErr.boundCount,
+                  },
+                  bindErr.status,
+                );
+              }
+              throw bindErr;
+            }
           }
           if (parsed.data.draftId) {
             try {
@@ -1985,6 +2122,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         }
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: err.message }, 409);
+        }
+        if (err instanceof AttachmentBindingError) {
+          return c.json(
+            {
+              error: err.message,
+              code: err.code,
+              requestedCount: err.requestedCount,
+              boundCount: err.boundCount,
+            },
+            err.status,
+          );
         }
         throw err;
       }
@@ -2043,11 +2191,59 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       let enqueuePendingRecovery = false;
       if (!result.replayed) {
         if (uniqueAttachmentIds.length > 0) {
-          boundAttachments = await repos.mail.bindUploadedAttachmentsToMessage(
-            mailbox.id,
-            uniqueAttachmentIds,
-            result.message.id,
-          );
+          try {
+            boundAttachments = await repos.mail.bindUploadedAttachmentsToMessage(
+              mailbox.id,
+              uniqueAttachmentIds,
+              result.message.id,
+            );
+            if (boundAttachments.length !== uniqueAttachmentIds.length) {
+              const mismatch = new AttachmentBindingError(
+                uniqueAttachmentIds.length,
+                boundAttachments.length,
+              );
+              await repos.mail
+                .failOutboundSendForAttachmentBinding(
+                  mailbox.id,
+                  result.message.id,
+                  result.sendJob.id,
+                  mismatch.message,
+                )
+                .catch(() => undefined);
+              return c.json(
+                {
+                  error: mismatch.message,
+                  code: mismatch.code,
+                  requestedCount: mismatch.requestedCount,
+                  boundCount: mismatch.boundCount,
+                },
+                mismatch.status,
+              );
+            }
+          } catch (bindErr) {
+            if (bindErr instanceof AttachmentBindingError) {
+              // The message + queued job are already committed: fence them so the
+              // outbox sweep / queue consumer can never send without the files.
+              await repos.mail
+                .failOutboundSendForAttachmentBinding(
+                  mailbox.id,
+                  result.message.id,
+                  result.sendJob.id,
+                  bindErr.message,
+                )
+                .catch(() => undefined);
+              return c.json(
+                {
+                  error: bindErr.message,
+                  code: bindErr.code,
+                  requestedCount: bindErr.requestedCount,
+                  boundCount: bindErr.boundCount,
+                },
+                bindErr.status,
+              );
+            }
+            throw bindErr;
+          }
         }
         if (parsed.data.draftId) {
           try {
@@ -2103,6 +2299,25 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         });
       } else if (uniqueAttachmentIds.length > 0) {
         boundAttachments = await repos.mail.listMessageAttachments(result.message.id);
+        const bindingFailed =
+          result.message.status === "failed" ||
+          result.sendJob.status === "failed" ||
+          boundAttachments.length !== uniqueAttachmentIds.length;
+        if (bindingFailed) {
+          const replayError = new AttachmentBindingError(
+            uniqueAttachmentIds.length,
+            boundAttachments.length,
+          );
+          return c.json(
+            {
+              error: replayError.message,
+              code: replayError.code,
+              requestedCount: replayError.requestedCount,
+              boundCount: replayError.boundCount,
+            },
+            replayError.status,
+          );
+        }
       }
 
       return c.json(
@@ -2129,6 +2344,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       }
       if (err instanceof IdempotencyConflictError) {
         return c.json({ error: err.message }, 409);
+      }
+      if (err instanceof AttachmentBindingError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            requestedCount: err.requestedCount,
+            boundCount: err.boundCount,
+          },
+          err.status,
+        );
       }
       throw err;
     }
@@ -2207,21 +2433,27 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     let restoredDraft: DraftRecord | null = null;
     if (cancelledMsg) {
       const boundAtts = await repos.mail.listMessageAttachments(cancelledMsg.id);
-      restoredDraft = await repos.mail.upsertDraft({
-        mailboxId: mailbox.id,
-        ownerUserId: actor.user.id,
-        fromAddress: cancelledMsg.fromAddress,
-        to: cancelledMsg.to,
-        cc: cancelledMsg.cc,
-        bcc: cancelledMsg.bcc,
-        subject: cancelledMsg.subject,
-        textBody: cancelledMsg.textBody,
-        htmlBody: cancelledMsg.htmlBody,
-        inReplyTo: cancelledMsg.inReplyTo,
-        references: cancelledMsg.references,
-        attachmentIds: boundAtts.map((a) => a.id),
-        scheduledAt: null,
-      });
+      try {
+        restoredDraft = await repos.mail.upsertDraft({
+          mailboxId: mailbox.id,
+          ownerUserId: actor.user.id,
+          fromAddress: cancelledMsg.fromAddress,
+          to: cancelledMsg.to,
+          cc: cancelledMsg.cc,
+          bcc: cancelledMsg.bcc,
+          subject: cancelledMsg.subject,
+          textBody: cancelledMsg.textBody,
+          htmlBody: cancelledMsg.htmlBody,
+          inReplyTo: cancelledMsg.inReplyTo,
+          references: cancelledMsg.references,
+          attachmentIds: boundAtts.map((a) => a.id),
+          scheduledAt: null,
+        });
+      } catch (restoreErr) {
+        // Draft cap reached: the send is already cancelled; never mask that success
+        // with a 500. The cancelled message snapshot stays in mail_messages.
+        if (!(restoreErr instanceof DraftLimitExceededError)) throw restoreErr;
+      }
     }
 
     await repos.mail.bumpJmapState(mailbox.id, "email");
@@ -2263,8 +2495,23 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
 
     const messageId = c.req.param("id");
     try {
+      await repos.mail.assertMessagesNotOnLegalHold(mailbox.id, [messageId]);
+      const existingForPurge = await repos.mail.getMessageById(mailbox.id, messageId);
+      if (!existingForPurge) return c.json({ error: "Message not found" }, 404);
+      const purgeMeta = await repos.mail.purgeMessageMetadata(mailbox.id, messageId);
+      if (!purgeMeta) return c.json({ error: "Message not found" }, 404);
       const deleted = await repos.mail.deleteMessage(mailbox.id, messageId);
       if (!deleted) return c.json({ error: "Message not found" }, 404);
+      const purgeKeys = [
+        ...(purgeMeta.bodyR2Key ? [purgeMeta.bodyR2Key] : []),
+        ...purgeMeta.attachmentR2Keys,
+      ];
+      if (purgeKeys.length > 0) {
+        const stores = runtime.getObjectStores();
+        for (const key of purgeKeys) {
+          await stores.mail.deleteEncryptedObject(key).catch(() => undefined);
+        }
+      }
     } catch (err) {
       if (err instanceof LegalHoldActiveError) {
         return c.json({ error: err.message, code: err.code, holdIds: err.holdIds }, err.status);
@@ -2357,6 +2604,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const authMbx = await resolveAuthorizedMailbox(repos, actor, c.req.query("mailboxId"), "send");
     if (!authMbx.mailbox) return c.json({ error: authMbx.error }, authMbx.status);
     const mailbox = authMbx.mailbox;
+
+    const outboundDomain = await repos.mail.getDomainById(mailbox.domainId);
+    if (!outboundDomain || outboundDomain.status !== "active" || !outboundDomain.outboundEnabled) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this mailbox domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
+    }
 
     const parsed = mailRsvpSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
@@ -2997,6 +3255,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const existing = await repos.mail.getMessageById(mailbox.id, messageId);
     if (!existing) return c.json({ error: "Message not found" }, 404);
 
+    if (parsed.data.folderId) {
+      const ownedFolders = await repos.mail.listFolders(mailbox.id);
+      if (!ownedFolders.some((f) => f.id === parsed.data.folderId)) {
+        return c.json({ error: "Folder not found", code: "FOLDER_NOT_FOUND" }, 404);
+      }
+    }
+
     let nextFolderId = parsed.data.folderId;
     if (
       parsed.data.status === "archived" ||
@@ -3062,6 +3327,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       }
     }
 
+    if (parsed.data.action === "folder" && parsed.data.targetFolderId) {
+      const ownedFolders = await repos.mail.listFolders(mailbox.id);
+      if (!ownedFolders.some((f) => f.id === parsed.data.targetFolderId)) {
+        return c.json({ error: "Folder not found", code: "FOLDER_NOT_FOUND" }, 404);
+      }
+    }
+
     const processedIds: string[] = [];
     const conflictedIds: string[] = [];
     const skippedIds: string[] = [];
@@ -3110,12 +3382,35 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           break;
         case "purge":
           patch.status = "deleted";
+          {
+            const purgeMeta = await repos.mail
+              .purgeMessageMetadata(mailbox.id, msgId)
+              .catch(() => null);
+            if (purgeMeta) {
+              const purgeKeys = [
+                ...(purgeMeta.bodyR2Key ? [purgeMeta.bodyR2Key] : []),
+                ...purgeMeta.attachmentR2Keys,
+              ];
+              if (purgeKeys.length > 0) {
+                const stores = runtime.getObjectStores();
+                for (const key of purgeKeys) {
+                  await stores.mail.deleteEncryptedObject(key).catch(() => undefined);
+                }
+              }
+            }
+          }
           break;
       }
 
-      let updated: MailMessageRecord | null;
+      let updated: MailMessageRecord | null = null;
       try {
-        updated = await repos.mail.updateMessage(mailbox.id, msgId, patch);
+        if (parsed.data.action === "purge") {
+          updated = null;
+          patch.status = "deleted";
+          await repos.mail.deleteMessage(mailbox.id, msgId);
+        } else {
+          updated = await repos.mail.updateMessage(mailbox.id, msgId, patch);
+        }
       } catch (err) {
         if (err instanceof LegalHoldActiveError) {
           return c.json({ error: err.message, code: err.code, holdIds: err.holdIds }, err.status);
@@ -4244,9 +4539,10 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         ACTIVE_ATTACHMENT_MIMES.has(baseMime) ||
         !SAFE_INLINE_ATTACHMENT_MIMES.has(baseMime);
 
-      const disposition = forceDownload
-        ? `attachment; filename="${safeFilename}"`
-        : `inline; filename="${safeFilename}"`;
+      const disposition = buildContentDisposition(
+        forceDownload ? "attachment" : "inline",
+        safeFilename,
+      );
 
       const bodyBytes = new Uint8Array(new ArrayBuffer(decrypted.data.byteLength));
       bodyBytes.set(decrypted.data);
@@ -5141,7 +5437,11 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const authMbx = await resolveAuthorizedMailbox(repos, actor, c.req.query("mailboxId"), "read");
     if (!authMbx.mailbox) return c.json({ error: authMbx.error }, authMbx.status);
 
-    const drafts = await repos.mail.listDrafts(authMbx.mailbox.id);
+    const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
+    const drafts = await repos.mail.listDrafts(
+      authMbx.mailbox.id,
+      Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 500,
+    );
     return c.json({
       mailboxId: authMbx.mailbox.id,
       drafts: drafts.map(formatDraftResponse),
@@ -5238,6 +5538,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           },
           409,
         );
+      }
+      if (err instanceof DraftLimitExceededError) {
+        return c.json({ error: err.message, code: err.code, limit: err.limit }, err.status);
       }
       throw err;
     }
@@ -5349,6 +5652,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           },
           409,
         );
+      }
+      if (err instanceof DraftLimitExceededError) {
+        return c.json({ error: err.message, code: err.code, limit: err.limit }, err.status);
       }
       throw err;
     }

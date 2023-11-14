@@ -41,6 +41,7 @@ import {
   type ContactCardRecord,
   createId,
   type DomainRecord,
+  DraftLimitExceededError,
   type DraftRecord,
   DraftRevisionConflictError,
   EncryptedObjectIntegrityError,
@@ -1559,6 +1560,9 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             };
           } catch (err) {
             if (err instanceof DraftRevisionConflictError) {
+              throw errors.CONFLICT({ message: err.message });
+            }
+            if (err instanceof DraftLimitExceededError) {
               throw errors.CONFLICT({ message: err.message });
             }
             throw err;

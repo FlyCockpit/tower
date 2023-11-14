@@ -52,6 +52,49 @@ export class DraftRevisionConflictError extends Error {
   }
 }
 
+export class AttachmentBindingError extends Error {
+  readonly status = 422 as const;
+  readonly code = "ATTACHMENT_BINDING_FAILED" as const;
+  readonly requestedCount: number;
+  readonly boundCount: number;
+
+  constructor(requestedCount: number, boundCount: number, message?: string) {
+    super(
+      message ??
+        `Attachment binding failed: requested ${requestedCount} attachment(s), bound ${boundCount}.`,
+    );
+    this.name = "AttachmentBindingError";
+    this.requestedCount = requestedCount;
+    this.boundCount = boundCount;
+  }
+}
+
+export class DraftLimitExceededError extends Error {
+  readonly status = 507 as const;
+  readonly code = "DRAFT_LIMIT_EXCEEDED" as const;
+  readonly mailboxId: string;
+  readonly limit: number;
+
+  constructor(mailboxId: string, limit: number, message?: string) {
+    super(message ?? `Draft limit exceeded: mailbox ${mailboxId} already holds ${limit} drafts.`);
+    this.name = "DraftLimitExceededError";
+    this.mailboxId = mailboxId;
+    this.limit = limit;
+  }
+}
+
+const MAX_DRAFTS_PER_MAILBOX = 500;
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (Number.isNaN(maxBytes) || maxBytes === 0) return "";
+  const encoder = new TextEncoder();
+  const byteLength = encoder.encode(value).byteLength;
+  if (byteLength <= maxBytes) return value;
+  const decoder = new TextDecoder();
+  const bytes = encoder.encode(value).subarray(0, maxBytes);
+  return decoder.decode(bytes).replace(/�+$/, "");
+}
+
 export class LegalHoldActiveError extends Error {
   readonly status = 422 as const;
   readonly code = "LEGAL_HOLD_ACTIVE" as const;
@@ -671,6 +714,10 @@ export interface DistributionListRecord {
 export interface DistributionListExpansionResult {
   emails: string[];
   mailboxIds: string[];
+  /** True when the true expanded recipient total exceeded the per-expansion cap. */
+  truncated: boolean;
+  /** True expanded unique-recipient total (MailboxIds + email candidates). */
+  totalRecipientCount: number;
 }
 
 export interface MailboxBayesModel {
@@ -2226,7 +2273,7 @@ export class MailRepository {
     };
 
     if (!canLookup()) {
-      return { emails: [], mailboxIds: [] };
+      return { emails: [], mailboxIds: [], truncated: false, totalRecipientCount: 0 };
     }
 
     const rootKey = normalizeKey(collisionKey);
@@ -2249,7 +2296,7 @@ export class MailRepository {
     const rootLists = groupJoinedRows(rootJoined);
     const rootEntry = rootLists[0];
     if (!rootEntry || !(await isSenderAllowed(rootEntry))) {
-      return { emails: [], mailboxIds: [] };
+      return { emails: [], mailboxIds: [], truncated: false, totalRecipientCount: 0 };
     }
 
     const visitedListIds = new Set<string>();
@@ -2342,8 +2389,12 @@ export class MailRepository {
     const mailboxIds = new Set<string>();
     const resolvedEmailKeys = new Set<string>();
 
+    let truncated = false;
     const addRecipient = (email: string, mailboxId?: string) => {
-      if (emails.size >= MAX_RECIPIENTS && !emails.has(email)) return;
+      if (emails.size >= MAX_RECIPIENTS && !emails.has(email)) {
+        truncated = true;
+        return;
+      }
       emails.add(email);
       if (mailboxId) mailboxIds.add(mailboxId);
     };
@@ -2418,7 +2469,10 @@ export class MailRepository {
     }
 
     for (const lowerEmail of emailCandidateList) {
-      if (emails.size >= MAX_RECIPIENTS) break;
+      if (emails.size >= MAX_RECIPIENTS) {
+        truncated = true;
+        break;
+      }
       const key = normalizeKey(lowerEmail);
       if (resolvedEmailKeys.has(key)) continue;
       const aliasMailboxId = aliasByKey.get(key);
@@ -2429,9 +2483,16 @@ export class MailRepository {
       }
     }
 
+    const totalRecipientCount = new Set([
+      ...Array.from(rawMailboxValues).map((v) => normalizeKey(v)),
+      ...Array.from(rawEmailCandidates).map((v) => normalizeKey(v)),
+    ]).size;
+    if (totalRecipientCount > MAX_RECIPIENTS) truncated = true;
     return {
       emails: Array.from(emails).slice(0, MAX_RECIPIENTS),
       mailboxIds: Array.from(mailboxIds),
+      truncated,
+      totalRecipientCount,
     };
   }
 
@@ -3076,7 +3137,14 @@ export class MailRepository {
           `INSERT INTO ${table} (message_id, mailbox_id, subject, sender, recipients, body_text)
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
-        .bind(msg.id, msg.mailboxId, msg.subject, senderText, recipientsText, msg.textBody),
+        .bind(
+          msg.id,
+          msg.mailboxId,
+          msg.subject,
+          senderText,
+          recipientsText,
+          truncateUtf8(msg.textBody, MAIL_LIMITS.maxInlineBodyBytes),
+        ),
       this.#db
         .prepare(
           `INSERT OR REPLACE INTO mail_fts_map (message_id, slot, fts_rowid)
@@ -3417,6 +3485,12 @@ export class MailRepository {
     const snoozedUntil = normalizeUtcIso(input.snoozedUntil);
     const scheduledAt = normalizeUtcIso(input.scheduledAt);
     const snippet = (input.snippet ?? input.textBody.replace(/\s+/g, " ").trim()).slice(0, 200);
+    const cappedTextBody = truncateUtf8(input.textBody, MAIL_LIMITS.maxInlineBodyBytes);
+    const cappedHtmlBody =
+      input.htmlBody === undefined || input.htmlBody === null
+        ? null
+        : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
+    // size_bytes keeps the FULL-input byte count for honest storage accounting.
     const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
 
     const imapUid =
@@ -3467,8 +3541,8 @@ export class MailRepository {
           input.replyTo ?? null,
           input.subject,
           snippet,
-          input.textBody,
-          input.htmlBody ?? null,
+          cappedTextBody,
+          cappedHtmlBody,
           fromBool(Boolean(input.hasRemoteImages)),
           input.bodyR2Key ?? null,
           sizeBytes,
@@ -3493,7 +3567,7 @@ export class MailRepository {
           `INSERT INTO ${ftsTable} (message_id, mailbox_id, subject, sender, recipients, body_text)
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
-        .bind(id, input.mailboxId, input.subject, senderText, recipientsText, input.textBody),
+        .bind(id, input.mailboxId, input.subject, senderText, recipientsText, cappedTextBody),
       this.#db
         .prepare(
           `INSERT OR REPLACE INTO mail_fts_map (message_id, slot, fts_rowid)
@@ -3613,6 +3687,12 @@ export class MailRepository {
     const sendJobId = input.sendJobId ?? createId("job");
     const threadId = input.threadId ?? createId("thr");
     const snippet = (input.snippet ?? input.textBody.replace(/\s+/g, " ").trim()).slice(0, 200);
+    const cappedTextBody = truncateUtf8(input.textBody, MAIL_LIMITS.maxInlineBodyBytes);
+    const cappedHtmlBody =
+      input.htmlBody === undefined || input.htmlBody === null
+        ? null
+        : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
+    // size_bytes keeps the FULL-input byte count for honest storage accounting.
     const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
     const { uid: imapUid } = await this.assignImapUid(input.mailboxId);
     const ftsTable = await this.getActiveFtsTable();
@@ -3672,8 +3752,8 @@ export class MailRepository {
           input.replyTo ?? null,
           input.subject,
           snippet,
-          input.textBody,
-          input.htmlBody ?? null,
+          cappedTextBody,
+          cappedHtmlBody,
           fromBool(Boolean(input.hasRemoteImages)),
           sizeBytes,
           scheduledAt,
@@ -3692,7 +3772,7 @@ export class MailRepository {
           input.subject,
           senderText,
           recipientsText,
-          input.textBody,
+          cappedTextBody,
         ),
       this.#db
         .prepare(
@@ -3915,6 +3995,12 @@ export class MailRepository {
     const reviewId = input.reviewId ?? createId("dlr");
     const threadId = input.threadId ?? createId("thr");
     const snippet = (input.snippet ?? input.textBody.replace(/\s+/g, " ").trim()).slice(0, 200);
+    const cappedTextBody = truncateUtf8(input.textBody, MAIL_LIMITS.maxInlineBodyBytes);
+    const cappedHtmlBody =
+      input.htmlBody === undefined || input.htmlBody === null
+        ? null
+        : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
+    // size_bytes keeps the FULL-input byte count for honest storage accounting.
     const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
     const { uid: imapUid } = await this.assignImapUid(input.mailboxId);
     const ftsTable = await this.getActiveFtsTable();
@@ -3975,8 +4061,8 @@ export class MailRepository {
           input.replyTo ?? null,
           input.subject,
           snippet,
-          input.textBody,
-          input.htmlBody ?? null,
+          cappedTextBody,
+          cappedHtmlBody,
           fromBool(Boolean(input.hasRemoteImages)),
           sizeBytes,
           scheduledAt,
@@ -3995,7 +4081,7 @@ export class MailRepository {
           input.subject,
           senderText,
           recipientsText,
-          input.textBody,
+          cappedTextBody,
         ),
       this.#db
         .prepare(
@@ -4448,8 +4534,15 @@ export class MailRepository {
     }
 
     const nextSubject = patch.subject ?? existing.subject;
-    const nextTextBody = patch.textBody ?? existing.textBody;
-    const nextHtmlBody = patch.htmlBody !== undefined ? patch.htmlBody : existing.htmlBody;
+    const nextTextBody = truncateUtf8(
+      patch.textBody ?? existing.textBody,
+      MAIL_LIMITS.maxInlineBodyBytes,
+    );
+    const rawNextHtmlBody = patch.htmlBody !== undefined ? patch.htmlBody : existing.htmlBody;
+    const nextHtmlBody =
+      rawNextHtmlBody === null || rawNextHtmlBody === undefined
+        ? null
+        : truncateUtf8(rawNextHtmlBody, MAIL_LIMITS.maxInlineBodyBytes);
     const nextSnippet =
       patch.snippet !== undefined
         ? patch.snippet
@@ -4980,10 +5073,12 @@ export class MailRepository {
 
   // ---- Drafts CRUD (with optimistic revision concurrency) ----
 
-  async listDrafts(mailboxId: string): Promise<DraftRecord[]> {
+  async listDrafts(mailboxId: string, limit = 500): Promise<DraftRecord[]> {
     const { results } = await this.#db
-      .prepare("SELECT * FROM mail_drafts WHERE mailbox_id = ? ORDER BY updated_at DESC, id DESC")
-      .bind(mailboxId)
+      .prepare(
+        "SELECT * FROM mail_drafts WHERE mailbox_id = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
+      )
+      .bind(mailboxId, Math.min(500, Math.max(1, Math.trunc(limit) || 1)))
       .all<RawDraftRow>();
     return results.map(mapDraft);
   }
@@ -5100,6 +5195,14 @@ export class MailRepository {
 
     if (input.expectedRevision !== undefined && input.expectedRevision > 0) {
       throw new DraftRevisionConflictError(0, input.expectedRevision);
+    }
+
+    const draftCountRow = await this.#db
+      .prepare("SELECT COUNT(*) AS total FROM mail_drafts WHERE mailbox_id = ?")
+      .bind(input.mailboxId)
+      .first<{ total: number }>();
+    if ((draftCountRow?.total ?? 0) >= MAX_DRAFTS_PER_MAILBOX) {
+      throw new DraftLimitExceededError(input.mailboxId, MAX_DRAFTS_PER_MAILBOX);
     }
 
     await this.#db
@@ -5243,13 +5346,114 @@ export class MailRepository {
     return ordered;
   }
 
+  /**
+   * Fences a just-created outbound message + send job whose attachment binding failed:
+   * flips the job and the message to a non-sendable terminal state inside one batch so the
+   * scheduled outbox sweep (`WHERE status = 'queued'`) and the queue consumer can never
+   * deliver the message without its requested attachments. Only `queued`/`awaiting_dlp`
+   * rows are fenced; an already-sent or submitting job is left untouched. Returns true
+   * when a job row was actually fenced.
+   */
+  async failOutboundSendForAttachmentBinding(
+    mailboxId: string,
+    messageId: string,
+    sendJobId: string,
+    reason: string,
+  ): Promise<boolean> {
+    const now = nowIso();
+    const safeReason = reason.slice(0, 500);
+    const results = await this.#db.batch([
+      this.#db
+        .prepare(
+          `UPDATE mail_send_jobs
+           SET status = 'failed', last_error = ?, updated_at = ?
+           WHERE id = ? AND mailbox_id = ? AND message_id = ? AND status IN ('queued', 'awaiting_dlp')`,
+        )
+        .bind(safeReason, now, sendJobId, mailboxId, messageId),
+      this.#db
+        .prepare(
+          `UPDATE mail_messages
+           SET status = 'failed', draft = 0, scheduled_at = NULL, updated_at = ?, version = version + 1
+           WHERE id = ? AND mailbox_id = ? AND status IN ('queued', 'awaiting_dlp')`,
+        )
+        .bind(now, messageId, mailboxId),
+    ]);
+    return (results[0]?.meta.changes ?? 0) > 0;
+  }
+
   async bindUploadedAttachmentsToMessage(
     mailboxId: string,
     ids: string[],
     messageId: string,
   ): Promise<MailAttachmentRecord[]> {
-    const staged = await this.listUploadedAttachmentsByIds(mailboxId, ids);
-    if (staged.length === 0) return [];
+    const requestedUniqueIds = Array.from(new Set(ids.map((v) => v.trim()).filter(Boolean)));
+    if (requestedUniqueIds.length === 0) return [];
+    const requestedSet = new Set(requestedUniqueIds);
+
+    // The target message must belong to the caller's mailbox; binding onto another
+    // mailbox's message would graft the caller's staged files across the boundary.
+    const targetMsg = await this.#db
+      .prepare("SELECT id, mailbox_id FROM mail_messages WHERE id = ?")
+      .bind(messageId)
+      .first<{ id: string; mailbox_id: string }>();
+    if (!targetMsg) {
+      throw new AttachmentBindingError(
+        requestedUniqueIds.length,
+        0,
+        `Attachment binding failed: target message ${messageId} does not exist.`,
+      );
+    }
+    if (targetMsg.mailbox_id !== mailboxId) {
+      throw new AttachmentBindingError(
+        requestedUniqueIds.length,
+        0,
+        "Attachment binding failed: target message belongs to a different mailbox.",
+      );
+    }
+
+    // Ownership fence for ids that already exist as mail_attachments rows. Such a row may
+    // only be (re)bound when its current holder message belongs to THIS mailbox (the
+    // cancel-scheduled-send -> resend rebind, or a pre-bound upload on this message).
+    // A row held by another mailbox's message is never moved or claimed; the request
+    // fails openly instead of silently stealing the victim's attachment (or silently
+    // dropping it, which the previous INSERT OR IGNORE + unconditional move allowed).
+    const holdersById = new Map(
+      (
+        await this.#db
+          .prepare(
+            "SELECT a.id AS id, m.mailbox_id AS mailbox_id FROM mail_attachments a " +
+              "INNER JOIN mail_messages m ON m.id = a.message_id " +
+              "WHERE a.id IN (" +
+              requestedUniqueIds.map(() => "?").join(",") +
+              ")",
+          )
+          .bind(...requestedUniqueIds)
+          .all<{ id: string; mailbox_id: string }>()
+      ).results.map((r) => [String(r.id), String(r.mailbox_id)]),
+    );
+    for (const id of requestedUniqueIds) {
+      const holderMailboxId = holdersById.get(id);
+      if (holderMailboxId !== undefined && holderMailboxId !== mailboxId) {
+        throw new AttachmentBindingError(
+          requestedUniqueIds.length,
+          0,
+          "Attachment binding failed: a requested attachment is already bound to another mailbox.",
+        );
+      }
+    }
+
+    const staged = await this.listUploadedAttachmentsByIds(mailboxId, requestedUniqueIds);
+    if (staged.length !== requestedUniqueIds.length) {
+      // Legit pre-bound path: every requested id is already a mail_attachments row on
+      // THIS message (mail.ts inserts those rows directly under fresh att ids, mirroring
+      // the staged uatt ids). Partial coverage still fails openly.
+      const alreadyBound = await this.listMessageAttachments(messageId);
+      const coveredRows = alreadyBound.filter((a) => requestedSet.has(a.id));
+      if (coveredRows.length === requestedUniqueIds.length) {
+        return coveredRows;
+      }
+      throw new AttachmentBindingError(requestedUniqueIds.length, staged.length);
+    }
 
     const now = nowIso();
     const statements: D1PreparedStatement[] = [];
@@ -5281,7 +5485,29 @@ export class MailRepository {
       );
     }
     await this.#db.batch(statements);
-    return this.listMessageAttachments(messageId);
+    const boundAll = await this.listMessageAttachments(messageId);
+    const boundRequested = boundAll.filter((a) => requestedSet.has(a.id));
+    if (boundRequested.length !== requestedUniqueIds.length) {
+      // INSERT OR IGNORE no-op'd because the id already existed (same-mailbox holder,
+      // confirmed above; cross-mailbox holders already threw). Move ONLY rows whose
+      // current holder message belongs to this mailbox — enforced in the UPDATE itself
+      // by joining mail_messages on the holder mailbox.
+      await this.#db
+        .prepare(
+          "UPDATE mail_attachments SET message_id = ? WHERE id IN (" +
+            requestedUniqueIds.map(() => "?").join(",") +
+            ") AND EXISTS (SELECT 1 FROM mail_messages hm WHERE hm.id = mail_attachments.message_id AND hm.mailbox_id = ?)",
+        )
+        .bind(messageId, ...requestedUniqueIds, mailboxId)
+        .run();
+      const moved = await this.listMessageAttachments(messageId);
+      const movedRequested = moved.filter((a) => requestedSet.has(a.id));
+      if (movedRequested.length !== requestedUniqueIds.length) {
+        throw new AttachmentBindingError(requestedUniqueIds.length, movedRequested.length);
+      }
+      return movedRequested;
+    }
+    return boundRequested;
   }
 
   async insertInboundAttachment(input: {
@@ -5795,6 +6021,49 @@ export class MailRepository {
     return querySendRateCounts(this.#db, userId, mailboxId, nowMs);
   }
 
+  async decrementStorageUsed(mailboxId: string, bytes: number): Promise<number> {
+    const amount = Math.max(0, Math.trunc(bytes) || 0);
+    if (amount === 0) return 0;
+    const res = await this.#db
+      .prepare(
+        "UPDATE mailboxes SET storage_used_bytes = MAX(0, storage_used_bytes - ?), updated_at = ? WHERE id = ?",
+      )
+      .bind(amount, nowIso(), mailboxId)
+      .run();
+    return res.meta.changes ?? 0;
+  }
+
+  /**
+   * Reads purge metadata (body/attachment R2 keys + reclaimed bytes) for a message and
+   * decrements `storage_used_bytes`. CALL-ONCE CONTRACT: this helper decrements at read
+   * time and is NOT idempotent — callers must invoke it exactly once, immediately before
+   * deleting the rows/R2 objects, and never retry it for the same message. It deletes
+   * nothing itself.
+   */
+  async purgeMessageMetadata(
+    mailboxId: string,
+    messageId: string,
+  ): Promise<{
+    bodyR2Key: string | null;
+    attachmentR2Keys: string[];
+    reclaimedBytes: number;
+  } | null> {
+    const msgRow = await this.#db
+      .prepare("SELECT body_r2_key, size_bytes FROM mail_messages WHERE id = ? AND mailbox_id = ?")
+      .bind(messageId, mailboxId)
+      .first<{ body_r2_key: string | null; size_bytes: number }>();
+    if (!msgRow) return null;
+    const { results } = await this.#db
+      .prepare("SELECT r2_key, size_bytes FROM mail_attachments WHERE message_id = ?")
+      .bind(messageId)
+      .all<{ r2_key: string; size_bytes: number }>();
+    const attachmentR2Keys = results.map((r) => r.r2_key);
+    const attachmentBytes = results.reduce((sum, r) => sum + (r.size_bytes || 0), 0);
+    const reclaimedBytes = (msgRow.size_bytes || 0) + attachmentBytes;
+    await this.decrementStorageUsed(mailboxId, reclaimedBytes);
+    return { bodyR2Key: msgRow.body_r2_key ?? null, attachmentR2Keys, reclaimedBytes };
+  }
+
   async recountMailboxStorageUsed(mailboxId: string): Promise<number> {
     const msgRow = await this.#db
       .prepare(
@@ -6132,7 +6401,14 @@ export class MailRepository {
               `INSERT INTO ${targetTable} (message_id, mailbox_id, subject, sender, recipients, body_text)
                VALUES (?, ?, ?, ?, ?, ?)`,
             )
-            .bind(row.id, row.mailbox_id, row.subject, senderText, recipientsText, row.text_body);
+            .bind(
+              row.id,
+              row.mailbox_id,
+              row.subject,
+              senderText,
+              recipientsText,
+              truncateUtf8(row.text_body, MAIL_LIMITS.maxInlineBodyBytes),
+            );
         });
 
         await this.#db.batch(insertStmts);
