@@ -194,6 +194,20 @@ describe("MeetingRoomStage screen sharing", () => {
     expect(sinkIndex).toBeLessThan(filmstripIndex);
   });
 
+  it("can hand its audio sinks to a caller that keeps them mounted across dock", () => {
+    // The workspace owns one persistent sink set for the whole call, so the
+    // stage must not emit a second (duplicate tracks) when told to.
+    const html = renderToStaticMarkup(
+      <MeetingRoomStage
+        participants={[selfParticipant, remoteParticipant]}
+        activeScreenShare={null}
+        audioSinksMode="external"
+      />,
+    );
+    expect(html).not.toContain("data-audio-sinks");
+    expect(html).not.toContain("<audio");
+  });
+
   it("never renders your own share track on the main stage", () => {
     const html = renderToStaticMarkup(
       <MeetingRoomStage

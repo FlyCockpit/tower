@@ -2,6 +2,14 @@ import { Badge, Button, Modal } from "@tower/ui";
 import { Check, Copy } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  NO_PENDING_MEDIA_INTENT,
+  type PendingMediaIntent,
+  recordPendingMediaIntent,
+  resolveDisplayedMuted,
+  resolvePendingMediaReplay,
+  settlePendingMediaIntent,
+} from "../../lib/meeting-session-state.ts";
+import {
   type MeetingRoomSession,
   meetingRoomChatProps,
   meetingRoomStageParticipants,
@@ -91,6 +99,11 @@ export interface MeetingRoomTheaterSessionProps {
   /** Host-only link copy feedback hook (shared with the workspace). */
   onCopyGuestLink?: () => void;
   linkCopied?: boolean;
+  /**
+   * `external` means the caller owns the room's audio sinks for the whole call
+   * (the workspace shell does, so Dock Call cannot silence the room).
+   */
+  audioSinksMode?: "mount" | "external";
 }
 
 /**
@@ -111,6 +124,7 @@ export function MeetingRoomTheaterSession({
   preview = null,
   onCopyGuestLink,
   linkCopied = false,
+  audioSinksMode = "mount",
 }: MeetingRoomTheaterSessionProps) {
   const { rtk, actions } = session;
   const rtkConnected = session.connectionState === "connected";
@@ -122,10 +136,23 @@ export function MeetingRoomTheaterSession({
   // connected the SDK's own state is authoritative.
   const [localMicMuted, setLocalMicMuted] = useState(preview?.micMuted ?? false);
   const [localCamMuted, setLocalCamMuted] = useState(preview?.camMuted ?? false);
+  // A dock toggle made while the room was still connecting. Without replaying
+  // it the server's mute snapshot won at connect time and the mic came back on.
+  const [pendingMedia, setPendingMedia] = useState<PendingMediaIntent>(NO_PENDING_MEDIA_INTENT);
   const [leaving, setLeaving] = useState(false);
 
-  const micMuted = rtkConnected ? !session.self.audioEnabled : localMicMuted;
-  const camMuted = rtkConnected ? !session.self.videoEnabled : localCamMuted;
+  const micMuted = resolveDisplayedMuted({
+    connected: rtkConnected,
+    sdkEnabled: session.self.audioEnabled,
+    pendingDesiredEnabled: pendingMedia.mic,
+    localMuted: localMicMuted,
+  });
+  const camMuted = resolveDisplayedMuted({
+    connected: rtkConnected,
+    sdkEnabled: session.self.videoEnabled,
+    pendingDesiredEnabled: pendingMedia.cam,
+    localMuted: localCamMuted,
+  });
   const sharing = rtkConnected ? session.self.screenShareEnabled : Boolean(previewScreenShareTrack);
 
   // Preview mode has no RealtimeKit client, so the pre-join's own mic/camera
@@ -136,6 +163,46 @@ export function MeetingRoomTheaterSession({
   useEffect(() => {
     if (preview?.camMuted !== undefined) setLocalCamMuted(preview.camMuted);
   }, [preview?.camMuted]);
+
+  // ---- Replay a mute/camera decision made while the room was connecting ----
+  // Before the SDK connects there is no `meeting.self` to call, so a toggle only
+  // moved the local label. Without this the server's `audioMuted` / `videoMuted`
+  // snapshot won at connect time and the microphone switched itself back on.
+  const setAudioEnabled = rtk.setAudioEnabled;
+  const setVideoEnabled = rtk.setVideoEnabled;
+  useEffect(() => {
+    const replay = resolvePendingMediaReplay({
+      connected: rtkConnected,
+      pending: pendingMedia,
+      sdkAudioEnabled: session.self.audioEnabled,
+      sdkVideoEnabled: session.self.videoEnabled,
+    });
+    if (replay.applyMic !== null) {
+      // Keep the pre-join fallback in step with what we just asked the SDK for.
+      setLocalMicMuted(!replay.applyMic);
+      void setAudioEnabled(replay.applyMic);
+    }
+    if (replay.applyCam !== null) {
+      setLocalCamMuted(!replay.applyCam);
+      void setVideoEnabled(replay.applyCam);
+    }
+    // Only drop the intent once the SDK actually reports the user's choice: the
+    // dock label reads the SDK while no intent is pending, so clearing it early
+    // made the button flip back until the round-trip landed.
+    setPendingMedia((prev) =>
+      settlePendingMediaIntent(prev, {
+        micSettled: replay.micSettled,
+        camSettled: replay.camSettled,
+      }),
+    );
+  }, [
+    rtkConnected,
+    pendingMedia,
+    session.self.audioEnabled,
+    session.self.videoEnabled,
+    setAudioEnabled,
+    setVideoEnabled,
+  ]);
 
   const selfRole = (session.roster.find((row) => row.isSelf)?.role ?? "participant") as MeetingRole;
 
@@ -317,19 +384,25 @@ export function MeetingRoomTheaterSession({
           camMuted,
           sharing,
           onToggleMic: () => {
+            const nextEnabled = micMuted;
+            setLocalMicMuted(!nextEnabled);
             if (rtkConnected) {
-              void rtk.setAudioEnabled(micMuted);
+              void rtk.setAudioEnabled(nextEnabled);
               return;
             }
-            setLocalMicMuted((prev) => !prev);
+            // Not connected yet: remember the intent so the SDK does not undo it
+            // the moment it connects.
+            setPendingMedia((prev) => recordPendingMediaIntent(prev, { mic: nextEnabled }));
             preview?.onToggleMic?.();
           },
           onToggleCamera: () => {
+            const nextEnabled = camMuted;
+            setLocalCamMuted(!nextEnabled);
             if (rtkConnected) {
-              void rtk.setVideoEnabled(camMuted);
+              void rtk.setVideoEnabled(nextEnabled);
               return;
             }
-            setLocalCamMuted((prev) => !prev);
+            setPendingMedia((prev) => recordPendingMediaIntent(prev, { cam: nextEnabled }));
             preview?.onToggleCamera?.();
           },
           onToggleShare: () => {
@@ -374,6 +447,7 @@ export function MeetingRoomTheaterSession({
         sinkId={rtk.devices.selectedSpeakerId}
         audioUnlockNonce={rtk.audioUnlockNonce}
         onAutoplayBlocked={rtk.reportAutoplayBlocked}
+        audioSinksMode={audioSinksMode}
         activeSpeakerId={rtk.activeSpeakerId}
         onDrawerChange={handleDrawerChange}
       />

@@ -33,7 +33,10 @@ import {
   Mail,
   Maximize2,
   MessageSquare,
+  Mic,
+  MicOff,
   Minimize2,
+  MonitorUp,
   Moon,
   MoreHorizontal,
   PanelLeft,
@@ -47,6 +50,7 @@ import {
   Sun,
   Users,
   Video,
+  VideoOff,
   X,
 } from "lucide-react";
 import {
@@ -62,6 +66,7 @@ import {
 } from "react";
 import {
   type MeetingRoomInfo,
+  meetingConsentWording,
   meetingRoomIdFromPath,
   meetingRoomInfoFromPublic,
   meetingRoomPath,
@@ -82,6 +87,7 @@ import { useMeetingTheaterPreview } from "./hooks/useMeetingTheaterPreview.ts";
 import { type RealtimeEvent, useRealtimeSocket } from "./hooks/useRealtimeSocket.ts";
 import { isOrpcUnauthorizedError, towerRpc } from "./lib/orpc-client.ts";
 import { type ComposePrefill, MailView, type PendingSendJob } from "./views/MailView.tsx";
+import { MeetingRoomAudioSinks } from "./views/MeetingRoomAudioSinks.tsx";
 import type { MailboxOption } from "./views/SettingsConnectionsView.tsx";
 
 // Secondary workspace views and TipTap composer are code-split so initial load stays lean.
@@ -1216,6 +1222,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     },
   });
 
+  // Docking hides the theater's consent pill, but a recording/transcription
+  // notice is a legal disclosure: the docked banner must keep showing it.
+  const dockedConsentWording = meetingConsentWording(meetingSession.consent);
+
   // ---- Local-media fallback for preview mode ----
   // When RealtimeKit is not configured (`/token` answers `mode: "preview"`, the
   // default for any deployment without CF_REALTIME_APP_ID) there is no SDK to
@@ -1240,6 +1250,44 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     micMuted: preJoinMicMuted,
     camMuted: preJoinCamMuted,
   });
+
+  // Docking hides the theater's "You are sharing your screen" pill, but the
+  // capture keeps running (and the browser's own indicator is the only other
+  // sign). The docked banner therefore has to say so and offer the same stop
+  // action the theater's pill does, or a share could outlive the user's memory
+  // of starting it while they read mail.
+  const dockedSharing =
+    meetingSession.connectionState === "connected"
+      ? meetingSession.self.screenShareEnabled
+      : Boolean(theaterPreview.screenShareTrack);
+  const stopDockedSharing = useCallback(() => {
+    if (meetingSession.connectionState === "connected") {
+      void meetingSession.rtk.toggleScreenShare();
+      return;
+    }
+    theaterPreview.onStopScreenShare();
+  }, [meetingSession.connectionState, meetingSession.rtk, theaterPreview.onStopScreenShare]);
+
+  // Mic / camera state and toggles for the docked banner. A connected SDK is
+  // authoritative; before that the pre-join intent (which the preview fallback
+  // also drives) decides.
+  const dockedSdkConnected = meetingSession.connectionState === "connected";
+  const dockedMicMuted = dockedSdkConnected ? !meetingSession.self.audioEnabled : preJoinMicMuted;
+  const dockedCamMuted = dockedSdkConnected ? !meetingSession.self.videoEnabled : preJoinCamMuted;
+  const toggleDockedMic = useCallback(() => {
+    if (dockedSdkConnected) {
+      void meetingSession.rtk.setAudioEnabled(dockedMicMuted);
+      return;
+    }
+    setPreJoinMicMuted((prev) => !prev);
+  }, [dockedSdkConnected, dockedMicMuted, meetingSession.rtk]);
+  const toggleDockedCamera = useCallback(() => {
+    if (dockedSdkConnected) {
+      void meetingSession.rtk.setVideoEnabled(dockedCamMuted);
+      return;
+    }
+    setPreJoinCamMuted((prev) => !prev);
+  }, [dockedSdkConnected, dockedCamMuted, meetingSession.rtk]);
 
   const dockActiveCall = useCallback(() => {
     setCallDocked(true);
@@ -3025,6 +3073,18 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     : "pb-8 md:pb-3.5",
               )}
             >
+              {/* Room audio sinks for the WHOLE call, docked or not. Docking
+                  unmounts the theater overlay — and with it every <audio>
+                  element the stage owned — so the room went silent while the
+                  user read mail or messages. One persistent set lives here
+                  instead (the theater is told `audioSinksMode="external"`, so
+                  no track is ever played twice) and docking cannot detach a
+                  playing element, which also avoids a fresh autoplay attempt
+                  when the theater comes back. */}
+              {meetingActivation.audioSinksMounted && (
+                <MeetingRoomAudioSinks session={meetingSession} />
+              )}
+
               {/* Docked call banner — the PiP while the theater is minimised.
                   Gated on `activeCallId` (never on the workspace room snapshot,
                   which misses rooms created from the Meetings view or past the
@@ -3036,12 +3096,69 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   data-docked-call-banner
                   className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5"
                 >
-                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium text-foreground">
                     <Radio className="size-4 text-state-success" aria-hidden="true" />
                     <span>In call: {activeMeetingTitle}</span>
                     <Badge tone="success">Cloudflare Realtime</Badge>
+                    {dockedConsentWording && (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        data-consent-banner="docked"
+                        className="min-w-0 text-xs font-medium text-destructive"
+                      >
+                        {dockedConsentWording}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
+                    {/* The theater's dock held Mic / Camera while the room was
+                        on screen. Docking hid them, which left a live microphone
+                        with no visible state and no way to mute it from the page
+                        the user is actually looking at. */}
+                    <Button
+                      variant={dockedMicMuted ? "destructive" : "outline"}
+                      size="sm"
+                      aria-pressed={dockedMicMuted}
+                      data-docked-mic-toggle
+                      onClick={toggleDockedMic}
+                      title={dockedMicMuted ? "Unmute microphone" : "Mute microphone"}
+                    >
+                      {dockedMicMuted ? (
+                        <MicOff className="size-4" aria-hidden="true" />
+                      ) : (
+                        <Mic className="size-4" aria-hidden="true" />
+                      )}
+                      <span>{dockedMicMuted ? "Unmute" : "Mute"}</span>
+                    </Button>
+                    <Button
+                      variant={dockedCamMuted ? "destructive" : "outline"}
+                      size="sm"
+                      aria-pressed={dockedCamMuted}
+                      data-docked-camera-toggle
+                      onClick={toggleDockedCamera}
+                      title={dockedCamMuted ? "Start camera" : "Stop camera"}
+                    >
+                      {dockedCamMuted ? (
+                        <VideoOff className="size-4" aria-hidden="true" />
+                      ) : (
+                        <Video className="size-4" aria-hidden="true" />
+                      )}
+                      <span>{dockedCamMuted ? "Start camera" : "Stop camera"}</span>
+                    </Button>
+                    {dockedSharing && (
+                      <span
+                        role="status"
+                        data-docked-sharing-indicator
+                        className="flex items-center gap-1.5 text-xs font-medium text-foreground"
+                      >
+                        <MonitorUp className="size-4 text-primary" aria-hidden="true" />
+                        <span>Sharing your screen</span>
+                        <Button variant="outline" size="sm" onClick={stopDockedSharing}>
+                          Stop sharing
+                        </Button>
+                      </span>
+                    )}
                     <Button variant="primary" size="touch" onClick={returnToCall}>
                       Return to call
                     </Button>
@@ -4385,6 +4502,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             currentUserId={workspace?.user.id ?? null}
             onCopyGuestLink={copyActiveCallLink}
             linkCopied={linkCopiedForRoom === activeCallId}
+            /* The workspace mounts one persistent sink set above, so docking can
+               never silence the room and undocking never re-attempts autoplay. */
+            audioSinksMode="external"
             preview={
               previewActive
                 ? {

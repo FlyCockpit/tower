@@ -23,11 +23,8 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  type RealtimeActiveScreenShare,
-  TrackAudio,
-  TrackVideo,
-} from "../hooks/useRealtimeMeeting.ts";
+import { type RealtimeActiveScreenShare, TrackVideo } from "../hooks/useRealtimeMeeting.ts";
+import { meetingRemoteAudioSinks, RemoteAudioSinks } from "./MeetingRoomAudioSinks.tsx";
 
 export type MeetingStageLayout = "self-share" | "remote-share" | "split-1to1" | "pip-1to1" | "grid";
 
@@ -83,6 +80,13 @@ export interface MeetingRoomStageProps {
   sinkId?: string | null;
   audioUnlockNonce?: number;
   onAutoplayBlocked?: () => void;
+  /**
+   * `mount` (default) renders this stage's own hidden audio sinks. `external`
+   * means the caller already renders one persistent sink set for the whole call
+   * (the workspace shell does, so docking cannot detach the <audio> elements and
+   * the browser never sees a fresh unprompted element after undocking).
+   */
+  audioSinksMode?: "mount" | "external";
   onStopSharing?: () => void;
   onMuteParticipant?: (participantId: string) => void;
   onRemoveParticipant?: (participantId: string) => void;
@@ -506,6 +510,7 @@ export function MeetingRoomStage({
   onRemoveParticipant,
   moderatingKey = null,
   activeSpeakerId = null,
+  audioSinksMode = "mount",
 }: MeetingRoomStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const shareWrapRef = useRef<HTMLDivElement | null>(null);
@@ -575,37 +580,21 @@ export function MeetingRoomStage({
     setInternalViewMode(next);
   }, [layout, onViewModeChange]);
 
-  const shareAudioTrack =
-    hasRemoteScreenShare && activeScreenShare ? activeScreenShare.audioTrack : null;
-
   /**
    * All remote audio lives here, at the stage root, so collapsing the filmstrip
-   * or switching layouts never detaches a playing <audio> element.
+   * or switching layouts never detaches a playing <audio> element. The workspace
+   * owns these itself (see `audioSinksMode="external"`) so that docking — which
+   * unmounts this whole stage — does not detach them either.
    */
-  const audioSinks = (
-    <div className="hidden" data-audio-sinks>
-      {participants.map((participant) =>
-        participant.audioTrack ? (
-          <TrackAudio
-            key={`audio:${participant.id}`}
-            track={participant.audioTrack}
-            sinkId={sinkId}
-            unlockNonce={audioUnlockNonce}
-            onAutoplayBlocked={onAutoplayBlocked}
-          />
-        ) : null,
-      )}
-      {shareAudioTrack ? (
-        <TrackAudio
-          key={`share-audio:${activeScreenShare?.participantId ?? "shared"}`}
-          track={shareAudioTrack}
-          sinkId={sinkId}
-          unlockNonce={audioUnlockNonce}
-          onAutoplayBlocked={onAutoplayBlocked}
-        />
-      ) : null}
-    </div>
-  );
+  const audioSinks =
+    audioSinksMode === "external" ? null : (
+      <RemoteAudioSinks
+        sinks={meetingRemoteAudioSinks({ participants, activeScreenShare })}
+        sinkId={sinkId}
+        audioUnlockNonce={audioUnlockNonce}
+        onAutoplayBlocked={onAutoplayBlocked}
+      />
+    );
 
   const canModerate = Boolean(onMuteParticipant || onRemoveParticipant);
 

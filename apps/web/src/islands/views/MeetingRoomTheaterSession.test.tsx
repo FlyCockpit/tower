@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type {
@@ -264,6 +266,46 @@ describe("MeetingRoomTheaterSession (signed-in host)", () => {
       />,
     );
     expect(html).toContain('data-connection-state="connecting"');
+  });
+});
+
+describe("MeetingRoomTheaterSession mute/camera intent while connecting", () => {
+  const source = readFileSync(
+    resolve(import.meta.dirname, "MeetingRoomTheaterSession.tsx"),
+    "utf8",
+  );
+
+  it("records a toggle made before the SDK connected instead of dropping it", () => {
+    // Before the SDK connected `setAudioEnabled` returned early, so a Mute click
+    // only moved the local label and the server snapshot undid it at connect.
+    expect(source).toContain("recordPendingMediaIntent");
+    expect(source).toContain("setPendingMedia");
+    expect(source).toContain("resolvePendingMediaReplay");
+    expect(source).toContain("resolveDisplayedMuted");
+  });
+
+  it("replays the stored intent onto the SDK once it connects, then clears it", () => {
+    expect(source).toContain("if (replay.applyMic !== null)");
+    expect(source).toContain("void setAudioEnabled(replay.applyMic)");
+    expect(source).toContain("void setVideoEnabled(replay.applyCam)");
+    // The intent is only dropped once the SDK reports the user's choice, so the
+    // dock label never flips back mid-round-trip.
+    expect(source).toContain("settlePendingMediaIntent(prev, {");
+    expect(source).toContain("micSettled: replay.micSettled");
+    expect(source).toContain("camSettled: replay.camSettled");
+  });
+
+  it("replays on the connected transition, not only on the next click", () => {
+    // The effect's dependency list must include the connection state, otherwise
+    // the stored intent is never applied when the SDK finishes connecting.
+    const effectStart = source.indexOf("const replay = resolvePendingMediaReplay(");
+    expect(effectStart).toBeGreaterThan(-1);
+    const depsStart = source.indexOf("}, [", effectStart);
+    const depsEnd = source.indexOf("]);", depsStart);
+    expect(depsStart).toBeGreaterThan(-1);
+    const deps = source.slice(depsStart, depsEnd);
+    expect(deps).toContain("rtkConnected");
+    expect(deps).toContain("pendingMedia");
   });
 });
 

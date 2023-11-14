@@ -1,6 +1,9 @@
 import type { ChatMessageView } from "@tower/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isTerminalRoomLeftState } from "../../lib/meeting-session-state.ts";
+import {
+  isTerminalRoomLeftState,
+  meetingLiveChannelsAllowed,
+} from "../../lib/meeting-session-state.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 import type { MeetingChatChannelSummary } from "../views/MeetingChatPanel.tsx";
 import type {
@@ -620,8 +623,18 @@ export function useMeetingRoomSession({
   // The WS itself authorizes any admitted/waiting participant (it powers chat
   // and `meeting.*` events), while `/participants` is host/cohost only — so the
   // roster polls stay off for ordinary signed-in joiners instead of 403-ing.
+  //
+  // Gated on admission as well: a signed-in visitor at `/meet/<id>` is NOT a
+  // participant until the pre-join is accepted. The hub admits `waiting` sockets
+  // and fans live chat out to every socket in the room, so connecting from the
+  // lobby would deliver the live conversation to someone the host has not let
+  // in yet.
+  const liveChannelsAllowed = meetingLiveChannelsAllowed({
+    tokenStatus: tokenState.status,
+    admitted: connectRealtime,
+  });
   useEffect(() => {
-    if (!enabled || !roomId || isGuest) {
+    if (!enabled || !roomId || isGuest || !liveChannelsAllowed) {
       setParticipantsLoaded(false);
       setParticipantsError(null);
       return;
@@ -848,7 +861,15 @@ export function useMeetingRoomSession({
         }
       }
     };
-  }, [enabled, roomId, isGuest, canManageRoom, currentUserId, fetchMeetingParticipants]);
+  }, [
+    enabled,
+    roomId,
+    isGuest,
+    canManageRoom,
+    currentUserId,
+    fetchMeetingParticipants,
+    liveChannelsAllowed,
+  ]);
 
   // Reconcile the server roster whenever the SDK participant count changes.
   const rtkRemoteCount = rtk.remoteParticipants.length;
@@ -981,8 +1002,10 @@ export function useMeetingRoomSession({
     setChatError(null);
     setUnreadChatCount(0);
     seenChatMessageIdsRef.current.clear();
-    void loadChat();
-  }, [enabled, roomId, loadChat]);
+    // `connectRealtime` false means the viewer has not been let into the room
+    // yet (signed-in lobby / pre-join): the shared chat history must not load.
+    if (connectRealtime) void loadChat();
+  }, [enabled, roomId, loadChat, connectRealtime]);
 
   // Guests have no meeting WebSocket session, so poll the chat channel gently.
   useEffect(() => {

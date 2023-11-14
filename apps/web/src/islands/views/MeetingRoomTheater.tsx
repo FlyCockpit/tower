@@ -1,5 +1,6 @@
 import { AlertCircle, Volume2 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
+import { meetingConsentWording } from "../../lib/meeting-session-state.ts";
 import type {
   RealtimeActiveScreenShare,
   RealtimeConnectionState,
@@ -90,6 +91,12 @@ export interface MeetingRoomTheaterProps {
   sinkId?: string | null;
   audioUnlockNonce?: number;
   onAutoplayBlocked?: () => void;
+  /**
+   * `external` means the caller renders ONE persistent audio sink set for the
+   * whole call (the workspace shell does, so Dock Call — which unmounts this
+   * theater — cannot silence the room or force a fresh autoplay attempt).
+   */
+  audioSinksMode?: "mount" | "external";
   activeSpeakerId?: string | null;
   initialDrawer?: MeetingDrawerTab | null;
   onDrawerChange?: (tab: MeetingDrawerTab | null) => void;
@@ -157,6 +164,7 @@ export function MeetingRoomTheater({
   sinkId = null,
   audioUnlockNonce = 0,
   onAutoplayBlocked,
+  audioSinksMode = "mount",
   activeSpeakerId = null,
   initialDrawer = null,
   onDrawerChange,
@@ -189,11 +197,9 @@ export function MeetingRoomTheater({
     [hostActions, updateDrawer],
   );
 
-  const consentWording = consent.recording
-    ? consent.transcription
-      ? "Live recording & AI transcription active — all participants are notified."
-      : "This meeting is being recorded — all participants are notified."
-    : "AI transcription is active — all participants are notified.";
+  // One wording source shared with the docked call banner: docking hides this
+  // pill, and the disclosure must not change sentence when it moves.
+  const consentWording = meetingConsentWording(consent) ?? "";
 
   return (
     <div
@@ -300,6 +306,7 @@ export function MeetingRoomTheater({
           sinkId={sinkId}
           audioUnlockNonce={audioUnlockNonce}
           onAutoplayBlocked={onAutoplayBlocked}
+          audioSinksMode={audioSinksMode}
           onStopSharing={media.onStopSharing ?? media.onToggleShare}
           onMuteParticipant={onMuteParticipant}
           onRemoveParticipant={onRemoveParticipant}

@@ -3,14 +3,21 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   isTerminalRoomLeftState,
+  meetingConsentWording,
+  meetingLiveChannelsAllowed,
   meetingRoomIdFromPath,
   meetingRoomInfoFromPublic,
   meetingRoomPath,
   meetingSessionActivation,
+  NO_PENDING_MEDIA_INTENT,
+  recordPendingMediaIntent,
+  resolveDisplayedMuted,
   resolveMeetAliasPath,
   resolveMeetingViewerKind,
+  resolvePendingMediaReplay,
   resolveSignedInMeetingPhase,
   roomLeftNotice,
+  settlePendingMediaIntent,
   shouldRenderGuestTheater,
 } from "./meeting-session-state.ts";
 import { isWorkspacePath } from "./workspace-routes.ts";
@@ -43,6 +50,7 @@ describe("meetingSessionActivation", () => {
     expect(meetingSessionActivation({ activeCallId: null, callDocked: false })).toEqual({
       enabled: false,
       showTheater: false,
+      audioSinksMounted: false,
     });
   });
 
@@ -50,6 +58,7 @@ describe("meetingSessionActivation", () => {
     expect(meetingSessionActivation({ activeCallId: "room-1", callDocked: false })).toEqual({
       enabled: true,
       showTheater: true,
+      audioSinksMounted: true,
     });
   });
 
@@ -57,6 +66,16 @@ describe("meetingSessionActivation", () => {
     const docked = meetingSessionActivation({ activeCallId: "room-1", callDocked: true });
     expect(docked.enabled).toBe(true);
     expect(docked.showTheater).toBe(false);
+  });
+
+  it("keeps remote audio sinks mounted while docked", () => {
+    // Unmounting the theater also unmounts every <audio> element the stage owned,
+    // which silently muted participants and screen-share audio while docked.
+    const docked = meetingSessionActivation({ activeCallId: "room-1", callDocked: true });
+    expect(docked.audioSinksMounted).toBe(true);
+    expect(
+      meetingSessionActivation({ activeCallId: null, callDocked: true }).audioSinksMounted,
+    ).toBe(false);
   });
 
   it("never reports showTheater without an active call, docked or not", () => {
@@ -70,10 +89,15 @@ describe("meetingSessionActivation", () => {
   it("holds the docking invariant across every combination", () => {
     for (const activeCallId of [null, "room-1"]) {
       for (const callDocked of [false, true]) {
-        const { enabled, showTheater } = meetingSessionActivation({ activeCallId, callDocked });
+        const { enabled, showTheater, audioSinksMounted } = meetingSessionActivation({
+          activeCallId,
+          callDocked,
+        });
         // Docking hides the theater but never disables the session.
         expect(enabled).toBe(Boolean(activeCallId));
         expect(showTheater).toBe(Boolean(activeCallId) && !callDocked);
+        // Audio sinks follow the CALL, never the overlay.
+        expect(audioSinksMounted).toBe(enabled);
         if (callDocked && enabled) expect(showTheater).toBe(false);
         if (showTheater) expect(enabled).toBe(true);
       }
@@ -413,5 +437,224 @@ describe("/meet/<id> page contract (src/pages/meet/[id].astro)", () => {
     expect(source).toContain('id="main-content"');
     expect(source).toContain("overflow-y-auto");
     expect(source).toContain("<GuestMeetingView client:load meetingId={meetingId} />");
+  });
+});
+
+describe("meetingConsentWording", () => {
+  it("names every active consent flag", () => {
+    expect(meetingConsentWording({ recording: true, transcription: true })).toBe(
+      "Live recording & AI transcription active — all participants are notified.",
+    );
+    expect(meetingConsentWording({ recording: true, transcription: false })).toBe(
+      "This meeting is being recorded — all participants are notified.",
+    );
+    expect(meetingConsentWording({ recording: false, transcription: true })).toBe(
+      "AI transcription is active — all participants are notified.",
+    );
+  });
+
+  it("is null when nothing is being recorded or transcribed", () => {
+    expect(meetingConsentWording({ recording: false, transcription: false })).toBeNull();
+  });
+});
+
+/**
+ * A mute/camera click made while the room was still connecting used to be lost:
+ * the SDK connected, its own `audioMuted` / `videoMuted` snapshot won, and the
+ * microphone switched itself back on. These pin the replay model both fixes use.
+ */
+describe("pending media intent (toggles made during connection)", () => {
+  it("records nothing until the user toggles, so a pre-join mute is never undone", () => {
+    // No pending intent + a muted SDK stays muted: silence is the default, not
+    // "enable".
+    expect(
+      resolvePendingMediaReplay({
+        connected: true,
+        pending: NO_PENDING_MEDIA_INTENT,
+        sdkAudioEnabled: false,
+        sdkVideoEnabled: false,
+      }),
+    ).toEqual({ applyMic: null, applyCam: null, micSettled: true, camSettled: true });
+  });
+
+  it("does nothing at all until the SDK connects", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: true });
+    const replay = resolvePendingMediaReplay({
+      connected: false,
+      pending,
+      sdkAudioEnabled: false,
+      sdkVideoEnabled: false,
+    });
+    expect(replay).toEqual({
+      applyMic: null,
+      applyCam: null,
+      micSettled: false,
+      camSettled: false,
+    });
+  });
+
+  it("replays a mute made while connecting once the SDK connects", () => {
+    // User clicked Mute (wantsEnabled=false) before the SDK was ready; the SDK
+    // then came up with the mic open.
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    const replay = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled: true,
+      sdkVideoEnabled: true,
+    });
+    expect(replay.applyMic).toBe(false);
+    expect(replay.applyCam).toBeNull();
+    // Not settled: the SDK still disagrees with the user.
+    expect(replay.micSettled).toBe(false);
+    // An intent the user never recorded for the camera is already settled.
+    expect(replay.camSettled).toBe(true);
+  });
+
+  it("replays an unmute made while connecting", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { cam: true });
+    const replay = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled: true,
+      sdkVideoEnabled: false,
+    });
+    expect(replay.applyMic).toBeNull();
+    expect(replay.applyCam).toBe(true);
+    expect(replay.camSettled).toBe(false);
+  });
+
+  it("settles an intent the SDK already agrees with without calling the setter", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    const replay = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled: false,
+      sdkVideoEnabled: true,
+    });
+    expect(replay.applyMic).toBeNull();
+    expect(replay.micSettled).toBe(true);
+  });
+
+  it("keeps the last toggle when the user flips twice before connecting", () => {
+    const first = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    const second = recordPendingMediaIntent(first, { mic: true });
+    expect(second.mic).toBe(true);
+    // An unrelated camera patch leaves the mic intent untouched.
+    const third = recordPendingMediaIntent(second, { cam: false });
+    expect(third).toEqual({ mic: true, cam: false });
+  });
+
+  it("settles only the channel the SDK now agrees with", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    // The SDK accepted the mute but the camera intent was never recorded.
+    const replay = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled: false,
+      sdkVideoEnabled: true,
+    });
+    expect(settlePendingMediaIntent(pending, replay)).toEqual({
+      mic: null,
+      cam: null,
+    });
+  });
+
+  it("keeps an unsettled intent so the next render still replays it", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    const replay = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled: true,
+      sdkVideoEnabled: true,
+    });
+    // The SDK has not accepted the mute yet: the intent must survive.
+    expect(settlePendingMediaIntent(pending, replay)).toEqual(pending);
+  });
+
+  it("settles: an applied replay resolves to nothing to do on the next pass", () => {
+    let pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false });
+    let sdkAudioEnabled = true;
+    const first = resolvePendingMediaReplay({
+      connected: true,
+      pending,
+      sdkAudioEnabled,
+      sdkVideoEnabled: true,
+    });
+    expect(first.applyMic).toBe(false);
+    // The SDK takes the call.
+    sdkAudioEnabled = false;
+    pending = settlePendingMediaIntent(pending, first);
+    expect(
+      resolvePendingMediaReplay({
+        connected: true,
+        pending,
+        sdkAudioEnabled,
+        sdkVideoEnabled: true,
+      }),
+    ).toEqual({ applyMic: null, applyCam: null, micSettled: true, camSettled: true });
+  });
+});
+
+describe("resolveDisplayedMuted", () => {
+  it("uses the local intent before the SDK connects", () => {
+    expect(
+      resolveDisplayedMuted({
+        connected: false,
+        sdkEnabled: false,
+        pendingDesiredEnabled: null,
+        localMuted: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("uses the SDK once connected and no replay is outstanding", () => {
+    expect(
+      resolveDisplayedMuted({
+        connected: true,
+        sdkEnabled: false,
+        pendingDesiredEnabled: null,
+        localMuted: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("shows the pending decision, not the stale snapshot, while a replay lands", () => {
+    expect(
+      resolveDisplayedMuted({
+        connected: true,
+        sdkEnabled: true,
+        pendingDesiredEnabled: false,
+        localMuted: true,
+      }),
+    ).toBe(true);
+  });
+});
+
+/**
+ * A signed-in visitor at `/meet/<id>` is not a participant until the pre-join is
+ * accepted. The room hub admits `waiting` sockets and fans live chat out to
+ * every socket, so the room's live channels must stay shut in the lobby.
+ */
+describe("meetingLiveChannelsAllowed", () => {
+  it("opens only for a token the server granted (live or preview) plus admission", () => {
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "live", admitted: true })).toBe(true);
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "preview", admitted: true })).toBe(true);
+  });
+
+  it("stays shut while the viewer is in the waiting room, even if confirmed", () => {
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "waiting", admitted: true })).toBe(false);
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "waiting", admitted: false })).toBe(false);
+  });
+
+  it("stays shut before the pre-join is accepted", () => {
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "live", admitted: false })).toBe(false);
+    expect(meetingLiveChannelsAllowed({ tokenStatus: "preview", admitted: false })).toBe(false);
+  });
+
+  it("stays shut for a refused token or while the first probe is in flight", () => {
+    for (const tokenStatus of ["idle", "loading", "error"] as const) {
+      expect(meetingLiveChannelsAllowed({ tokenStatus, admitted: true })).toBe(false);
+    }
   });
 });

@@ -328,12 +328,14 @@ export function GuestMeetingView({
   });
 
   // A signed-in joiner who lands in the lobby is admitted by the host out of
-  // band, so re-probe `/token` gently until the server says admitted. Reaching
-  // the lobby means the identity was already submitted, so mark it confirmed:
-  // admission must open the theater, not the pre-join form again.
+  // band, so re-probe `/token` gently until the server says admitted.
+  //
+  // Reaching the lobby does NOT count as pre-join confirmation: that would let
+  // an admitted viewer's mic and camera open without ever clicking Join. The
+  // lobby poll only re-probes; the explicit Join stays the thing that opens the
+  // room (see `signedInConfirmed`).
   useEffect(() => {
     if (!isSignedIn || signedInSession.tokenState.status !== "waiting") return;
-    setSignedInConfirmed(true);
     if (typeof window === "undefined") return;
     const intervalId = window.setInterval(() => {
       setTokenRequestNonce((n) => n + 1);
@@ -1220,8 +1222,9 @@ export function GuestMeetingView({
                   </h1>
                   <p className="text-sm text-muted-foreground">
                     You are in the waiting room for{" "}
-                    <strong className="font-medium text-foreground">{theaterRoomTitle}</strong>. You
-                    will enter automatically as soon as the host admits you.
+                    <strong className="font-medium text-foreground">{theaterRoomTitle}</strong>. The
+                    moment the host admits you, you will confirm your display name and join — your
+                    camera and microphone stay off until you do.
                   </p>
                 </div>
                 {signedInMediaNotice ? (

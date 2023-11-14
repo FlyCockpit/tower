@@ -21,18 +21,26 @@ export interface MeetingSessionActivation {
   enabled: boolean;
   /** Only an undocked call paints the fullscreen theater overlay. */
   showTheater: boolean;
+  /**
+   * Remote audio sinks must stay mounted for the whole life of the call, not
+   * just while the theater is on screen: docking unmounts the stage (and every
+   * <audio> element inside it), which silently muted participants and
+   * shared-screen audio while using Mail or Messages.
+   */
+  audioSinksMounted: boolean;
 }
 
 /**
  * Session activation invariant: docking a call keeps the room session alive and
- * merely stops rendering it.
+ * merely stops rendering the theater. Audio sinks are NOT part of what docking
+ * hides.
  */
 export function meetingSessionActivation({
   activeCallId,
   callDocked,
 }: MeetingSessionActivationArgs): MeetingSessionActivation {
   const enabled = Boolean(activeCallId);
-  return { enabled, showTheater: enabled && !callDocked };
+  return { enabled, showTheater: enabled && !callDocked, audioSinksMounted: enabled };
 }
 
 /**
@@ -196,6 +204,140 @@ export function resolveMeetAliasPath(pathname: string, search = ""): string | nu
 export type MeetingViewerKind = "signed-in" | "guest";
 
 /**
+ * A mic/camera toggle made BEFORE the SDK connected. While the room is
+ * connecting (or in preview mode) there is no `meeting.self` to call, so
+ * `setAudioEnabled` / `setVideoEnabled` returned early: the click moved only a
+ * local label, and the moment the SDK connected the server's `audioMuted` /
+ * `videoMuted` snapshot won — the microphone switched itself back on behind the
+ * user's back.
+ *
+ * `null` means "the user expressed no intent while connecting", which is NOT
+ * the same as `false` (muted): a pre-join mute is already carried into the
+ * token, so replaying it is unnecessary and must never unmute anyone.
+ */
+export interface PendingMediaIntent {
+  /** Desired mic state (`true` = open), or null when nothing was requested. */
+  mic: boolean | null;
+  /** Desired camera state (`true` = on), or null when nothing was requested. */
+  cam: boolean | null;
+}
+
+export const NO_PENDING_MEDIA_INTENT: PendingMediaIntent = { mic: null, cam: null };
+
+/**
+ * Records a toggle on top of the current pending intent. `desiredEnabled` is the
+ * state the user just asked for (the inverse of the mute flag they saw).
+ */
+export function recordPendingMediaIntent(
+  current: PendingMediaIntent,
+  patch: { mic?: boolean; cam?: boolean },
+): PendingMediaIntent {
+  return {
+    mic: patch.mic ?? current.mic,
+    cam: patch.cam ?? current.cam,
+  };
+}
+
+/**
+ * Resolves what still has to be replayed onto a connected SDK.
+ *
+ * Per channel (mic / camera):
+ *   - `apply` is the setter argument to call while the SDK still disagrees with
+ *     the stored intent, and `null` once it agrees (or has no intent);
+ *   - `settled` says the stored intent has done its job and can be dropped.
+ *
+ * `settled` deliberately waits for the SDK to actually agree. Clearing the
+ * intent on the same tick as the call would leave the dock's mute flag reading
+ * from the server snapshot again until the round-trip landed, so the button
+ * would flip back and forth.
+ */
+export interface PendingMediaReplay {
+  applyMic: boolean | null;
+  applyCam: boolean | null;
+  /** Mic intent has been realised (or was never recorded). */
+  micSettled: boolean;
+  /** Camera intent has been realised (or was never recorded). */
+  camSettled: boolean;
+}
+
+export function resolvePendingMediaReplay(args: {
+  connected: boolean;
+  pending: PendingMediaIntent;
+  sdkAudioEnabled: boolean;
+  sdkVideoEnabled: boolean;
+}): PendingMediaReplay {
+  if (!args.connected) {
+    // Do not touch anything before the SDK can accept a setter call, and do not
+    // settle either: the intent must survive until we are actually connected.
+    return { applyMic: null, applyCam: null, micSettled: false, camSettled: false };
+  }
+  const micDiffers = args.pending.mic !== null && args.pending.mic !== args.sdkAudioEnabled;
+  const camDiffers = args.pending.cam !== null && args.pending.cam !== args.sdkVideoEnabled;
+  return {
+    applyMic: micDiffers ? args.pending.mic : null,
+    applyCam: camDiffers ? args.pending.cam : null,
+    micSettled: args.pending.mic === null || !micDiffers,
+    camSettled: args.pending.cam === null || !camDiffers,
+  };
+}
+
+/** Drops whichever channel of the stored intent has been realised. */
+export function settlePendingMediaIntent(
+  current: PendingMediaIntent,
+  settled: { micSettled: boolean; camSettled: boolean },
+): PendingMediaIntent {
+  const next: PendingMediaIntent = {
+    mic: settled.micSettled ? null : current.mic,
+    cam: settled.camSettled ? null : current.cam,
+  };
+  return next.mic === current.mic && next.cam === current.cam ? current : next;
+}
+
+/**
+ * The mute flag the UI shows. While the SDK is connected its own state is
+ * authoritative, EXCEPT for a replay that has not landed yet: showing the
+ * server's snapshot there made the dock button flip back for a frame and then
+ * flip again once the replay applied.
+ */
+export function resolveDisplayedMuted(args: {
+  connected: boolean;
+  sdkEnabled: boolean;
+  pendingDesiredEnabled: boolean | null;
+  localMuted: boolean;
+}): boolean {
+  if (!args.connected) return args.localMuted;
+  if (args.pendingDesiredEnabled !== null) return !args.pendingDesiredEnabled;
+  return !args.sdkEnabled;
+}
+
+/**
+ * Whether the room's live channels (the meeting WebSocket and the shared chat
+ * history) may open.
+ *
+ * A signed-in visitor who opens `/meet/<id>` is NOT yet a participant: `/token`
+ * may answer `waiting` (lobby), `error` (locked / passcode) or still be in
+ * flight. The room hub admits `waiting` sockets and fans live chat out to every
+ * socket in the room, and the chat endpoint returns the room's shared channel
+ * history, so connecting before admission would hand a not-yet-admitted visitor
+ * the live conversation.
+ *
+ * Guests are handled separately: their lobby flow never connects this socket at
+ * all (the guest page polls `/guest-join` and only opens the room after
+ * `admitted`), so this is about the authenticated path only.
+ */
+export function meetingLiveChannelsAllowed(args: {
+  /** `/token` outcome for an authenticated viewer. */
+  tokenStatus: "idle" | "loading" | "live" | "preview" | "waiting" | "error";
+  /** True when the viewer has accepted the pre-join (or instant-joins). */
+  admitted: boolean;
+}): boolean {
+  // `live` and `preview` are the two token states that mean the server let this
+  // viewer into the room; `waiting` / `error` / still-loading mean it did not.
+  const serverAdmitted = args.tokenStatus === "live" || args.tokenStatus === "preview";
+  return serverAdmitted && args.admitted;
+}
+
+/**
  * Maps the auth probe's HTTP status onto the viewer kind. Only a 200 proves a
  * Tower session. Anything else (401, 403, 5xx, network failure = `null`) falls
  * back to the guest flow so an outage can never lock a guest out of the room.
@@ -237,6 +379,26 @@ export function resolveSignedInMeetingPhase({
   // `error` (locked room, passcode required/invalid, ended, network) retries
   // from the pre-join so the viewer can correct their input.
   return "prejoin";
+}
+
+/**
+ * Recording / AI transcription consent wording (null when neither is active).
+ *
+ * One source of truth for the two surfaces that must carry the notice while a
+ * call is live: the theater's top-left pill and the docked call banner that
+ * replaces the theater when the call is minimised. Docking must not hide the
+ * fact that the room is being recorded.
+ */
+export function meetingConsentWording(consent: {
+  recording: boolean;
+  transcription: boolean;
+}): string | null {
+  if (consent.recording && consent.transcription) {
+    return "Live recording & AI transcription active — all participants are notified.";
+  }
+  if (consent.recording) return "This meeting is being recorded — all participants are notified.";
+  if (consent.transcription) return "AI transcription is active — all participants are notified.";
+  return null;
 }
 
 /**

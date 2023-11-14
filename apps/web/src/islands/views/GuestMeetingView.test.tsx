@@ -310,4 +310,27 @@ describe("GuestMeetingView source invariants", () => {
     expect(source).toContain('credentials: "same-origin"');
     expect(source).toContain("resolveMeetingViewerKind(res.status)");
   });
+
+  it("never treats reaching the waiting room as pre-join confirmation", () => {
+    // Setting `signedInConfirmed` from the lobby poll made an admitted viewer's
+    // mic and camera open without the user ever clicking Join.
+    const lobbyEffectStart = source.indexOf('signedInSession.tokenState.status !== "waiting"');
+    expect(lobbyEffectStart).toBeGreaterThan(-1);
+    const lobbyEffect = source.slice(lobbyEffectStart, lobbyEffectStart + 700);
+    expect(lobbyEffect).not.toContain("setSignedInConfirmed(true)");
+    // The poll still re-probes /token so an out-of-band admission lands.
+    expect(lobbyEffect).toContain("setTokenRequestNonce");
+  });
+
+  it("only opens the SDK connection once a form of pre-join was accepted", () => {
+    // `connectRealtime` must stay behind the explicit confirmation flag; the
+    // only auto-confirm is the host/cohost instant-join branch.
+    expect(source).toContain("connectRealtime: signedInConfirmed && !signedInLeft");
+    const instantJoinBlock = source.slice(
+      source.indexOf("const instantJoin ="),
+      source.indexOf("const instantJoin =") + 260,
+    );
+    expect(instantJoinBlock).toContain('role === "host"');
+    expect(instantJoinBlock).toContain('role === "cohost"');
+  });
 });

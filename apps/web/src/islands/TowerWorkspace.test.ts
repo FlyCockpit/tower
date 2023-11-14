@@ -40,7 +40,46 @@ describe("TowerWorkspace meeting host wiring", () => {
     expect(meetingSessionActivation({ activeCallId: "room-1", callDocked: true })).toEqual({
       enabled: true,
       showTheater: false,
+      audioSinksMounted: true,
     });
+  });
+
+  it("keeps remote audio sinks mounted for the whole call, docked or not", () => {
+    // Docking unmounts the theater, and with it every <audio> element the stage
+    // owned — participants and screen-share audio went silent while the user
+    // read mail. One persistent sink set follows the CALL, and the theater is
+    // told not to render its own so no track plays twice.
+    expect(source).toContain("meetingActivation.audioSinksMounted");
+    expect(source).toContain("<MeetingRoomAudioSinks session={meetingSession} />");
+    const sinkGateStart = source.indexOf("meetingActivation.audioSinksMounted &&");
+    expect(sinkGateStart).toBeGreaterThan(-1);
+    const sinkGate = source.slice(sinkGateStart, source.indexOf("data-docked-call-banner"));
+    // Gated on the call only — not on the overlay being visible.
+    expect(sinkGate).not.toContain("showTheater");
+    expect(source).toContain('audioSinksMode="external"');
+  });
+
+  it("keeps the recording disclosure and stop-sharing on the docked banner", () => {
+    // Docking must not hide that the room is being recorded, and an ongoing
+    // screen capture needs a visible stop affordance outside the theater.
+    expect(source).toContain("meetingConsentWording(meetingSession.consent)");
+    expect(source).toContain('data-consent-banner="docked"');
+    expect(source).toContain("data-docked-sharing-indicator");
+    expect(source).toContain("stopDockedSharing");
+  });
+
+  it("keeps mic and camera state and toggles visible while docked", () => {
+    // Docking hid the dock's Mute / Camera buttons, leaving a live microphone
+    // with no visible state and no way to mute it from the page on screen.
+    const bannerStart = source.indexOf("data-docked-call-banner");
+    expect(bannerStart).toBeGreaterThan(-1);
+    const banner = source.slice(bannerStart, source.indexOf("90% Warning / 100% Error"));
+    expect(banner).toContain("data-docked-mic-toggle");
+    expect(banner).toContain("data-docked-camera-toggle");
+    expect(banner).toContain("dockedMicMuted");
+    expect(banner).toContain("dockedCamMuted");
+    expect(source).toContain("void meetingSession.rtk.setAudioEnabled(dockedMicMuted)");
+    expect(source).toContain("void meetingSession.rtk.setVideoEnabled(dockedCamMuted)");
   });
 
   it("syncs the room URL with pushState/replaceState only — never a reload", () => {
