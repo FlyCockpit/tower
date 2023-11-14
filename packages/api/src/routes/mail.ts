@@ -2667,7 +2667,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const mailbox = authMbx.mailbox;
 
     const outboundDomain = await repos.mail.getDomainById(mailbox.domainId);
-    if (!outboundDomain || outboundDomain.status !== "active" || !outboundDomain.outboundEnabled) {
+    if (outboundDomain?.status !== "active" || !outboundDomain?.outboundEnabled) {
       return c.json(
         {
           error: "Outbound sending is disabled for this mailbox domain",

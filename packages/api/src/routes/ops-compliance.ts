@@ -3396,7 +3396,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     }
 
     const domain = await repos.mail.getDomainById(senderMailbox.domainId);
-    if (!domain || domain.status !== "active" || !domain.outboundEnabled) {
+    if (domain?.status !== "active" || !domain?.outboundEnabled) {
       return { imipEnqueued: 0, invitationsSkippedReason: "domain_outbound_disabled" };
     }
     const organizerEmail = `${senderMailbox.localPart}@${domain.hostname}`;

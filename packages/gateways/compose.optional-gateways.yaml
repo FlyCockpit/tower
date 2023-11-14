@@ -19,8 +19,10 @@ services:
   tower-gateway:
     profiles: ["optional-gateways"]
     build:
-      context: ./rust
-      dockerfile: Dockerfile
+      # Context is the repository root: rust/Dockerfile COPY paths are
+      # repo-root-relative (packages/gateways/rust/...).
+      context: ../..
+      dockerfile: packages/gateways/rust/Dockerfile
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
