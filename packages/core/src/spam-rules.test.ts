@@ -5,6 +5,11 @@ import {
   evaluateDomainRules,
   evaluateMailboxRules,
   execSafeRegex,
+  hasAlignedAuthPass,
+  hasAlignedDkimOrDmarcPass,
+  hasAlignedSpfOrDkimPass,
+  isAuthDomainAligned,
+  isAutomatedOrBulkInbound,
   parseAuthenticationResults,
   parseTrustedAuthResults,
   predictNaiveBayes,
@@ -22,7 +27,44 @@ describe("@tower/core spam scorer, Naive Bayes, linear NFA regex & rules", () =>
     const auth = parseTrustedAuthResults(
       "mx.cloudflare.net; spf=pass smtp.mailfrom=acme.com; dkim=pass header.d=acme.com; dmarc=fail",
     );
-    expect(auth).toEqual({ spf: "pass", dkim: "pass", dmarc: "fail" });
+    expect(auth).toEqual({
+      spf: "pass",
+      dkim: "pass",
+      dmarc: "fail",
+      spfDomain: "acme.com",
+      dkimDomain: "acme.com",
+      dkimDomains: ["acme.com"],
+    });
+  });
+
+  it("preserves RFC 8601 propspec domains for aligned authentication checks", () => {
+    const auth = parseTrustedAuthResults(
+      "mx.cloudflare.net; spf=pass smtp.mailfrom=bounce@mail.acme.com; " +
+        "dkim=pass header.d=acme.com; dkim=pass header.i=@mail.acme.com; " +
+        "dmarc=pass header.from=acme.com",
+    );
+    expect(auth.spf).toBe("pass");
+    expect(auth.spfDomain).toBe("mail.acme.com");
+    expect(auth.dkim).toBe("pass");
+    expect(auth.dkimDomain).toBe("acme.com");
+    expect(auth.dkimDomains).toEqual(["acme.com", "mail.acme.com"]);
+    expect(auth.dmarc).toBe("pass");
+    expect(auth.dmarcDomain).toBe("acme.com");
+
+    // smtp.mailfrom may carry a full address; the domain part is preserved.
+    const withAddress = parseTrustedAuthResults(
+      "mx.cloudflare.net; spf=pass smtp.mailfrom=<bounce@acme.com>",
+    );
+    expect(withAddress.spfDomain).toBe("acme.com");
+
+    // Invalid propspec values are dropped rather than preserved verbatim.
+    const invalid = parseTrustedAuthResults(
+      "mx.cloudflare.net; spf=pass smtp.mailfrom=@; dkim=pass header.d=; dmarc=pass header.from=not a domain;",
+    );
+    expect(invalid.spfDomain).toBeUndefined();
+    expect(invalid.dkimDomain).toBeUndefined();
+    expect(invalid.dkimDomains).toBeUndefined();
+    expect(invalid.dmarcDomain).toBeUndefined();
   });
 
   it("ignores untrusted or mismatched Authentication-Results headers so raw MIME spoofing cannot lower spam scores (NEW-SEC-02)", () => {
@@ -67,6 +109,7 @@ describe("@tower/core spam scorer, Naive Bayes, linear NFA regex & rules", () =>
       dmarc: "pass",
       trusted: true,
       authservId: "mx.cloudflare.net",
+      spfDomain: "acme.com",
     });
 
     // scoreSpam ignores auth verdicts when trusted === false (cannot award -24 ham bonus)
@@ -92,7 +135,15 @@ describe("@tower/core spam scorer, Naive Bayes, linear NFA regex & rules", () =>
       fromAddress: "alice@acme.com",
       subject: "Q4 engineering sync notes",
       text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
-      auth: { spf: "pass", dkim: "pass", dmarc: "pass" },
+      auth: {
+        spf: "pass",
+        dkim: "pass",
+        dmarc: "pass",
+        spfDomain: "acme.com",
+        dkimDomain: "acme.com",
+        dkimDomains: ["acme.com"],
+        dmarcDomain: "acme.com",
+      },
     });
     expect(clean.verdict).toBe("inbox");
     expect(clean.score).toBeLessThan(40);
@@ -132,6 +183,140 @@ describe("@tower/core spam scorer, Naive Bayes, linear NFA regex & rules", () =>
     });
     expect(blocked.score).toBe(100);
     expect(blocked.verdict).toBe("spam");
+  });
+
+  it("matches authentication domains only on dot-boundary label alignment", () => {
+    expect(isAuthDomainAligned("acme.com", "acme.com")).toBe(true);
+    expect(isAuthDomainAligned("mail.acme.com", "acme.com")).toBe(true);
+    expect(isAuthDomainAligned("acme.com", "mail.acme.com")).toBe(true);
+    expect(isAuthDomainAligned("evilacme.com", "acme.com")).toBe(false);
+    expect(isAuthDomainAligned("acme.com.evil.com", "acme.com")).toBe(false);
+    expect(isAuthDomainAligned("ACME.COM.", ".acme.com")).toBe(true);
+    expect(isAuthDomainAligned("", "acme.com")).toBe(false);
+    expect(isAuthDomainAligned("acme.com", "")).toBe(false);
+    expect(isAuthDomainAligned("bad domain", "acme.com")).toBe(false);
+  });
+
+  it("requires aligned passes in the combined authentication helpers", () => {
+    const aligned = {
+      spf: "pass" as const,
+      dkim: "pass" as const,
+      dmarc: "pass" as const,
+      spfDomain: "mail.acme.com",
+      dkimDomain: "other.example",
+      dkimDomains: ["other.example", "acme.com"],
+      dmarcDomain: "acme.com",
+    };
+    expect(hasAlignedSpfOrDkimPass(aligned, "acme.com")).toBe(true);
+    expect(hasAlignedDkimOrDmarcPass(aligned, "acme.com")).toBe(true);
+    expect(hasAlignedAuthPass(aligned, "acme.com")).toBe(true);
+
+    const unaligned = {
+      spf: "pass" as const,
+      dkim: "pass" as const,
+      dmarc: "pass" as const,
+      spfDomain: "evil.example",
+      dkimDomain: "evil.example",
+      dkimDomains: ["evil.example"],
+      dmarcDomain: "evil.example",
+    };
+    expect(hasAlignedSpfOrDkimPass(unaligned, "acme.com")).toBe(false);
+    expect(hasAlignedDkimOrDmarcPass(unaligned, "acme.com")).toBe(false);
+    expect(hasAlignedAuthPass(unaligned, "acme.com")).toBe(false);
+
+    const domainless = { spf: "pass" as const, dkim: "pass" as const, dmarc: "pass" as const };
+    expect(hasAlignedSpfOrDkimPass(domainless, "acme.com")).toBe(false);
+    expect(hasAlignedDkimOrDmarcPass(domainless, "acme.com")).toBe(true);
+    expect(hasAlignedAuthPass(domainless, "acme.com")).toBe(false);
+
+    expect(hasAlignedAuthPass({ ...aligned, trusted: false }, "acme.com")).toBe(false);
+    expect(hasAlignedSpfOrDkimPass({ ...aligned, trusted: false }, "acme.com")).toBe(false);
+    expect(hasAlignedDkimOrDmarcPass({ ...aligned, trusted: false }, "acme.com")).toBe(false);
+  });
+
+  it("awards authentication credit only for aligned passes and keeps other signals unchanged", () => {
+    const aligned = scoreSpam({
+      fromAddress: "alice@acme.com",
+      subject: "Q4 engineering sync notes",
+      text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
+      auth: {
+        spf: "pass",
+        dkim: "pass",
+        dmarc: "pass",
+        spfDomain: "acme.com",
+        dkimDomain: "acme.com",
+        dkimDomains: ["acme.com"],
+        dmarcDomain: "acme.com",
+      },
+    });
+    expect(aligned.signals.some((s) => s.code === "spf_pass")).toBe(true);
+    expect(aligned.signals.some((s) => s.code === "dkim_pass")).toBe(true);
+    expect(aligned.signals.some((s) => s.code === "dmarc_pass")).toBe(true);
+
+    const unaligned = scoreSpam({
+      fromAddress: "alice@acme.com",
+      subject: "Q4 engineering sync notes",
+      text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
+      auth: {
+        spf: "pass",
+        dkim: "pass",
+        dmarc: "pass",
+        spfDomain: "evil.example",
+        dkimDomain: "evil.example",
+        dkimDomains: ["evil.example"],
+        dmarcDomain: "evil.example",
+      },
+    });
+    expect(unaligned.signals.some((s) => s.code === "spf_pass")).toBe(false);
+    expect(unaligned.signals.some((s) => s.code === "dkim_pass")).toBe(false);
+    expect(unaligned.signals.some((s) => s.code === "dmarc_pass")).toBe(false);
+    expect(aligned.signals.reduce((sum, s) => sum + s.points, 0)).toBeLessThan(
+      unaligned.signals.reduce((sum, s) => sum + s.points, 0),
+    );
+
+    const domainless = scoreSpam({
+      fromAddress: "alice@acme.com",
+      subject: "Q4 engineering sync notes",
+      text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
+      auth: { spf: "pass", dkim: "pass", dmarc: "pass" },
+    });
+    expect(domainless.signals.some((s) => s.code === "spf_pass")).toBe(false);
+    expect(domainless.signals.some((s) => s.code === "dkim_pass")).toBe(false);
+    expect(domainless.signals.some((s) => s.code === "dmarc_pass")).toBe(true);
+
+    const failed = scoreSpam({
+      fromAddress: "alice@acme.com",
+      subject: "Q4 engineering sync notes",
+      text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
+      auth: { spf: "fail", dkim: "fail", dmarc: "fail" },
+    });
+    expect(failed.signals.some((s) => s.code === "spf_fail")).toBe(true);
+    expect(failed.signals.some((s) => s.code === "dkim_fail")).toBe(true);
+    expect(failed.signals.some((s) => s.code === "dmarc_fail")).toBe(true);
+
+    const softfail = scoreSpam({
+      fromAddress: "alice@acme.com",
+      subject: "Q4 engineering sync notes",
+      text: "Hi team, attached are the notes from today's meeting. See you Thursday.",
+      auth: { spf: "softfail", dkim: "none", dmarc: "none" },
+    });
+    expect(softfail.signals.some((s) => s.code === "spf_softfail")).toBe(true);
+  });
+
+  it("detects automated and bulk inbound senders including null senders and loop markers", () => {
+    expect(isAutomatedOrBulkInbound("", {})).toBe(true);
+    expect(isAutomatedOrBulkInbound("   ", {})).toBe(true);
+    // Empty reverse-path is represented in code as angle brackets around nothing.
+    const nullSender = String.fromCharCode(60, 62);
+    expect(isAutomatedOrBulkInbound(nullSender, {})).toBe(true);
+    expect(isAutomatedOrBulkInbound(` ${nullSender} `, {})).toBe(true);
+    expect(isAutomatedOrBulkInbound("alice@example.com", { "x-loop": ["alice@example.com"] })).toBe(
+      true,
+    );
+    expect(isAutomatedOrBulkInbound("no-reply@example.com", {})).toBe(true);
+    expect(isAutomatedOrBulkInbound("alice@example.com", {})).toBe(false);
+    expect(isAutomatedOrBulkInbound("alice@example.com", { "auto-submitted": ["no"] })).toBe(false);
+    expect(isAutomatedOrBulkInbound("alice@example.com", { precedence: ["bulk"] })).toBe(true);
   });
 
   it("supports exact Naive Bayes training, prediction, and algebraic reverse-untraining", () => {

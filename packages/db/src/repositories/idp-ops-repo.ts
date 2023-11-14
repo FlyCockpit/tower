@@ -4733,13 +4733,13 @@ export class IdpOpsRepository {
         .replace(/^<+|>+$/g, "")
         .toLowerCase();
     const requestedOrigMsgId = normalizeMsgId(input.originalMessageId);
+    if (!requestedOrigMsgId) return null;
 
     const { results } = await this.#db
       .prepare(
         `SELECT j.id AS send_job_id,
                 j.message_id,
                 j.mailbox_id,
-                j.provider_message_id,
                 j.transactional_account_id,
                 m.rfc_message_id,
                 m.to_json,
@@ -4749,20 +4749,15 @@ export class IdpOpsRepository {
          INNER JOIN mail_messages m ON m.id = j.message_id
          WHERE j.created_at >= ?
            AND j.status IN ('sent', 'queued', 'sending', 'unknown')
-           AND LOWER(
-             COALESCE(m.to_json, '') || ' ' ||
-             COALESCE(m.cc_json, '') || ' ' ||
-             COALESCE(m.bcc_json, '')
-           ) LIKE ?
+           AND (LOWER(m.rfc_message_id) = ? OR LOWER(m.rfc_message_id) = ?)
          ORDER BY j.created_at DESC
          LIMIT 50`,
       )
-      .bind(cutoffIso, `%${recipient}%`)
+      .bind(cutoffIso, requestedOrigMsgId, "<" + requestedOrigMsgId + ">")
       .all<{
         send_job_id: string;
         message_id: string;
         mailbox_id: string;
-        provider_message_id: string | null;
         transactional_account_id: string | null;
         rfc_message_id: string | null;
         to_json: string;
@@ -4779,12 +4774,8 @@ export class IdpOpsRepository {
       if (!recipients.includes(recipient)) {
         continue;
       }
-      if (requestedOrigMsgId) {
-        const rfcNorm = normalizeMsgId(row.rfc_message_id);
-        const provNorm = normalizeMsgId(row.provider_message_id);
-        if (rfcNorm !== requestedOrigMsgId && provNorm !== requestedOrigMsgId) {
-          continue;
-        }
+      if (normalizeMsgId(row.rfc_message_id) !== requestedOrigMsgId) {
+        continue;
       }
       return {
         sendJobId: row.send_job_id,
