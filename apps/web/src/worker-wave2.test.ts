@@ -315,7 +315,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("worker wave2 hardening", () => {
+// Every test here runs createLocalD1Database({ migrate: true }) and the
+// suite's first dynamic import of ./worker.ts. Under CI's parallel load
+// that cold migration + module transform can exceed Vitest's default 5s
+// test timeout, so raise the per-test budget for the whole suite.
+const WORKER_TEST_TIMEOUT_MS = 120_000;
+
+describe("worker wave2 hardening", { timeout: WORKER_TEST_TIMEOUT_MS }, () => {
   it("DMARC: verified aligned report to configured rua address is stored", async () => {
     const db = createLocalD1Database({ migrate: true });
     const world = await seedMailWorld(db, "acme.io");
