@@ -76,7 +76,6 @@ export {
   INITIAL_MIGRATION_SQL,
   INITIAL_SCHEMA_SQL,
   RECORDINGS_TRANSCRIPTS_VTODO_MIGRATION_SQL,
-  RETENTION_INDEXES_AND_DRAFT_BODIES_MIGRATION_SQL,
   WORKSPACE_SUITE_MIGRATION_SQL,
 } from "./schema-sql.ts";
 export { createId, normalizeCollisionKey, nowIso, sha256Hex } from "./utils.ts";
@@ -123,13 +122,6 @@ export const TOWER_MIGRATIONS = [
     filename: "0006_chat_media_and_file_shares.sql",
     description:
       "Additive chat media/file attachments (chat_attachments) and Mail Drop expiring file shares (file_shares)",
-  },
-  {
-    id: "core:0007_retention_indexes_and_draft_bodies.sql",
-    track: "core",
-    filename: "0007_retention_indexes_and_draft_bodies.sql",
-    description:
-      "Additive retention pruning timestamp indexes on provider_feedback_events and mail_soft_bounces, plus body_r2_key on mail_drafts",
   },
 ] as const;
 

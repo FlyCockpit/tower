@@ -976,6 +976,10 @@ CREATE TABLE IF NOT EXISTS mail_soft_bounces (
   recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mail_soft_bounces_recipient_time ON mail_soft_bounces(recipient_email, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_provider_feedback_events_received
+  ON provider_feedback_events(received_at);
+CREATE INDEX IF NOT EXISTS idx_mail_soft_bounces_recorded
+  ON mail_soft_bounces(recorded_at);
 
 CREATE TABLE IF NOT EXISTS dmarc_reports (
   id TEXT PRIMARY KEY,

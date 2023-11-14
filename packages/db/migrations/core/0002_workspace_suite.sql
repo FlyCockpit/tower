@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS mail_drafts (
   subject TEXT NOT NULL DEFAULT '',
   text_body TEXT NOT NULL DEFAULT '',
   html_body TEXT,
+  body_r2_key TEXT,
   in_reply_to TEXT,
   references_json TEXT NOT NULL DEFAULT '[]',
   attachment_ids_json TEXT NOT NULL DEFAULT '[]',
