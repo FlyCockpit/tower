@@ -32,14 +32,14 @@ describe("@tower/db — Migration 0006: Chat Media Attachments & Mail Drop File 
     db.close();
   });
 
-  it("applies all 6 core migrations and keeps 0006 SQL byte-for-byte synced with schema-sql.ts", async () => {
+  it("applies all 7 core migrations and keeps 0006 SQL byte-for-byte synced with schema-sql.ts", async () => {
     const migrationPath = resolve(
       import.meta.dirname,
       "../migrations/core/0006_chat_media_and_file_shares.sql",
     );
     const fileSql = readFileSync(migrationPath, "utf8");
     expect(CHAT_MEDIA_AND_FILE_SHARES_MIGRATION_SQL).toBe(fileSql);
-    expect(CORE_MIGRATIONS).toHaveLength(6);
+    expect(CORE_MIGRATIONS).toHaveLength(7);
     expect(CORE_MIGRATIONS.some((m) => m.filename === "0006_chat_media_and_file_shares.sql")).toBe(
       true,
     );
