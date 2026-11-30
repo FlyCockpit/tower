@@ -1,0 +1,10 @@
+---
+export const prerender = true;
+
+import TowerWorkspace from "../islands/TowerWorkspace.tsx";
+import Layout from "../layouts/Layout.astro";
+---
+
+<Layout title="Cockpit Tower — Mail, Messages, Video & SSO">
+  <TowerWorkspace client:load />
+</Layout>

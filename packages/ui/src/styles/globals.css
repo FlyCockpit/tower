@@ -1,0 +1,267 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "sileo/styles.css";
+@import "@fontsource-variable/inter";
+@source "../../../apps/**/*.{ts,tsx,astro}";
+@source "../**/*.{ts,tsx}";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * FlyCockpit Shared Visual System — Cockpit Tower (Indigo / Cobalt Accent)
+ * Mirrors the exact OKLCH neutral & semantic surface hierarchy of ws-model-proxy
+ * and ws-sandbox-proxy with a distinct WCAG-AA-tested Indigo/Cobalt primary ramp.
+ */
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.148 0.004 228.8);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.148 0.004 228.8);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.148 0.004 228.8);
+  /* Distinct FlyCockpit Tower primary: Indigo/Cobalt (hue ~264), AA >= 4.5:1 on white/muted/card */
+  --primary: oklch(0.47 0.195 264);
+  --primary-foreground: oklch(0.985 0.008 264);
+  --secondary: oklch(0.967 0.001 286.375);
+  --secondary-foreground: oklch(0.21 0.006 285.885);
+  --muted: oklch(0.963 0.002 197.1);
+  --muted-foreground: oklch(0.5 0.021 213.5);
+  --accent: oklch(0.955 0.014 264);
+  --accent-foreground: oklch(0.218 0.025 264);
+  --destructive: oklch(0.505 0.213 27.518);
+  --state-success: oklch(0.52 0.17 152);
+  --state-success-foreground: oklch(0.985 0 0);
+  --state-success-bg: color-mix(in oklch, oklch(0.52 0.17 152) 12%, transparent);
+  --state-warning: oklch(0.555 0.14 70);
+  --state-warning-foreground: oklch(0.985 0 0);
+  --state-warning-bg: color-mix(in oklch, oklch(0.555 0.14 70) 12%, transparent);
+  --state-info: oklch(0.52 0.17 255);
+  --state-info-foreground: oklch(0.985 0 0);
+  --state-info-bg: color-mix(in oklch, oklch(0.52 0.17 255) 12%, transparent);
+  --border: oklch(0.925 0.005 214.3);
+  --input: oklch(0.6 0.012 214.3);
+  --ring: oklch(0.42 0.18 264);
+  --radius: 0.45rem;
+  --duration-fast: 150ms;
+  --duration-base: 250ms;
+  --duration-slow: 400ms;
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --sidebar: oklch(0.987 0.002 197.1);
+  --sidebar-foreground: oklch(0.148 0.004 228.8);
+  --sidebar-primary: oklch(0.47 0.195 264);
+  --sidebar-primary-foreground: oklch(0.985 0.008 264);
+  --sidebar-accent: oklch(0.955 0.014 264);
+  --sidebar-accent-foreground: oklch(0.218 0.025 264);
+  --sidebar-border: oklch(0.925 0.005 214.3);
+  --sidebar-ring: oklch(0.42 0.18 264);
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --bottom-nav-bar: 3.75rem;
+  --bottom-nav-height: 0px;
+}
+
+.dark {
+  --background: oklch(0.148 0.004 228.8);
+  --foreground: oklch(0.987 0.002 197.1);
+  --card: oklch(0.218 0.008 223.9);
+  --card-foreground: oklch(0.987 0.002 197.1);
+  --popover: oklch(0.218 0.008 223.9);
+  --popover-foreground: oklch(0.987 0.002 197.1);
+  /* Light Indigo/Periwinkle on dark surfaces: AA >= 4.5:1 on card/background/muted & under dark ink */
+  --primary: oklch(0.73 0.145 264);
+  --primary-foreground: oklch(0.19 0.045 264);
+  --secondary: oklch(0.274 0.006 286.033);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.275 0.011 216.9);
+  --muted-foreground: oklch(0.74 0.014 214.4);
+  --accent: oklch(0.285 0.032 264);
+  --accent-foreground: oklch(0.987 0.002 197.1);
+  --destructive: oklch(0.704 0.191 22.216);
+  --state-success: oklch(0.68 0.18 152);
+  --state-success-foreground: oklch(0.18 0.04 152);
+  --state-success-bg: color-mix(in oklch, oklch(0.68 0.18 152) 16%, transparent);
+  --state-warning: oklch(0.8 0.16 85);
+  --state-warning-foreground: oklch(0.2 0.05 70);
+  --state-warning-bg: color-mix(in oklch, oklch(0.8 0.16 85) 16%, transparent);
+  --state-info: oklch(0.72 0.15 255);
+  --state-info-foreground: oklch(0.18 0.04 255);
+  --state-info-bg: color-mix(in oklch, oklch(0.72 0.15 255) 16%, transparent);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(0.56 0.012 220);
+  --ring: oklch(0.78 0.13 264);
+  --sidebar: oklch(0.188 0.007 224);
+  --sidebar-foreground: oklch(0.987 0.002 197.1);
+  --sidebar-primary: oklch(0.73 0.145 264);
+  --sidebar-primary-foreground: oklch(0.19 0.045 264);
+  --sidebar-accent: oklch(0.285 0.032 264);
+  --sidebar-accent-foreground: oklch(0.987 0.002 197.1);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.78 0.13 264);
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", system-ui, -apple-system, sans-serif;
+  --font-heading: var(--font-sans);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-state-success: var(--state-success);
+  --color-state-success-foreground: var(--state-success-foreground);
+  --color-state-success-bg: var(--state-success-bg);
+  --color-state-warning: var(--state-warning);
+  --color-state-warning-foreground: var(--state-warning-foreground);
+  --color-state-warning-bg: var(--state-warning-bg);
+  --color-state-info: var(--state-info);
+  --color-state-info-foreground: var(--state-info-foreground);
+  --color-state-info-bg: var(--state-info-bg);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* FlyCockpit Single-Scroller Shell Contract: document never scrolls. */
+  html {
+    @apply font-sans;
+    font-size: clamp(100%, calc(100% + (max(100vw, 100vh) - 1920px) / 240), 150%);
+    background-color: var(--background) !important;
+    height: 100%;
+    overscroll-behavior: none;
+    overflow-x: clip;
+  }
+
+  body {
+    @apply font-sans bg-background text-foreground;
+    position: relative;
+    height: 100%;
+    overscroll-behavior: none;
+    overflow: clip;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  @media (width < 48rem) {
+    :root:has([data-bottom-nav]) {
+      --bottom-nav-height: calc(var(--bottom-nav-bar) + var(--safe-area-bottom));
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* FlyCockpit Sileo pill-toast surface overrides.
+   Toasts follow Tower's `--popover` / `--popover-foreground` tokens in both
+   Light and `.dark` mode instead of sileo's inverted built-in palette. Rules
+   are unlayered and more specific than sileo's defaults. */
+:root [data-sileo-viewport] {
+  --sileo-state-success: var(--state-success);
+  --sileo-state-loading: var(--muted-foreground);
+  --sileo-state-error: var(--destructive);
+  --sileo-state-warning: var(--state-warning);
+  --sileo-state-info: var(--state-info);
+  --sileo-state-action: var(--primary);
+  color: var(--popover-foreground);
+}
+
+:root [data-sileo-viewport] :is([data-sileo-pill], [data-sileo-body]) {
+  fill: var(--popover);
+}
+
+:root [data-sileo-viewport] [data-sileo-canvas] {
+  filter: drop-shadow(0 0 0.5px color-mix(in oklch, var(--foreground) 35%, transparent))
+    drop-shadow(0 4px 12px oklch(0 0 0 / 0.15));
+}
+
+:root [data-sileo-viewport] [data-sileo-badge][data-state] {
+  --sileo-tone-bg: transparent;
+}
+
+:root [data-sileo-viewport] [data-sileo-title][data-state] {
+  color: var(--popover-foreground);
+}
+
+:root [data-sileo-viewport] [data-sileo-description] {
+  color: var(--popover-foreground);
+}
+
+:root [data-sileo-viewport] [data-sileo-title] {
+  text-transform: none;
+}
+
+:root [data-sileo-viewport] [data-sileo-header-inner] {
+  max-width: calc(var(--sileo-width) - 1rem - 10px);
+}
+
+:root [data-sileo-viewport] [data-sileo-header-inner] [data-sileo-title] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root [data-sileo-viewport][data-position^="bottom"] {
+  bottom: max(var(--bottom-nav-height), var(--safe-area-bottom));
+}
+
+@media (pointer: coarse) {
+  :root [data-sileo-viewport] [data-sileo-button] {
+    height: auto;
+    min-height: 44px;
+  }
+}
+
+:root [data-sileo-viewport] [data-sileo-button][data-state] {
+  --sileo-btn-color: var(--popover-foreground);
+  --sileo-btn-bg: color-mix(in oklch, var(--popover-foreground) 8%, transparent);
+  --sileo-btn-bg-hover: color-mix(in oklch, var(--popover-foreground) 14%, transparent);
+}
+
+:root
+  [data-sileo-viewport]
+  [data-sileo-toast]:has([data-sileo-button]):is(:hover, :focus-visible)
+  [data-sileo-button] {
+  background-color: var(--sileo-btn-bg-hover, transparent);
+}

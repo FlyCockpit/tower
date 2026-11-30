@@ -1,0 +1,77 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "flycockpit-tower",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-11-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS"
+  },
+  "observability": {
+    "enabled": true
+  },
+  // Fail-closed production default: never enable TOWER_DEV_DEMO in top-level vars.
+  // For local preview demo mode, pass `--var TOWER_DEV_DEMO:true` to `wrangler dev`.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "USER_REALTIME_HUB", "class_name": "UserRealtimeHub" },
+      { "name": "CHAT_ROOM_HUB", "class_name": "ChatRoomHub" },
+      { "name": "DEPLOYMENT_COORDINATOR", "class_name": "DeploymentCoordinator" },
+      { "name": "MEETING_ROOM_HUB", "class_name": "MeetingRoomHub" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "UserRealtimeHub",
+        "ChatRoomHub",
+        "DeploymentCoordinator",
+        "MeetingRoomHub"
+      ]
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "TOWER_DB",
+      "database_name": "tower-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../../packages/db/migrations/core"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "MAIL_BUCKET", "bucket_name": "tower-mail" },
+    { "binding": "ARCHIVE_BUCKET", "bucket_name": "tower-archive" },
+    { "binding": "BACKUP_BUCKET", "bucket_name": "tower-backups" }
+  ],
+  // Provisioned idempotently by `scripts/provision-cf.mjs` before `wrangler deploy`.
+  "queues": {
+    "producers": [
+      { "binding": "OUTBOUND_MAIL_QUEUE", "queue": "tower-outbound-mail" },
+      { "binding": "WEB_PUSH_QUEUE", "queue": "tower-web-push" },
+      { "binding": "WEBHOOK_QUEUE", "queue": "tower-webhooks" }
+    ],
+    "consumers": [
+      {
+        "queue": "tower-outbound-mail",
+        "dead_letter_queue": "tower-outbound-mail-dlq",
+        "max_retries": 5
+      },
+      {
+        "queue": "tower-web-push",
+        "dead_letter_queue": "tower-web-push-dlq",
+        "max_retries": 5
+      },
+      {
+        "queue": "tower-webhooks",
+        "dead_letter_queue": "tower-webhooks-dlq",
+        "max_retries": 5
+      }
+    ]
+  }
+}

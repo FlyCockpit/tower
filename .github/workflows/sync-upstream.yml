@@ -1,0 +1,41 @@
+name: Sync Upstream (FlyCockpit/tower)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 13 * * 1" # Weekly Monday morning UTC
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout client repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream main into sync branch
+        run: |
+          git config user.name "tower-sync-bot"
+          git config user.email "tower-sync-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/FlyCockpit/tower.git || true
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with FlyCockpit/tower."
+            exit 0
+          fi
+          BRANCH="chore/sync-upstream-$(date -u +%Y%m%d)"
+          git checkout -b "$BRANCH"
+          git merge --no-edit upstream/main
+          git push -u origin "$BRANCH"
+          gh pr create \
+            --title "chore: sync upstream FlyCockpit/tower updates" \
+            --body "Automated upstream merge from \`FlyCockpit/tower\` preserving your local \`instance.config.ts\` and \`custom/\` changes." \
+            --head "$BRANCH" \
+            --base main || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

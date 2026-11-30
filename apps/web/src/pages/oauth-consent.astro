@@ -1,0 +1,34 @@
+---
+import OAuthConsentView from "../islands/views/OAuthConsentView.tsx";
+import Layout from "../layouts/Layout.astro";
+
+const params = Astro.url.searchParams;
+const clientName = params.get("client_name") ?? "";
+const clientId = params.get("client_id") ?? "";
+const audience = params.get("audience") ?? "";
+const scope = params.get("scope") ?? "";
+const redirectUri = params.get("redirect_uri") ?? "";
+const state = params.get("state") ?? "";
+const codeChallenge = params.get("code_challenge") ?? "";
+const codeChallengeMethod = params.get("code_challenge_method") ?? "";
+---
+
+<Layout title="Authorize Application — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="oauth-consent-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-background text-foreground"
+  >
+    <OAuthConsentView
+      client:load
+      clientName={clientName}
+      clientId={clientId}
+      audience={audience}
+      scope={scope}
+      redirectUri={redirectUri}
+      state={state}
+      codeChallenge={codeChallenge}
+      codeChallengeMethod={codeChallengeMethod}
+    />
+  </main>
+</Layout>

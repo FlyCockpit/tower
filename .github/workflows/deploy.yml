@@ -1,0 +1,255 @@
+name: Verify & Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flycockpit-tower-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify (Biome, Boundaries, Migrations, Types, Tests, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check D1 migrations
+        run: pnpm db:check-migrations
+
+      - name: Verify workspace
+        run: pnpm verify
+
+  deploy:
+    name: Deploy to Cloudflare Workers
+    needs: verify
+    if: github.event_name != 'pull_request'
+    environment: production
+    runs-on: ubuntu-latest
+    concurrency:
+      group: flycockpit-tower-production
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Cloudflare deploy credentials
+        id: cf_check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloudflare credentials not set in 'production' environment; skipping deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reconcile Cloudflare infrastructure
+        if: steps.cf_check.outputs.ready == 'true'
+        run: pnpm provision:cf
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Configure Cloudflare D1 UUID, custom domain, and runtime vars in wrangler.jsonc
+        if: steps.cf_check.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ vars.CF_D1_DATABASE_ID }}
+          TOWER_PRIMARY_DOMAIN: ${{ vars.TOWER_PRIMARY_DOMAIN }}
+          TOWER_APP_NAME: ${{ vars.TOWER_APP_NAME }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { readFileSync, writeFileSync } from "node:fs";
+
+          const WRANGLER_PATH = "apps/web/wrangler.jsonc";
+          const PLACEHOLDER_UUID = "00000000-0000-0000-0000-000000000000";
+
+          const raw = readFileSync(WRANGLER_PATH, "utf8");
+          const dbNameMatch = /"database_name"\s*:\s*"([^"]+)"/.exec(raw);
+          const dbName = dbNameMatch?.[1]?.trim();
+          if (!dbName) {
+            console.error(`Unable to find d1_databases[].database_name in ${WRANGLER_PATH}`);
+            process.exit(1);
+          }
+
+          let databaseId = (process.env.CF_D1_DATABASE_ID ?? "").trim();
+          if (!databaseId || databaseId === PLACEHOLDER_UUID) {
+            const stdout = execFileSync(
+              "pnpm",
+              ["--filter", "web", "exec", "wrangler", "d1", "list", "--json"],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+            ).trim();
+            const start = stdout.indexOf("[");
+            const end = stdout.lastIndexOf("]");
+            if (start < 0 || end <= start) {
+              console.error('Unexpected non-JSON output from "wrangler d1 list --json"');
+              process.exit(1);
+            }
+            const databases = JSON.parse(stdout.slice(start, end + 1));
+            const matched = Array.isArray(databases)
+              ? databases.find((entry) => entry?.name === dbName)
+              : null;
+            databaseId = typeof matched?.uuid === "string" ? matched.uuid.trim() : "";
+          }
+
+          if (!databaseId || databaseId === PLACEHOLDER_UUID) {
+            console.error(
+              `Failed to resolve Cloudflare D1 UUID for database "${dbName}". Set vars.CF_D1_DATABASE_ID or ensure "${dbName}" exists in Cloudflare D1.`,
+            );
+            process.exit(1);
+          }
+
+          const escapedDbName = dbName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const forwardPattern = new RegExp(
+            `("database_name"\\s*:\\s*"${escapedDbName}"[^}]*?"database_id"\\s*:\\s*")([^"]*)(")`,
+          );
+          const reversePattern = new RegExp(
+            `("database_id"\\s*:\\s*")([^"]*)("[^}]*?"database_name"\\s*:\\s*"${escapedDbName}")`,
+          );
+
+          let updated = raw;
+          if (forwardPattern.test(raw)) {
+            updated = raw.replace(forwardPattern, `$1${databaseId}$3`);
+          } else if (reversePattern.test(raw)) {
+            updated = raw.replace(reversePattern, `$1${databaseId}$3`);
+          } else if (raw.includes(PLACEHOLDER_UUID)) {
+            updated = raw.replaceAll(PLACEHOLDER_UUID, databaseId);
+          } else {
+            console.error(`Could not locate database_id entry for "${dbName}" in ${WRANGLER_PATH}`);
+            process.exit(1);
+          }
+
+          if (updated.includes(PLACEHOLDER_UUID)) {
+            console.error(`Placeholder D1 UUID still remains in ${WRANGLER_PATH}`);
+            process.exit(1);
+          }
+
+          const primaryDomain = (process.env.TOWER_PRIMARY_DOMAIN ?? "").trim();
+          const appName = (process.env.TOWER_APP_NAME ?? "").trim();
+          const injections = [];
+          if (primaryDomain && !/"routes"\s*:/.test(updated)) {
+            injections.push(
+              `  "routes": [{ "pattern": ${JSON.stringify(primaryDomain)}, "custom_domain": true }]`,
+            );
+            console.log(`Configured Cloudflare Custom Domain route: ${primaryDomain}`);
+          }
+          const runtimeVars = {};
+          if (primaryDomain) runtimeVars.TOWER_PRIMARY_DOMAIN = primaryDomain;
+          if (appName) runtimeVars.TOWER_APP_NAME = appName;
+          if (Object.keys(runtimeVars).length > 0 && !/"vars"\s*:/.test(updated)) {
+            injections.push(`  "vars": ${JSON.stringify(runtimeVars)}`);
+          }
+          if (injections.length > 0) {
+            const closeIdx = updated.lastIndexOf("}");
+            if (closeIdx < 0) {
+              console.error(`Malformed JSONC in ${WRANGLER_PATH}`);
+              process.exit(1);
+            }
+            updated = `${updated.slice(0, closeIdx).trimEnd()},\n${injections.join(",\n")}\n}\n`;
+          }
+
+          writeFileSync(WRANGLER_PATH, updated, "utf8");
+          console.log(`Configured D1 database "${dbName}" (${databaseId}) in ${WRANGLER_PATH}`);
+          EOF
+
+      - name: Build Astro + Worker bundle
+        if: steps.cf_check.outputs.ready == 'true'
+        run: pnpm build
+
+      - name: Apply D1 two-track migrations
+        if: steps.cf_check.outputs.ready == 'true'
+        run: node scripts/db-migrate.mjs --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Deploy Worker
+        if: steps.cf_check.outputs.ready == 'true'
+        run: pnpm --filter web exec wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Sync Worker secrets from GitHub Environment
+        if: steps.cf_check.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TOWER_BOOTSTRAP_SECRET: ${{ secrets.TOWER_BOOTSTRAP_SECRET }}
+          TOWER_ENCRYPTION_KEY: ${{ secrets.TOWER_ENCRYPTION_KEY }}
+          TOWER_KEK_PRIMARY: ${{ secrets.TOWER_KEK_PRIMARY }}
+          TOWER_AUTH_SECRET: ${{ secrets.TOWER_AUTH_SECRET }}
+          VAPID_PUBLIC_KEY: ${{ vars.VAPID_PUBLIC_KEY || secrets.VAPID_PUBLIC_KEY }}
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          VAPID_SUBJECT: ${{ vars.VAPID_SUBJECT || secrets.VAPID_SUBJECT }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from "node:child_process";
+
+          const SECRET_NAMES = [
+            "TOWER_BOOTSTRAP_SECRET",
+            "TOWER_ENCRYPTION_KEY",
+            "TOWER_KEK_PRIMARY",
+            "TOWER_AUTH_SECRET",
+            "VAPID_PUBLIC_KEY",
+            "VAPID_PRIVATE_KEY",
+            "VAPID_SUBJECT",
+          ];
+
+          const payload = {};
+          for (const name of SECRET_NAMES) {
+            const value = process.env[name];
+            if (typeof value === "string" && value.trim().length > 0) {
+              payload[name] = value.trim();
+            }
+          }
+
+          const keys = Object.keys(payload);
+          if (keys.length === 0) {
+            console.log("No non-empty Worker secrets set in GitHub Environment; skipping bulk sync.");
+            process.exit(0);
+          }
+
+          console.log(`Syncing ${keys.length} Worker secret(s) via wrangler secret bulk: ${keys.join(", ")}`);
+          execFileSync("pnpm", ["--filter", "web", "exec", "wrangler", "secret", "bulk"], {
+            input: JSON.stringify(payload),
+            stdio: ["pipe", "inherit", "inherit"],
+          });
+          EOF

@@ -1,0 +1,16 @@
+---
+import PublicRsvpView from "../../islands/views/PublicRsvpView.tsx";
+import Layout from "../../layouts/Layout.astro";
+
+const token = Astro.params.token ?? "";
+---
+
+<Layout title="Calendar RSVP — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="rsvp-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-background text-foreground"
+  >
+    <PublicRsvpView client:load token={token} />
+  </main>
+</Layout>

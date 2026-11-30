@@ -1,0 +1,1413 @@
+/**
+ * Clean-room multi-signal spam scorer, incremental reversible Naive Bayes
+ * classifier, safe linear-time Thompson NFA regex matcher, and domain/mailbox
+ * automation rule evaluator.
+ */
+
+export interface TrustedAuthResults {
+  spf: "pass" | "fail" | "softfail" | "none";
+  dkim: "pass" | "fail" | "none";
+  dmarc: "pass" | "fail" | "none";
+  /** Explicitly `false` when the `Authentication-Results` header lacked trusted provenance. */
+  trusted?: boolean;
+  /** Extracted RFC 8601 `authserv-id` when provenance verification succeeded. */
+  authservId?: string;
+}
+
+export interface ParseAuthResultsOptions {
+  /**
+   * Explicit provenance flag indicating whether the header came from a trusted
+   * inbound edge MTA (e.g. Cloudflare Email Routing) rather than raw untrusted MIME.
+   */
+  trustedSource?: boolean;
+  /**
+   * Expected RFC 8601 `authserv-id` (or list of trusted `authserv-id` hostnames,
+   * e.g. `"mx.cloudflare.net"`). When specified, the header's leading `authserv-id`
+   * must match (exact or subdomain) for verdicts to be trusted.
+   */
+  trustedAuthservId?: string | readonly string[];
+}
+
+export interface ParsedAuthenticationResults extends TrustedAuthResults {
+  trusted: boolean;
+}
+
+export type SpamVerdict = "inbox" | "suspicious" | "spam";
+
+export interface SpamSignal {
+  code: string;
+  points: number;
+  detail: string;
+}
+
+export interface NaiveBayesModel {
+  spamDocs: number;
+  hamDocs: number;
+  totalSpamTokens: number;
+  totalHamTokens: number;
+  tokens: Record<string, { spam: number; ham: number }>;
+}
+
+export interface MailboxReputation {
+  /** Signed adjustment from prior sender history (clamped -25..+35). */
+  senderScore?: number;
+  /** Signed adjustment from prior domain history (clamped -15..+25). */
+  domainScore?: number;
+  /** Signed adjustment from message fingerprint history (clamped -15..+30). */
+  fingerprintScore?: number;
+}
+
+export interface SpamScoreInput {
+  fromAddress: string;
+  replyToAddress?: string | null;
+  subject: string;
+  text: string;
+  html?: string | null;
+  attachmentFilenames?: string[];
+  auth?: Partial<TrustedAuthResults>;
+  isBlockedSender?: boolean;
+  reputation?: MailboxReputation;
+  bayesModel?: NaiveBayesModel | null;
+}
+
+export interface SpamScoreResult {
+  score: number;
+  verdict: SpamVerdict;
+  signals: SpamSignal[];
+  bayesProbability: number | null;
+  bayesTokens: string[];
+}
+
+const DEFAULT_TRUSTED_EDGE_AUTHSERV_IDS = ["mx.cloudflare.net", "cloudflare.net"] as const;
+
+const AUTHSERV_ID_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+function extractAuthservId(headerValue: string): string | null {
+  if (/[\r\n\0]/.test(headerValue)) return null;
+  const semiIdx = headerValue.indexOf(";");
+  const prefix = (semiIdx >= 0 ? headerValue.slice(0, semiIdx) : headerValue).trim();
+  if (!prefix) return null;
+
+  // Strip leading RFC 5322 comments `( ... )`
+  let cursor = prefix;
+  while (cursor.startsWith("(")) {
+    const end = cursor.indexOf(")");
+    if (end < 0) return null;
+    cursor = cursor.slice(end + 1).trim();
+  }
+
+  const token = cursor.split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (!token || token.includes("=") || !AUTHSERV_ID_RE.test(token)) {
+    return null;
+  }
+  return token;
+}
+
+function matchesTrustedAuthservId(
+  actual: string | null,
+  expected: string | readonly string[],
+): boolean {
+  if (!actual) return false;
+  const list = typeof expected === "string" ? [expected] : expected;
+  for (const rawTarget of list) {
+    const target = rawTarget.trim().toLowerCase().replace(/^\.+/, "");
+    if (!target) continue;
+    if (actual === target || actual.endsWith(`.${target}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseRawAuthVerdicts(headerValue: string): {
+  spf: TrustedAuthResults["spf"];
+  dkim: TrustedAuthResults["dkim"];
+  dmarc: TrustedAuthResults["dmarc"];
+} {
+  const result: {
+    spf: TrustedAuthResults["spf"];
+    dkim: TrustedAuthResults["dkim"];
+    dmarc: TrustedAuthResults["dmarc"];
+  } = { spf: "none", dkim: "none", dmarc: "none" };
+  const lower = headerValue.toLowerCase();
+
+  const spfMatch = /\bspf=(pass|fail|softfail|hardfail|temperror|permerror|neutral|none)\b/.exec(
+    lower,
+  );
+  if (spfMatch?.[1]) {
+    if (spfMatch[1] === "pass") result.spf = "pass";
+    else if (spfMatch[1] === "softfail") result.spf = "softfail";
+    else if (spfMatch[1] === "fail" || spfMatch[1] === "hardfail") result.spf = "fail";
+  }
+
+  const dkimMatch = /\bdkim=(pass|fail|permerror|temperror|neutral|none)\b/.exec(lower);
+  if (dkimMatch?.[1]) {
+    if (dkimMatch[1] === "pass") result.dkim = "pass";
+    else if (dkimMatch[1] === "fail" || dkimMatch[1] === "permerror") result.dkim = "fail";
+  }
+
+  const dmarcMatch = /\bdmarc=(pass|fail|bestguesspass|none)\b/.exec(lower);
+  if (dmarcMatch?.[1]) {
+    if (dmarcMatch[1] === "pass" || dmarcMatch[1] === "bestguesspass") result.dmarc = "pass";
+    else if (dmarcMatch[1] === "fail") result.dmarc = "fail";
+  }
+
+  return result;
+}
+
+/**
+ * Provenance-guarded RFC 8601 `Authentication-Results` parser (fail-closed by default).
+ * Requires an explicit trusted provenance signal (`trustedSource: true` or matching
+ * `trustedAuthservId`). Untrusted or mismatched headers always return
+ * `{ spf: "none", dkim: "none", dmarc: "none", trusted: false }`.
+ */
+export function parseAuthenticationResults(
+  headerValue: string | null | undefined,
+  options: ParseAuthResultsOptions = {},
+): ParsedAuthenticationResults {
+  const untrusted: ParsedAuthenticationResults = {
+    spf: "none",
+    dkim: "none",
+    dmarc: "none",
+    trusted: false,
+  };
+  if (!headerValue) return untrusted;
+  if (options.trustedSource === false) return untrusted;
+
+  const hasExplicitProvenance =
+    options.trustedSource === true || options.trustedAuthservId !== undefined;
+  if (!hasExplicitProvenance) return untrusted;
+
+  const authservId = extractAuthservId(headerValue);
+  if (
+    options.trustedAuthservId !== undefined &&
+    !matchesTrustedAuthservId(authservId, options.trustedAuthservId)
+  ) {
+    return untrusted;
+  }
+
+  const verdicts = parseRawAuthVerdicts(headerValue);
+  return {
+    ...verdicts,
+    trusted: true,
+    ...(authservId ? { authservId } : {}),
+  };
+}
+
+/**
+ * Parses a trusted edge provider's `Authentication-Results` header for SPF/DKIM/DMARC.
+ * When `options` is provided, enforces explicit provenance (`trustedSource` / `trustedAuthservId`).
+ * When called without `options`, only accepts headers whose `authserv-id` matches
+ * trusted edge MTAs (`mx.cloudflare.net` / `*.cloudflare.net`) so spoofed raw MIME headers
+ * (e.g. `evil.mx; spf=pass dkim=pass dmarc=pass`) are ignored.
+ */
+export function parseTrustedAuthResults(
+  headerValue: string | null | undefined,
+  options?: ParseAuthResultsOptions,
+): TrustedAuthResults {
+  if (options !== undefined) {
+    return parseAuthenticationResults(headerValue, options);
+  }
+  if (!headerValue) {
+    return { spf: "none", dkim: "none", dmarc: "none", trusted: false };
+  }
+  const authservId = extractAuthservId(headerValue);
+  if (!matchesTrustedAuthservId(authservId, DEFAULT_TRUSTED_EDGE_AUTHSERV_IDS)) {
+    return { spf: "none", dkim: "none", dmarc: "none", trusted: false };
+  }
+  return parseRawAuthVerdicts(headerValue);
+}
+
+function extractDomain(email: string | null | undefined): string {
+  if (!email) return "";
+  const at = email.lastIndexOf("@");
+  if (at < 0) return "";
+  return email
+    .slice(at + 1)
+    .trim()
+    .toLowerCase()
+    .replace(/[>)\s]+$/, "");
+}
+
+const RISKY_EXTENSIONS = new Set([
+  ".exe",
+  ".scr",
+  ".bat",
+  ".cmd",
+  ".com",
+  ".pif",
+  ".vbs",
+  ".vbe",
+  ".js",
+  ".jse",
+  ".wsf",
+  ".wsh",
+  ".ps1",
+  ".msi",
+  ".hta",
+  ".jar",
+  ".iso",
+  ".img",
+  ".lnk",
+  ".docm",
+  ".xlsm",
+  ".pptm",
+  ".cab",
+  ".dll",
+]);
+
+const PHISHING_PHRASES = [
+  "verify your account",
+  "confirm your identity",
+  "password expires",
+  "password will expire",
+  "account suspended",
+  "account has been suspended",
+  "unusual sign-in",
+  "urgent action required",
+  "immediate action required",
+  "wire transfer",
+  "gift cards",
+  "update your payment",
+  "login immediately",
+  "reset your password now",
+  "your mailbox is full",
+];
+
+function extractUrls(text: string): string[] {
+  const urls: string[] = [];
+  const regex = /\bhttps?:\/\/[^\s<>"')]+/gi;
+  for (const match of text.matchAll(regex)) {
+    if (match[0]) urls.push(match[0]);
+  }
+  return urls;
+}
+
+function isIpLiteralHost(hostname: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
+  if (hostname.startsWith("[") && hostname.endsWith("]")) return true;
+  return false;
+}
+
+function hasIdnOrNonAsciiHost(hostname: string): boolean {
+  if (hostname.includes("xn--")) return true;
+  for (let i = 0; i < hostname.length; i++) {
+    if (hostname.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+function countZeroWidthChars(input: string): number {
+  let count = 0;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if (
+      c === 0x200b ||
+      c === 0x200c ||
+      c === 0x200d ||
+      c === 0x2060 ||
+      c === 0xfeff ||
+      c === 0x00ad
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function uppercaseRatio(input: string): { ratio: number; alphaCount: number } {
+  let upper = 0;
+  let alpha = 0;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      upper += 1;
+      alpha += 1;
+    } else if (c >= 97 && c <= 122) {
+      alpha += 1;
+    }
+  }
+  return { ratio: alpha === 0 ? 0 : upper / alpha, alphaCount: alpha };
+}
+
+function hasMismatchedHtmlAnchor(html: string): boolean {
+  const anchorRegex = /<a\b[^>]*\bhref\s*=\s*["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  for (const match of html.matchAll(anchorRegex)) {
+    const href = match[1] ?? "";
+    const innerText = (match[2] ?? "").replace(/<[^>]+>/g, "").trim();
+    if (!/^https?:\/\//i.test(innerText)) continue;
+    try {
+      const hrefHost = new URL(href).hostname.toLowerCase();
+      const textHost = new URL(innerText).hostname.toLowerCase();
+      if (hrefHost !== textHost && !hrefHost.endsWith(`.${textHost}`)) {
+        return true;
+      }
+    } catch {
+      // ignore unparseable display text
+    }
+  }
+  return false;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+// ============================================================================
+// Incremental Reversible Naive Bayes Classifier
+// ============================================================================
+
+export function createNaiveBayesModel(): NaiveBayesModel {
+  return {
+    spamDocs: 0,
+    hamDocs: 0,
+    totalSpamTokens: 0,
+    totalHamTokens: 0,
+    tokens: {},
+  };
+}
+
+/**
+ * Deterministic bounded tokenizer (unique tokens per document, max 200) so
+ * train and untrain are exact algebraic inverses.
+ */
+export function tokenizeForBayes(subject: string, text: string, fromDomain?: string): string[] {
+  const unique = new Set<string>();
+  const addTokens = (source: string, prefix: string) => {
+    const matches = source.toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,31}/g);
+    if (!matches) return;
+    for (const token of matches) {
+      if (unique.size >= 200) break;
+      unique.add(`${prefix}${token}`);
+    }
+  };
+
+  if (fromDomain) {
+    unique.add(`dom:${fromDomain.toLowerCase()}`);
+  }
+  addTokens(subject, "subj:");
+  addTokens(text.slice(0, 16_384), "");
+  return Array.from(unique);
+}
+
+function cloneModel(model: NaiveBayesModel): NaiveBayesModel {
+  const tokens: Record<string, { spam: number; ham: number }> = {};
+  for (const [k, v] of Object.entries(model.tokens)) {
+    tokens[k] = { spam: v.spam, ham: v.ham };
+  }
+  return {
+    spamDocs: model.spamDocs,
+    hamDocs: model.hamDocs,
+    totalSpamTokens: model.totalSpamTokens,
+    totalHamTokens: model.totalHamTokens,
+    tokens,
+  };
+}
+
+export function trainNaiveBayes(
+  model: NaiveBayesModel,
+  tokens: string[],
+  label: "spam" | "ham",
+): NaiveBayesModel {
+  const next = cloneModel(model);
+  const deduped = Array.from(new Set(tokens));
+  if (label === "spam") {
+    next.spamDocs += 1;
+    next.totalSpamTokens += deduped.length;
+  } else {
+    next.hamDocs += 1;
+    next.totalHamTokens += deduped.length;
+  }
+  for (const token of deduped) {
+    const entry = next.tokens[token] ?? { spam: 0, ham: 0 };
+    if (label === "spam") entry.spam += 1;
+    else entry.ham += 1;
+    next.tokens[token] = entry;
+  }
+  return next;
+}
+
+/**
+ * Exact algebraic reverse of `trainNaiveBayes`, restoring counts and pruning zero entries.
+ */
+export function untrainNaiveBayes(
+  model: NaiveBayesModel,
+  tokens: string[],
+  label: "spam" | "ham",
+): NaiveBayesModel {
+  const next = cloneModel(model);
+  const deduped = Array.from(new Set(tokens));
+  if (label === "spam") {
+    next.spamDocs = Math.max(0, next.spamDocs - 1);
+  } else {
+    next.hamDocs = Math.max(0, next.hamDocs - 1);
+  }
+  for (const token of deduped) {
+    const entry = next.tokens[token];
+    if (!entry) continue;
+    if (label === "spam") {
+      if (entry.spam > 0) {
+        entry.spam -= 1;
+        next.totalSpamTokens = Math.max(0, next.totalSpamTokens - 1);
+      }
+    } else if (entry.ham > 0) {
+      entry.ham -= 1;
+      next.totalHamTokens = Math.max(0, next.totalHamTokens - 1);
+    }
+    if (entry.spam === 0 && entry.ham === 0) {
+      delete next.tokens[token];
+    }
+  }
+  return next;
+}
+
+export function reclassifyNaiveBayes(
+  model: NaiveBayesModel,
+  priorTokens: string[],
+  oldLabel: "spam" | "ham",
+  newTokens: string[],
+  newLabel: "spam" | "ham",
+): NaiveBayesModel {
+  const reversed = untrainNaiveBayes(model, priorTokens, oldLabel);
+  return trainNaiveBayes(reversed, newTokens, newLabel);
+}
+
+/**
+ * Returns estimated spam probability in [0, 1], or `null` if the model does not yet
+ * have at least one spam and one ham document.
+ */
+export function predictNaiveBayes(model: NaiveBayesModel, tokens: string[]): number | null {
+  if (model.spamDocs < 1 || model.hamDocs < 1) return null;
+  const vocabSize = Math.max(1, Object.keys(model.tokens).length);
+  const totalDocs = model.spamDocs + model.hamDocs;
+
+  let logOdds =
+    Math.log((model.spamDocs + 0.5) / (totalDocs + 1)) -
+    Math.log((model.hamDocs + 0.5) / (totalDocs + 1));
+
+  const spamDenom = model.totalSpamTokens + vocabSize;
+  const hamDenom = model.totalHamTokens + vocabSize;
+
+  for (const token of new Set(tokens)) {
+    const entry = model.tokens[token];
+    if (!entry) continue;
+    const pSpam = (entry.spam + 1) / spamDenom;
+    const pHam = (entry.ham + 1) / hamDenom;
+    logOdds += Math.log(pSpam / pHam);
+  }
+
+  // Clamp log-odds to avoid exp overflow
+  const clamped = clamp(logOdds, -20, 20);
+  return 1 / (1 + Math.exp(-clamped));
+}
+
+// ============================================================================
+// Multi-Signal Spam Scorer
+// ============================================================================
+
+export function scoreSpam(input: SpamScoreInput): SpamScoreResult {
+  const fromDomain = extractDomain(input.fromAddress);
+  const bayesTokens = tokenizeForBayes(input.subject, input.text, fromDomain);
+
+  if (input.isBlockedSender) {
+    return {
+      score: 100,
+      verdict: "spam",
+      signals: [{ code: "blocked_sender", points: 100, detail: "Sender is on personal blocklist" }],
+      bayesProbability: null,
+      bayesTokens,
+    };
+  }
+
+  const signals: SpamSignal[] = [];
+  let rawScore = 0;
+
+  const add = (code: string, points: number, detail: string) => {
+    if (points === 0) return;
+    rawScore += points;
+    signals.push({ code, points, detail });
+  };
+
+  // 1. Auth signals (SPF / DKIM / DMARC) — ignore verdicts explicitly marked untrusted (NEW-SEC-02)
+  const authTrusted = input.auth?.trusted !== false;
+  const spf = authTrusted ? (input.auth?.spf ?? "none") : "none";
+  const dkim = authTrusted ? (input.auth?.dkim ?? "none") : "none";
+  const dmarc = authTrusted ? (input.auth?.dmarc ?? "none") : "none";
+
+  if (spf === "fail") add("spf_fail", 15, "SPF authentication failed");
+  else if (spf === "softfail") add("spf_softfail", 8, "SPF softfail");
+  else if (spf === "pass") add("spf_pass", -6, "SPF passed");
+
+  if (dkim === "fail") add("dkim_fail", 15, "DKIM signature failed");
+  else if (dkim === "pass") add("dkim_pass", -8, "DKIM passed");
+
+  if (dmarc === "fail") add("dmarc_fail", 25, "DMARC policy alignment failed");
+  else if (dmarc === "pass") add("dmarc_pass", -10, "DMARC aligned");
+
+  // 2. URL analysis
+  const combinedBody = `${input.text}\n${input.html ?? ""}`;
+  const urls = extractUrls(combinedBody);
+  const uniqueUrls = new Set(urls);
+  let hasIpUrl = false;
+  let hasIdnUrl = false;
+
+  for (const rawUrl of uniqueUrls) {
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (isIpLiteralHost(host)) hasIpUrl = true;
+      if (hasIdnOrNonAsciiHost(host)) hasIdnUrl = true;
+    } catch {
+      // ignore malformed URL
+    }
+  }
+
+  if (hasIpUrl) add("ip_literal_url", 20, "Message contains IP-literal URL");
+  if (hasIdnUrl) add("idn_url", 18, "Message contains punycode/IDN URL");
+  if (input.html && hasMismatchedHtmlAnchor(input.html)) {
+    add("mismatched_anchor_url", 25, "HTML link destination differs from visible URL text");
+  }
+  if (uniqueUrls.size >= 8 || urls.length >= 15) {
+    add("excessive_urls", 12, `Excessive URLs detected (${urls.length})`);
+  }
+
+  // 3. Thin HTML
+  if (input.html && input.html.length > 0) {
+    const visibleText = input.html
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const hasImgOrLink = /<(img|a)\b/i.test(input.html);
+    if (hasImgOrLink && visibleText.length < 40 && input.text.trim().length < 40) {
+      add("thin_html", 12, "Thin HTML body with minimal visible text");
+    }
+  }
+
+  // 4. Zero-width / obfuscation characters
+  const zwCount = countZeroWidthChars(`${input.subject} ${input.text}`);
+  if (zwCount >= 3) {
+    add("zero_width_chars", 15, `Detected ${zwCount} invisible zero-width characters`);
+  }
+
+  // 5. Excessive uppercase (shouting)
+  const subjUpper = uppercaseRatio(input.subject);
+  if (subjUpper.alphaCount >= 12 && subjUpper.ratio >= 0.65) {
+    add("shouting_subject", 10, "Subject has excessive uppercase characters");
+  }
+  const bodyUpper = uppercaseRatio(input.text.slice(0, 4000));
+  if (bodyUpper.alphaCount >= 30 && bodyUpper.ratio >= 0.65) {
+    add("shouting_body", 8, "Body has excessive uppercase characters");
+  }
+
+  // 6. Reply-To domain mismatch
+  const replyDomain = extractDomain(input.replyToAddress);
+  if (replyDomain && fromDomain && replyDomain !== fromDomain) {
+    add(
+      "reply_to_mismatch",
+      15,
+      `Reply-To domain (${replyDomain}) differs from From (${fromDomain})`,
+    );
+  }
+
+  // 7. Credential phishing heuristics
+  const lowerContent = `${input.subject}\n${input.text}`.toLowerCase();
+  const matchedPhrases = PHISHING_PHRASES.filter((phrase) => lowerContent.includes(phrase));
+  if (matchedPhrases.length > 0) {
+    const pts = Math.min(28, matchedPhrases.length * 14);
+    add(
+      "phishing_heuristics",
+      pts,
+      `Phishing indicators matched: ${matchedPhrases.slice(0, 3).join(", ")}`,
+    );
+  }
+
+  // 8. Risky attachment extensions
+  const riskyFound: string[] = [];
+  for (const filename of input.attachmentFilenames ?? []) {
+    const lowerName = filename.trim().toLowerCase();
+    const dot = lowerName.lastIndexOf(".");
+    if (dot >= 0) {
+      const ext = lowerName.slice(dot);
+      if (RISKY_EXTENSIONS.has(ext)) {
+        riskyFound.push(ext);
+      }
+    }
+  }
+  if (riskyFound.length > 0) {
+    add(
+      "risky_attachment",
+      30,
+      `Risky attachment extension(s): ${Array.from(new Set(riskyFound)).join(", ")}`,
+    );
+  }
+
+  // 9. Per-mailbox reputation
+  if (input.reputation) {
+    if (typeof input.reputation.senderScore === "number" && input.reputation.senderScore !== 0) {
+      add(
+        "reputation_sender",
+        clamp(Math.round(input.reputation.senderScore), -25, 35),
+        "Per-mailbox sender reputation adjustment",
+      );
+    }
+    if (typeof input.reputation.domainScore === "number" && input.reputation.domainScore !== 0) {
+      add(
+        "reputation_domain",
+        clamp(Math.round(input.reputation.domainScore), -15, 25),
+        "Per-mailbox domain reputation adjustment",
+      );
+    }
+    if (
+      typeof input.reputation.fingerprintScore === "number" &&
+      input.reputation.fingerprintScore !== 0
+    ) {
+      add(
+        "reputation_fingerprint",
+        clamp(Math.round(input.reputation.fingerprintScore), -15, 30),
+        "Per-mailbox fingerprint reputation adjustment",
+      );
+    }
+  }
+
+  // 10. Per-mailbox incremental Naive Bayes
+  let bayesProbability: number | null = null;
+  if (input.bayesModel) {
+    bayesProbability = predictNaiveBayes(input.bayesModel, bayesTokens);
+    if (bayesProbability !== null) {
+      if (bayesProbability >= 0.7) {
+        const pts = Math.round((bayesProbability - 0.5) * 50);
+        add(
+          "naive_bayes_spam",
+          pts,
+          `Naive Bayes spam probability ${(bayesProbability * 100).toFixed(1)}%`,
+        );
+      } else if (bayesProbability <= 0.3) {
+        const pts = -Math.round((0.5 - bayesProbability) * 30);
+        add(
+          "naive_bayes_ham",
+          pts,
+          `Naive Bayes ham probability ${((1 - bayesProbability) * 100).toFixed(1)}%`,
+        );
+      }
+    }
+  }
+
+  const score = clamp(Math.round(rawScore), 0, 100);
+  const verdict: SpamVerdict = score >= 70 ? "spam" : score >= 40 ? "suspicious" : "inbox";
+
+  return {
+    score,
+    verdict,
+    signals,
+    bayesProbability,
+    bayesTokens,
+  };
+}
+
+// ============================================================================
+// Safe Linear-Time Thompson NFA Regex Engine (Zero ReDoS)
+// ============================================================================
+
+export const SAFE_REGEX_LIMITS = {
+  maxPatternLength: 200,
+  maxSteps: 50_000,
+  maxQuantifierBound: 50,
+  maxNfaStates: 1024,
+} as const;
+
+export class UnsafeRegexError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeRegexError";
+  }
+}
+
+type CharMatcher = (ch: string) => boolean;
+
+type AstNode =
+  | { type: "empty" }
+  | { type: "char"; match: CharMatcher }
+  | { type: "anchor"; kind: "start" | "end" }
+  | { type: "concat"; items: AstNode[] }
+  | { type: "alt"; branches: AstNode[] }
+  | { type: "repeat"; node: AstNode; min: number; max: number | null };
+
+interface NfaState {
+  epsilon: number[];
+  anchor?: "start" | "end";
+  match?: CharMatcher;
+  out?: number;
+  accept?: boolean;
+}
+
+export interface CompiledSafeRegex {
+  pattern: string;
+  startState: number;
+  states: NfaState[];
+  anchoredStart: boolean;
+}
+
+export interface SafeRegexMatchResult {
+  matched: boolean;
+  steps: number;
+  limitExceeded: boolean;
+}
+
+function nodeContainsQuantifier(node: AstNode): boolean {
+  switch (node.type) {
+    case "repeat":
+      return true;
+    case "concat":
+      return node.items.some(nodeContainsQuantifier);
+    case "alt":
+      return node.branches.some(nodeContainsQuantifier);
+    default:
+      return false;
+  }
+}
+
+function makeShorthandMatcher(code: string): CharMatcher {
+  switch (code) {
+    case "d":
+      return (ch) => ch >= "0" && ch <= "9";
+    case "D":
+      return (ch) => !(ch >= "0" && ch <= "9");
+    case "w":
+      return (ch) => (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_";
+    case "W":
+      return (ch) => !((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_");
+    case "s":
+      return (ch) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+    case "S":
+      return (ch) => !(ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f");
+    default: {
+      const lower = code.toLowerCase();
+      return (ch) => ch === lower;
+    }
+  }
+}
+
+function parseSafeRegexAst(pattern: string): AstNode {
+  if (pattern.length > SAFE_REGEX_LIMITS.maxPatternLength) {
+    throw new UnsafeRegexError(
+      `Regex pattern length (${pattern.length}) exceeds maximum of ${SAFE_REGEX_LIMITS.maxPatternLength} characters`,
+    );
+  }
+
+  let pos = 0;
+
+  function peek(): string {
+    return pattern.charAt(pos);
+  }
+
+  function parseAlternation(): AstNode {
+    const branches: AstNode[] = [parseConcat()];
+    while (pos < pattern.length && peek() === "|") {
+      pos += 1;
+      branches.push(parseConcat());
+    }
+    return branches.length === 1 ? (branches[0] ?? { type: "empty" }) : { type: "alt", branches };
+  }
+
+  function parseConcat(): AstNode {
+    const items: AstNode[] = [];
+    while (pos < pattern.length && peek() !== ")" && peek() !== "|") {
+      items.push(parseQuantified());
+    }
+    if (items.length === 0) return { type: "empty" };
+    if (items.length === 1) return items[0] ?? { type: "empty" };
+    return { type: "concat", items };
+  }
+
+  function parseQuantifierSpec(): { min: number; max: number | null } | null {
+    const ch = peek();
+    if (ch === "*") {
+      pos += 1;
+      if (peek() === "?") pos += 1; // non-greedy modifier (irrelevant for boolean match)
+      return { min: 0, max: null };
+    }
+    if (ch === "+") {
+      pos += 1;
+      if (peek() === "?") pos += 1;
+      return { min: 1, max: null };
+    }
+    if (ch === "?") {
+      pos += 1;
+      if (peek() === "?") pos += 1;
+      return { min: 0, max: 1 };
+    }
+    if (ch === "{") {
+      const rest = pattern.slice(pos);
+      const match = /^\{(\d+)(?:,(\d*))?\}/.exec(rest);
+      if (!match) {
+        throw new UnsafeRegexError(`Invalid brace quantifier at position ${pos}`);
+      }
+      const min = Number.parseInt(match[1] ?? "0", 10);
+      const hasComma = rest.slice(0, match[0].length).includes(",");
+      const max = !hasComma
+        ? min
+        : match[2] && match[2].length > 0
+          ? Number.parseInt(match[2], 10)
+          : null;
+      if (min > SAFE_REGEX_LIMITS.maxQuantifierBound) {
+        throw new UnsafeRegexError(
+          `Quantifier minimum {${min}} exceeds limit of ${SAFE_REGEX_LIMITS.maxQuantifierBound}`,
+        );
+      }
+      if (max !== null && (max < min || max > SAFE_REGEX_LIMITS.maxQuantifierBound)) {
+        throw new UnsafeRegexError(
+          `Quantifier range {${min},${max}} is invalid or exceeds limit of ${SAFE_REGEX_LIMITS.maxQuantifierBound}`,
+        );
+      }
+      pos += match[0].length;
+      if (peek() === "?") pos += 1;
+      return { min, max };
+    }
+    return null;
+  }
+
+  function parseQuantified(): AstNode {
+    const atom = parseAtom();
+    const spec = parseQuantifierSpec();
+    if (!spec) return atom;
+
+    // Reject chained/possessive quantifiers like a++, a*+, a{1,2}+
+    if (
+      pos < pattern.length &&
+      (peek() === "*" || peek() === "+" || peek() === "?" || peek() === "{")
+    ) {
+      throw new UnsafeRegexError(`Nested/chained quantifier rejected at position ${pos}`);
+    }
+
+    // Reject quantifiers applied to anchors or empty atoms
+    if (atom.type === "anchor" || atom.type === "empty") {
+      throw new UnsafeRegexError("Quantifier cannot be applied to an anchor or empty expression");
+    }
+
+    // Reject nested quantifiers such as (a+)+, (a*)*, ([a-z]+){2,}, (a|b+)+
+    if (nodeContainsQuantifier(atom)) {
+      throw new UnsafeRegexError("Nested quantifiers are disallowed to prevent ReDoS");
+    }
+
+    return { type: "repeat", node: atom, min: spec.min, max: spec.max };
+  }
+
+  function parseCharClass(): AstNode {
+    pos += 1; // skip '['
+    let negated = false;
+    if (peek() === "^") {
+      negated = true;
+      pos += 1;
+    }
+
+    const matchers: CharMatcher[] = [];
+    const readClassAtom = (): { char?: string; matcher?: CharMatcher } => {
+      if (pos >= pattern.length) {
+        throw new UnsafeRegexError("Unterminated character class");
+      }
+      const c = pattern.charAt(pos);
+      if (c === "\\") {
+        pos += 1;
+        if (pos >= pattern.length) {
+          throw new UnsafeRegexError("Trailing backslash inside character class");
+        }
+        const esc = pattern.charAt(pos);
+        pos += 1;
+        if ("dDwWsS".includes(esc)) {
+          return { matcher: makeShorthandMatcher(esc) };
+        }
+        if (esc >= "1" && esc <= "9") {
+          throw new UnsafeRegexError("Backreferences are disallowed");
+        }
+        return { char: esc.toLowerCase() };
+      }
+      pos += 1;
+      return { char: c.toLowerCase() };
+    };
+
+    while (pos < pattern.length && peek() !== "]") {
+      const first = readClassAtom();
+      if (first.matcher) {
+        matchers.push(first.matcher);
+        continue;
+      }
+      const startChar = first.char ?? "";
+      if (peek() === "-" && pos + 1 < pattern.length && pattern.charAt(pos + 1) !== "]") {
+        pos += 1; // skip '-'
+        const end = readClassAtom();
+        if (!end.char) {
+          throw new UnsafeRegexError("Invalid range endpoint in character class");
+        }
+        const lo = startChar.charCodeAt(0);
+        const hi = end.char.charCodeAt(0);
+        if (hi < lo) {
+          throw new UnsafeRegexError(`Reversed range in character class: ${startChar}-${end.char}`);
+        }
+        matchers.push((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= lo && code <= hi;
+        });
+      } else {
+        matchers.push((ch) => ch === startChar);
+      }
+    }
+
+    if (peek() !== "]") {
+      throw new UnsafeRegexError("Unterminated character class");
+    }
+    pos += 1; // skip ']'
+
+    return {
+      type: "char",
+      match: (ch) => {
+        const hit = matchers.some((m) => m(ch));
+        return negated ? !hit : hit;
+      },
+    };
+  }
+
+  function parseAtom(): AstNode {
+    const ch = peek();
+    if (ch === "(") {
+      pos += 1;
+      if (peek() === "?") {
+        const next1 = pattern.charAt(pos + 1);
+        const next2 = pattern.charAt(pos + 2);
+        if (next1 === ":") {
+          pos += 2; // non-capturing group (?:...)
+        } else if (
+          next1 === "=" ||
+          next1 === "!" ||
+          (next1 === "<" && (next2 === "=" || next2 === "!"))
+        ) {
+          throw new UnsafeRegexError("Lookaround assertions are disallowed");
+        } else {
+          throw new UnsafeRegexError(`Unsupported group modifier "(?${next1}"`);
+        }
+      }
+      const inner = parseAlternation();
+      if (peek() !== ")") {
+        throw new UnsafeRegexError("Unclosed group parenthesis");
+      }
+      pos += 1;
+      return inner;
+    }
+
+    if (ch === "[") {
+      return parseCharClass();
+    }
+
+    if (ch === "^") {
+      pos += 1;
+      return { type: "anchor", kind: "start" };
+    }
+
+    if (ch === "$") {
+      pos += 1;
+      return { type: "anchor", kind: "end" };
+    }
+
+    if (ch === ".") {
+      pos += 1;
+      return { type: "char", match: (c) => c !== "\n" };
+    }
+
+    if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+      throw new UnsafeRegexError(`Unexpected quantifier "${ch}" at position ${pos}`);
+    }
+
+    if (ch === "\\") {
+      pos += 1;
+      if (pos >= pattern.length) {
+        throw new UnsafeRegexError("Trailing backslash in regex pattern");
+      }
+      const esc = pattern.charAt(pos);
+      pos += 1;
+      if ((esc >= "1" && esc <= "9") || esc === "k") {
+        throw new UnsafeRegexError("Backreferences are disallowed");
+      }
+      if (esc === "b" || esc === "B") {
+        throw new UnsafeRegexError("Word-boundary assertions are not supported in linear NFA mode");
+      }
+      if ("dDwWsS".includes(esc)) {
+        return { type: "char", match: makeShorthandMatcher(esc) };
+      }
+      const lit = esc.toLowerCase();
+      return { type: "char", match: (c) => c === lit };
+    }
+
+    pos += 1;
+    const lit = ch.toLowerCase();
+    return { type: "char", match: (c) => c === lit };
+  }
+
+  const ast = parseAlternation();
+  if (pos !== pattern.length) {
+    throw new UnsafeRegexError(`Unexpected character "${pattern.charAt(pos)}" at position ${pos}`);
+  }
+  return ast;
+}
+
+/**
+ * Compiles a pattern into a case-insensitive linear-time Thompson NFA.
+ * Rejects patterns >200 chars, lookarounds, backreferences, and nested quantifiers.
+ */
+export function compileSafeRegex(pattern: string): CompiledSafeRegex {
+  const ast = parseSafeRegexAst(pattern);
+  const states: NfaState[] = [];
+
+  function addState(state: NfaState): number {
+    if (states.length >= SAFE_REGEX_LIMITS.maxNfaStates) {
+      throw new UnsafeRegexError("Regex compiles to too many NFA states");
+    }
+    const id = states.length;
+    states.push(state);
+    return id;
+  }
+
+  function build(node: AstNode): { start: number; end: number } {
+    switch (node.type) {
+      case "empty": {
+        const s = addState({ epsilon: [] });
+        return { start: s, end: s };
+      }
+      case "char": {
+        const end = addState({ epsilon: [] });
+        const start = addState({ epsilon: [], match: node.match, out: end });
+        return { start, end };
+      }
+      case "anchor": {
+        const end = addState({ epsilon: [] });
+        const start = addState({ epsilon: [], anchor: node.kind, out: end });
+        return { start, end };
+      }
+      case "concat": {
+        if (node.items.length === 0) {
+          const s = addState({ epsilon: [] });
+          return { start: s, end: s };
+        }
+        const first = build(node.items[0] ?? { type: "empty" });
+        let prevEnd = first.end;
+        for (let i = 1; i < node.items.length; i++) {
+          const next = build(node.items[i] ?? { type: "empty" });
+          states[prevEnd]?.epsilon.push(next.start);
+          prevEnd = next.end;
+        }
+        return { start: first.start, end: prevEnd };
+      }
+      case "alt": {
+        const start = addState({ epsilon: [] });
+        const end = addState({ epsilon: [] });
+        for (const branch of node.branches) {
+          const frag = build(branch);
+          states[start]?.epsilon.push(frag.start);
+          states[frag.end]?.epsilon.push(end);
+        }
+        return { start, end };
+      }
+      case "repeat": {
+        const parts: Array<{ start: number; end: number }> = [];
+        for (let i = 0; i < node.min; i++) {
+          parts.push(build(node.node));
+        }
+        if (node.max === null) {
+          // Zero or more trailing loop
+          const loopStart = addState({ epsilon: [] });
+          const loopEnd = addState({ epsilon: [] });
+          const body = build(node.node);
+          states[loopStart]?.epsilon.push(body.start, loopEnd);
+          states[body.end]?.epsilon.push(body.start, loopEnd);
+          parts.push({ start: loopStart, end: loopEnd });
+        } else {
+          const optionalCount = node.max - node.min;
+          for (let i = 0; i < optionalCount; i++) {
+            const optStart = addState({ epsilon: [] });
+            const optEnd = addState({ epsilon: [] });
+            const body = build(node.node);
+            states[optStart]?.epsilon.push(body.start, optEnd);
+            states[body.end]?.epsilon.push(optEnd);
+            parts.push({ start: optStart, end: optEnd });
+          }
+        }
+        if (parts.length === 0) {
+          const s = addState({ epsilon: [] });
+          return { start: s, end: s };
+        }
+        const first = parts[0] as { start: number; end: number };
+        let prevEnd = first.end;
+        for (let i = 1; i < parts.length; i++) {
+          const next = parts[i] as { start: number; end: number };
+          states[prevEnd]?.epsilon.push(next.start);
+          prevEnd = next.end;
+        }
+        return { start: first.start, end: prevEnd };
+      }
+    }
+  }
+
+  const frag = build(ast);
+  const acceptState = states[frag.end];
+  if (acceptState) {
+    acceptState.accept = true;
+  }
+
+  return {
+    pattern,
+    startState: frag.start,
+    states,
+    anchoredStart: ast.type === "anchor" && ast.kind === "start",
+  };
+}
+
+/**
+ * Executes a compiled safe NFA regex in guaranteed linear time with a hard
+ * 50,000-step execution cap.
+ */
+export function execSafeRegex(
+  compiled: CompiledSafeRegex,
+  input: string,
+  maxSteps: number = SAFE_REGEX_LIMITS.maxSteps,
+): SafeRegexMatchResult {
+  const lower = input.toLowerCase();
+  const len = lower.length;
+  let steps = 0;
+  let limitExceeded = false;
+
+  const addClosure = (initialStates: Iterable<number>, pos: number): Set<number> => {
+    const visited = new Set<number>();
+    const stack: number[] = [];
+    for (const s of initialStates) {
+      if (!visited.has(s)) {
+        visited.add(s);
+        stack.push(s);
+      }
+    }
+    while (stack.length > 0) {
+      steps += 1;
+      if (steps > maxSteps) {
+        limitExceeded = true;
+        return visited;
+      }
+      const id = stack.pop();
+      if (id === undefined) break;
+      const st = compiled.states[id];
+      if (!st) continue;
+
+      if (st.anchor === "start" && pos === 0 && st.out !== undefined && !visited.has(st.out)) {
+        visited.add(st.out);
+        stack.push(st.out);
+      } else if (
+        st.anchor === "end" &&
+        pos === len &&
+        st.out !== undefined &&
+        !visited.has(st.out)
+      ) {
+        visited.add(st.out);
+        stack.push(st.out);
+      }
+
+      for (const eps of st.epsilon) {
+        if (!visited.has(eps)) {
+          visited.add(eps);
+          stack.push(eps);
+        }
+      }
+    }
+    return visited;
+  };
+
+  // Single-pass Thompson NFA simulation (injecting startState at every position for unanchored search)
+  let active = addClosure([compiled.startState], 0);
+  if (limitExceeded) return { matched: false, steps, limitExceeded: true };
+
+  for (const id of active) {
+    if (compiled.states[id]?.accept) {
+      return { matched: true, steps, limitExceeded: false };
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    const ch = lower.charAt(i);
+    const nextSeeds = new Set<number>();
+    for (const id of active) {
+      steps += 1;
+      if (steps > maxSteps) {
+        return { matched: false, steps, limitExceeded: true };
+      }
+      const st = compiled.states[id];
+      if (st?.match && st.out !== undefined && st.match(ch)) {
+        nextSeeds.add(st.out);
+      }
+    }
+    // Allow new unanchored match starting at i + 1
+    nextSeeds.add(compiled.startState);
+
+    active = addClosure(nextSeeds, i + 1);
+    if (limitExceeded) return { matched: false, steps, limitExceeded: true };
+
+    for (const id of active) {
+      if (compiled.states[id]?.accept) {
+        return { matched: true, steps, limitExceeded: false };
+      }
+    }
+  }
+
+  return { matched: false, steps, limitExceeded: false };
+}
+
+export function testSafeRegex(pattern: string | CompiledSafeRegex, input: string): boolean {
+  const compiled = typeof pattern === "string" ? compileSafeRegex(pattern) : pattern;
+  const result = execSafeRegex(compiled, input);
+  return result.matched && !result.limitExceeded;
+}
+
+// ============================================================================
+// Domain & Mailbox Automation Rules Evaluator
+// ============================================================================
+
+export type RuleOperator = "contains" | "exact" | "starts_with" | "ends_with" | "*" | "regex";
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Evaluates a single case-insensitive rule condition against a candidate value.
+ */
+export function matchesRuleCondition(
+  operator: RuleOperator,
+  pattern: string,
+  candidate: string,
+): boolean {
+  const hay = candidate.toLowerCase();
+  const needle = pattern.toLowerCase();
+
+  switch (operator) {
+    case "contains":
+      return needle.length > 0 && hay.includes(needle);
+    case "exact":
+      return hay === needle;
+    case "starts_with":
+      return hay.startsWith(needle);
+    case "ends_with":
+      return hay.endsWith(needle);
+    case "*": {
+      if (needle === "*" || needle === "") return true;
+      // Convert wildcard `*` glob safely into anchored linear NFA regex
+      const globRegex = `^${needle.split("*").map(escapeRegexLiteral).join(".*")}$`;
+      return testSafeRegex(globRegex, hay);
+    }
+    case "regex":
+      return testSafeRegex(pattern, candidate);
+  }
+}
+
+export interface DomainRule {
+  id: string;
+  enabled: boolean;
+  priority: number;
+  field: "sender" | "recipient";
+  operator: RuleOperator;
+  pattern: string;
+  action: "reject" | "forward" | "store";
+  rejectReason?: string;
+  forwardTarget?: string;
+  keepCopy?: boolean;
+  storeMailboxId?: string;
+}
+
+export interface DomainRuleEvaluationInput {
+  sender: string;
+  recipient: string;
+}
+
+export interface DomainRuleMatch {
+  rule: DomainRule;
+  sanitizedRejectReason?: string;
+}
+
+function sanitizeRejectReason(reason: string | undefined): string {
+  const cleaned = (reason ?? "Message rejected by domain policy")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[^\x20-\x7e]/g, "")
+    .trim();
+  return cleaned.slice(0, 200) || "Message rejected by domain policy";
+}
+
+export function evaluateDomainRules(
+  rules: DomainRule[],
+  input: DomainRuleEvaluationInput,
+): DomainRuleMatch | null {
+  const sorted = [...rules]
+    .filter((r) => r.enabled)
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+
+  for (const rule of sorted) {
+    const candidate = rule.field === "sender" ? input.sender : input.recipient;
+    if (matchesRuleCondition(rule.operator, rule.pattern, candidate)) {
+      return {
+        rule,
+        ...(rule.action === "reject"
+          ? { sanitizedRejectReason: sanitizeRejectReason(rule.rejectReason) }
+          : {}),
+      };
+    }
+  }
+  return null;
+}
+
+export interface MailboxRule {
+  id: string;
+  enabled: boolean;
+  priority: number;
+  field: "email" | "sender" | "recipient" | "title" | "content";
+  operator: RuleOperator;
+  pattern: string;
+  action: "folder" | "spam" | "trash";
+  folderId?: string;
+}
+
+export interface MailboxRuleEvaluationInput {
+  sender: string;
+  recipients: string[];
+  subject: string;
+  content: string;
+}
+
+export function evaluateMailboxRules(
+  rules: MailboxRule[],
+  input: MailboxRuleEvaluationInput,
+): MailboxRule | null {
+  const sorted = [...rules]
+    .filter((r) => r.enabled)
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+
+  for (const rule of sorted) {
+    let matched = false;
+    switch (rule.field) {
+      case "sender":
+        matched = matchesRuleCondition(rule.operator, rule.pattern, input.sender);
+        break;
+      case "recipient":
+        matched = input.recipients.some((r) =>
+          matchesRuleCondition(rule.operator, rule.pattern, r),
+        );
+        break;
+      case "email":
+        matched =
+          matchesRuleCondition(rule.operator, rule.pattern, input.sender) ||
+          input.recipients.some((r) => matchesRuleCondition(rule.operator, rule.pattern, r));
+        break;
+      case "title":
+        matched = matchesRuleCondition(rule.operator, rule.pattern, input.subject);
+        break;
+      case "content":
+        matched = matchesRuleCondition(rule.operator, rule.pattern, input.content);
+        break;
+    }
+    if (matched) return rule;
+  }
+  return null;
+}

@@ -1,0 +1,40 @@
+# =============================================================================
+# STRICTLY OPTIONAL — Cockpit Tower IMAP-to-JMAP Sidecar Gateway
+#
+# Core Cockpit Tower runs 100% serverless on Cloudflare with zero VPS or VPN.
+# Deploy this container ONLY if you run a VPS/VPN host and want legacy
+# third-party IMAP4rev1 desktop/mobile mail clients.
+#
+# Security posture:
+#  - Stateless (stores zero mail bodies and zero user credentials)
+#  - Non-root UID/GID 10001, read-only root filesystem compatible
+#  - Forwards true end-user client IP via HMAC-SHA256 signed assertions
+# =============================================================================
+
+FROM node:26-slim
+
+ENV NODE_ENV=production \
+    TOWER_EXPERIMENTAL_GATEWAY=false \
+    TOWER_GATEWAY_PROTOCOL=imap \
+    TOWER_IMAP_PORT=993 \
+    TOWER_IMAP_STARTTLS_PORT=143 \
+    TOWER_GATEWAY_HEALTH_PORT=8081
+
+RUN groupadd --gid 10001 towergw \
+    && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin --no-create-home towergw
+
+WORKDIR /app
+
+COPY --chown=10001:10001 package.json tsconfig.json ./
+COPY --chown=10001:10001 src ./src
+
+RUN chmod -R a-w /app
+
+USER 10001:10001
+
+EXPOSE 993/tcp 143/tcp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "if (process.env.TOWER_EXPERIMENTAL_GATEWAY !== 'true') process.exit(1); const port = Number(process.env.TOWER_GATEWAY_HEALTH_PORT || 8081); fetch('http://127.0.0.1:' + port + '/healthz', { signal: AbortSignal.timeout(3000) }).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));"]
+
+CMD ["node", "--experimental-strip-types", "-e", "if (process.env.TOWER_EXPERIMENTAL_GATEWAY !== 'true') { console.error('Cockpit Tower IMAP gateway is experimental and opt-in for v1. Set TOWER_EXPERIMENTAL_GATEWAY=true on a dedicated VPS/VPN host to enable it. Exiting.'); process.exit(1); } import('node:http').then(async ({ createServer }) => { await import('./src/imap-adapter.ts'); const port = Number(process.env.TOWER_GATEWAY_HEALTH_PORT || 8081); createServer((req, res) => { if (req.url === '/healthz') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, protocol: 'imap', experimental: true })); return; } res.writeHead(404); res.end(); }).listen(port, '127.0.0.1', () => { console.log('Cockpit Tower experimental IMAP-to-JMAP gateway adapter ready (stateless, healthz on 127.0.0.1:' + port + ').'); }); }).catch((err) => { console.error(err); process.exit(1); });"]

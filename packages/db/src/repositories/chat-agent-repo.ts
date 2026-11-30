@@ -1,0 +1,946 @@
+import type { AgentVisibilityMode, TowerScope } from "@tower/contracts";
+import { createId, fromBool, nowIso, parseJson, toBool } from "../utils.ts";
+
+export interface ChatChannelRecord {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "public" | "private" | "dm";
+  topic: string;
+  description: string;
+  postingPolicy: "all" | "moderators";
+  archived: boolean;
+  activeHuddleId: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatChannelAgentSummary {
+  agentId: string;
+  handle: string;
+  displayName: string;
+  visibility: AgentVisibilityMode;
+  canPost: boolean;
+  canUploadFiles: boolean;
+  paused: boolean;
+}
+
+export interface ChatChannelWithAgents extends ChatChannelRecord {
+  agents: ChatChannelAgentSummary[];
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  channelId: string;
+  threadRootId: string | null;
+  authorId: string;
+  authorName: string;
+  authorHandle: string;
+  authorType: "human" | "agent";
+  body: string;
+  pinned: boolean;
+  alsoSendToChannel: boolean;
+  editedAt: string | null;
+  deletedAt: string | null;
+  createdAt: string;
+}
+
+export interface ChatMessageWithMeta extends ChatMessageRecord {
+  reactions: Array<{ emoji: string; count: number; actorIds: string[] }>;
+  replyCount: number;
+}
+
+export interface AgentIdentityRecord {
+  id: string;
+  handle: string;
+  displayName: string;
+  description: string;
+  avatarUrl: string | null;
+  sponsorUserId: string;
+  mailboxId: string | null;
+  paused: boolean;
+  maxConsecutiveTurns: number;
+  requireApprovalExternalMail: boolean;
+  webhookUrl: string | null;
+  transportMode: "mcp+stream" | "webhook";
+  lastActiveAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentChannelMembershipRecord {
+  agentId: string;
+  channelId: string;
+  visibility: AgentVisibilityMode;
+  canPost: boolean;
+  canUploadFiles: boolean;
+  canReact: boolean;
+  addedByUserId: string;
+  addedAt: string;
+}
+
+export interface AgentIdentityWithChannels extends AgentIdentityRecord {
+  joinedChannels: Array<{
+    channelId: string;
+    channelName: string;
+    visibility: AgentVisibilityMode;
+  }>;
+}
+
+export interface AgentCredentialRecord {
+  id: string;
+  agentId: string;
+  kind: "api_key" | "oauth_client";
+  name: string;
+  prefix: string;
+  secretHash: string;
+  scopes: TowerScope[];
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+interface RawChannelRow {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "public" | "private" | "dm";
+  topic: string;
+  description: string;
+  posting_policy: "all" | "moderators";
+  archived: number;
+  active_huddle_id: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawChatMessageRow {
+  id: string;
+  channel_id: string;
+  thread_root_id: string | null;
+  author_id: string;
+  author_name: string;
+  author_handle: string;
+  author_type: "human" | "agent";
+  body: string;
+  pinned: number;
+  also_send_to_channel: number;
+  edited_at: string | null;
+  deleted_at: string | null;
+  created_at: string;
+}
+
+interface RawAgentRow {
+  id: string;
+  handle: string;
+  display_name: string;
+  description: string;
+  avatar_url: string | null;
+  sponsor_user_id: string;
+  mailbox_id: string | null;
+  paused: number;
+  max_consecutive_turns: number;
+  require_approval_external_mail: number;
+  webhook_url: string | null;
+  transport_mode: "mcp+stream" | "webhook";
+  last_active_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAgentMembershipRow {
+  agent_id: string;
+  channel_id: string;
+  visibility: AgentVisibilityMode;
+  can_post: number;
+  can_upload_files: number;
+  can_react: number;
+  added_by_user_id: string;
+  added_at: string;
+}
+
+interface RawAgentCredentialRow {
+  id: string;
+  agent_id: string;
+  kind: "api_key" | "oauth_client";
+  name: string;
+  prefix: string;
+  secret_hash: string;
+  scopes_json: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+function mapChannel(row: RawChannelRow): ChatChannelRecord {
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    kind: row.kind,
+    topic: row.topic,
+    description: row.description,
+    postingPolicy: row.posting_policy,
+    archived: toBool(row.archived),
+    activeHuddleId: row.active_huddle_id,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapChatMessage(row: RawChatMessageRow): ChatMessageRecord {
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    threadRootId: row.thread_root_id,
+    authorId: row.author_id,
+    authorName: row.author_name,
+    authorHandle: row.author_handle,
+    authorType: row.author_type,
+    body: row.body,
+    pinned: toBool(row.pinned),
+    alsoSendToChannel: toBool(row.also_send_to_channel),
+    editedAt: row.edited_at,
+    deletedAt: row.deleted_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapAgent(row: RawAgentRow): AgentIdentityRecord {
+  return {
+    id: row.id,
+    handle: row.handle,
+    displayName: row.display_name,
+    description: row.description,
+    avatarUrl: row.avatar_url,
+    sponsorUserId: row.sponsor_user_id,
+    mailboxId: row.mailbox_id,
+    paused: toBool(row.paused),
+    maxConsecutiveTurns: row.max_consecutive_turns,
+    requireApprovalExternalMail: toBool(row.require_approval_external_mail),
+    webhookUrl: row.webhook_url,
+    transportMode: row.transport_mode,
+    lastActiveAt: row.last_active_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapMembership(row: RawAgentMembershipRow): AgentChannelMembershipRecord {
+  return {
+    agentId: row.agent_id,
+    channelId: row.channel_id,
+    visibility: row.visibility,
+    canPost: toBool(row.can_post),
+    canUploadFiles: toBool(row.can_upload_files),
+    canReact: toBool(row.can_react),
+    addedByUserId: row.added_by_user_id,
+    addedAt: row.added_at,
+  };
+}
+
+function mapAgentCredential(row: RawAgentCredentialRow): AgentCredentialRecord {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    kind: row.kind,
+    name: row.name,
+    prefix: row.prefix,
+    secretHash: row.secret_hash,
+    scopes: parseJson<TowerScope[]>(row.scopes_json, []),
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+    lastUsedAt: row.last_used_at,
+    createdAt: row.created_at,
+  };
+}
+
+export class ChatAgentRepository {
+  readonly #db: D1Database;
+
+  constructor(db: D1Database) {
+    this.#db = db;
+  }
+
+  // ---- Channels ----
+
+  async createChannel(input: {
+    id?: string;
+    slug: string;
+    name: string;
+    kind?: "public" | "private" | "dm";
+    topic?: string;
+    description?: string;
+    createdBy: string;
+  }): Promise<ChatChannelRecord> {
+    const id = input.id ?? createId("chn");
+    const now = nowIso();
+    const slug = input.slug.trim().toLowerCase();
+    await this.#db
+      .prepare(
+        `INSERT INTO chat_channels (
+          id, slug, name, kind, topic, description, posting_policy, archived, active_huddle_id, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'all', 0, NULL, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        slug,
+        input.name.trim(),
+        input.kind ?? "public",
+        input.topic ?? "",
+        input.description ?? "",
+        input.createdBy,
+        now,
+        now,
+      )
+      .run();
+
+    await this.addChannelMember(id, input.createdBy, "owner");
+
+    const ch = await this.getChannelById(id);
+    if (!ch) throw new Error("Failed to load created channel.");
+    return ch;
+  }
+
+  async getChannelById(id: string): Promise<ChatChannelRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM chat_channels WHERE id = ?")
+      .bind(id)
+      .first<RawChannelRow>();
+    return row ? mapChannel(row) : null;
+  }
+
+  async getChannelBySlug(slug: string): Promise<ChatChannelRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM chat_channels WHERE slug = ?")
+      .bind(slug.trim().toLowerCase())
+      .first<RawChannelRow>();
+    return row ? mapChannel(row) : null;
+  }
+
+  async addChannelMember(
+    channelId: string,
+    userId: string,
+    role: "owner" | "moderator" | "member" = "member",
+  ): Promise<void> {
+    await this.#db
+      .prepare(
+        `INSERT INTO chat_channel_members (channel_id, user_id, role, muted, joined_at)
+         VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT(channel_id, user_id) DO UPDATE SET role = excluded.role`,
+      )
+      .bind(channelId, userId, role, nowIso())
+      .run();
+  }
+
+  async removeChannelMember(channelId: string, userId: string): Promise<boolean> {
+    const res = await this.#db
+      .prepare("DELETE FROM chat_channel_members WHERE channel_id = ? AND user_id = ?")
+      .bind(channelId, userId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async listChannelsForUser(userId: string): Promise<ChatChannelWithAgents[]> {
+    const { results } = await this.#db
+      .prepare(
+        `SELECT DISTINCT c.* FROM chat_channels c
+         LEFT JOIN chat_channel_members m ON m.channel_id = c.id AND m.user_id = ?
+         WHERE c.archived = 0 AND (c.kind = 'public' OR m.user_id IS NOT NULL)
+         ORDER BY c.name ASC`,
+      )
+      .bind(userId)
+      .all<RawChannelRow>();
+
+    if (results.length === 0) return [];
+
+    const channelIds = results.map((r) => r.id);
+    const placeholders = channelIds.map(() => "?").join(",");
+    const { results: agentRows } = await this.#db
+      .prepare(
+        `SELECT am.channel_id, a.id AS agent_id, a.handle, a.display_name, a.paused,
+                am.visibility, am.can_post, am.can_upload_files
+         FROM agent_channel_memberships am
+         INNER JOIN agent_identities a ON a.id = am.agent_id
+         WHERE am.channel_id IN (${placeholders})
+         ORDER BY a.handle ASC`,
+      )
+      .bind(...channelIds)
+      .all<{
+        channel_id: string;
+        agent_id: string;
+        handle: string;
+        display_name: string;
+        paused: number;
+        visibility: AgentVisibilityMode;
+        can_post: number;
+        can_upload_files: number;
+      }>();
+
+    const agentsByChannel = new Map<string, ChatChannelAgentSummary[]>();
+    for (const a of agentRows) {
+      const list = agentsByChannel.get(a.channel_id) ?? [];
+      list.push({
+        agentId: a.agent_id,
+        handle: a.handle,
+        displayName: a.display_name,
+        visibility: a.visibility,
+        canPost: toBool(a.can_post),
+        canUploadFiles: toBool(a.can_upload_files),
+        paused: toBool(a.paused),
+      });
+      agentsByChannel.set(a.channel_id, list);
+    }
+
+    return results.map((row) => ({
+      ...mapChannel(row),
+      agents: agentsByChannel.get(row.id) ?? [],
+    }));
+  }
+
+  // ---- Messages, Threads & Reactions ----
+
+  async postMessage(input: {
+    id?: string;
+    channelId: string;
+    threadRootId?: string | null;
+    authorId: string;
+    authorName: string;
+    authorHandle: string;
+    authorType: "human" | "agent";
+    body: string;
+    alsoSendToChannel?: boolean;
+    createdAt?: string;
+  }): Promise<ChatMessageRecord> {
+    const id = input.id ?? createId("cmsg");
+    const createdAt = input.createdAt ?? nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO chat_messages (
+          id, channel_id, thread_root_id, author_id, author_name, author_handle,
+          author_type, body, pinned, also_send_to_channel, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .bind(
+        id,
+        input.channelId,
+        input.threadRootId ?? null,
+        input.authorId,
+        input.authorName,
+        input.authorHandle,
+        input.authorType,
+        input.body,
+        fromBool(Boolean(input.alsoSendToChannel)),
+        createdAt,
+      )
+      .run();
+
+    if (input.authorType === "agent") {
+      await this.#db
+        .prepare("UPDATE agent_identities SET last_active_at = ?, updated_at = ? WHERE id = ?")
+        .bind(createdAt, createdAt, input.authorId)
+        .run();
+    }
+
+    const row = await this.#db
+      .prepare("SELECT * FROM chat_messages WHERE id = ?")
+      .bind(id)
+      .first<RawChatMessageRow>();
+    if (!row) throw new Error("Failed to load posted chat message.");
+    return mapChatMessage(row);
+  }
+
+  /**
+   * Loads a single non-deleted message scoped strictly to `channelId` (SEC-06: validates `threadRootId` belongs to same channel).
+   */
+  async getMessageInChannel(
+    channelId: string,
+    messageId: string,
+  ): Promise<ChatMessageRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM chat_messages WHERE channel_id = ? AND id = ? AND deleted_at IS NULL")
+      .bind(channelId, messageId)
+      .first<RawChatMessageRow>();
+    return row ? mapChatMessage(row) : null;
+  }
+
+  /**
+   * Lists channel (or thread) messages (COST-02):
+   * - When listing a channel without an ascending `afterCursor`, selects the **newest** page
+   *   (`ORDER BY created_at DESC, id DESC LIMIT ?`) and reverses to chronological order for display.
+   * - When an ascending `afterCursor` (`createdAt|id`) is provided, selects newer messages in ascending order.
+   */
+  async listChannelMessages(
+    channelId: string,
+    options: {
+      threadRootId?: string | null;
+      limit?: number;
+      afterCursor?: string;
+      beforeCursor?: string;
+    } = {},
+  ): Promise<ChatMessageWithMeta[]> {
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+    let rows: RawChatMessageRow[];
+
+    if (options.threadRootId !== undefined && options.threadRootId !== null) {
+      const clauses = ["channel_id = ?", "thread_root_id = ?", "deleted_at IS NULL"];
+      const params: unknown[] = [channelId, options.threadRootId];
+      if (options.afterCursor) {
+        const [cursorTs, cursorId] = options.afterCursor.split("|");
+        if (cursorTs && cursorId) {
+          clauses.push("(created_at > ? OR (created_at = ? AND id > ?))");
+          params.push(cursorTs, cursorTs, cursorId);
+        }
+      }
+      params.push(limit);
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM chat_messages
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .bind(...params)
+        .all<RawChatMessageRow>();
+      rows = results;
+    } else if (options.afterCursor) {
+      const [cursorTs, cursorId] = options.afterCursor.split("|");
+      const clauses = [
+        "channel_id = ?",
+        "(thread_root_id IS NULL OR also_send_to_channel = 1)",
+        "deleted_at IS NULL",
+      ];
+      const params: unknown[] = [channelId];
+      if (cursorTs && cursorId) {
+        clauses.push("(created_at > ? OR (created_at = ? AND id > ?))");
+        params.push(cursorTs, cursorTs, cursorId);
+      }
+      params.push(limit);
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM chat_messages
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .bind(...params)
+        .all<RawChatMessageRow>();
+      rows = results;
+    } else {
+      const clauses = [
+        "channel_id = ?",
+        "(thread_root_id IS NULL OR also_send_to_channel = 1)",
+        "deleted_at IS NULL",
+      ];
+      const params: unknown[] = [channelId];
+      if (options.beforeCursor) {
+        const [cursorTs, cursorId] = options.beforeCursor.split("|");
+        if (cursorTs && cursorId) {
+          clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+          params.push(cursorTs, cursorTs, cursorId);
+        }
+      }
+      params.push(limit);
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM chat_messages
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .bind(...params)
+        .all<RawChatMessageRow>();
+      rows = [...results].reverse();
+    }
+
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => "?").join(",");
+
+    const { results: reactionRows } = await this.#db
+      .prepare(
+        `SELECT message_id, emoji, actor_id
+         FROM chat_reactions
+         WHERE message_id IN (${placeholders})
+         ORDER BY created_at ASC`,
+      )
+      .bind(...ids)
+      .all<{ message_id: string; emoji: string; actor_id: string }>();
+
+    const { results: replyRows } = await this.#db
+      .prepare(
+        `SELECT thread_root_id, COUNT(*) AS cnt
+         FROM chat_messages
+         WHERE thread_root_id IN (${placeholders}) AND deleted_at IS NULL
+         GROUP BY thread_root_id`,
+      )
+      .bind(...ids)
+      .all<{ thread_root_id: string; cnt: number }>();
+
+    const reactionsByMsg = new Map<string, Map<string, string[]>>();
+    for (const r of reactionRows) {
+      let emojiMap = reactionsByMsg.get(r.message_id);
+      if (!emojiMap) {
+        emojiMap = new Map();
+        reactionsByMsg.set(r.message_id, emojiMap);
+      }
+      const actors = emojiMap.get(r.emoji) ?? [];
+      actors.push(r.actor_id);
+      emojiMap.set(r.emoji, actors);
+    }
+
+    const replyCountMap = new Map(replyRows.map((r) => [r.thread_root_id, r.cnt]));
+
+    return rows.map((row) => {
+      const emojiMap = reactionsByMsg.get(row.id);
+      const reactions = emojiMap
+        ? Array.from(emojiMap.entries()).map(([emoji, actorIds]) => ({
+            emoji,
+            count: actorIds.length,
+            actorIds,
+          }))
+        : [];
+      return {
+        ...mapChatMessage(row),
+        reactions,
+        replyCount: replyCountMap.get(row.id) ?? 0,
+      };
+    });
+  }
+
+  /** Alias for `listChannelMessages`. */
+  async listMessages(
+    channelId: string,
+    options: {
+      threadRootId?: string | null;
+      limit?: number;
+      afterCursor?: string;
+      beforeCursor?: string;
+    } = {},
+  ): Promise<ChatMessageWithMeta[]> {
+    return this.listChannelMessages(channelId, options);
+  }
+
+  async toggleReaction(
+    messageId: string,
+    actorId: string,
+    actorType: "human" | "agent",
+    emoji: string,
+  ): Promise<{ added: boolean }> {
+    const existing = await this.#db
+      .prepare("SELECT id FROM chat_reactions WHERE message_id = ? AND actor_id = ? AND emoji = ?")
+      .bind(messageId, actorId, emoji)
+      .first<{ id: string }>();
+
+    if (existing) {
+      await this.#db.prepare("DELETE FROM chat_reactions WHERE id = ?").bind(existing.id).run();
+      return { added: false };
+    }
+
+    await this.#db
+      .prepare(
+        `INSERT INTO chat_reactions (id, message_id, actor_id, actor_type, emoji, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(createId("rxn"), messageId, actorId, actorType, emoji, nowIso())
+      .run();
+    return { added: true };
+  }
+
+  /**
+   * Anti-loop guardrail (Module O.4): counts trailing consecutive agent-authored messages
+   * in a channel (or specific thread) since the last human message.
+   */
+  async getConsecutiveAgentTurns(
+    channelId: string,
+    threadRootId: string | null = null,
+    scanLimit = 50,
+  ): Promise<number> {
+    const { results } =
+      threadRootId !== null
+        ? await this.#db
+            .prepare(
+              `SELECT author_type FROM chat_messages
+               WHERE channel_id = ? AND thread_root_id = ? AND deleted_at IS NULL
+               ORDER BY rowid DESC
+               LIMIT ?`,
+            )
+            .bind(channelId, threadRootId, scanLimit)
+            .all<{ author_type: "human" | "agent" }>()
+        : await this.#db
+            .prepare(
+              `SELECT author_type FROM chat_messages
+               WHERE channel_id = ? AND thread_root_id IS NULL AND deleted_at IS NULL
+               ORDER BY rowid DESC
+               LIMIT ?`,
+            )
+            .bind(channelId, scanLimit)
+            .all<{ author_type: "human" | "agent" }>();
+
+    let count = 0;
+    for (const row of results) {
+      if (row.author_type === "agent") {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
+  // ---- First-Class Agent Identities ----
+
+  async createAgentIdentity(input: {
+    id?: string;
+    handle: string;
+    displayName: string;
+    description?: string;
+    sponsorUserId: string;
+    mailboxId?: string | null;
+    maxConsecutiveTurns?: number;
+    requireApprovalExternalMail?: boolean;
+    webhookUrl?: string | null;
+    transportMode?: "mcp+stream" | "webhook";
+  }): Promise<AgentIdentityRecord> {
+    const id = input.id ?? createId("agt");
+    const now = nowIso();
+    const handle = input.handle.trim().toLowerCase().replace(/^@/, "");
+    await this.#db
+      .prepare(
+        `INSERT INTO agent_identities (
+          id, handle, display_name, description, sponsor_user_id, mailbox_id,
+          paused, max_consecutive_turns, require_approval_external_mail,
+          webhook_url, transport_mode, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        handle,
+        input.displayName.trim(),
+        input.description ?? "",
+        input.sponsorUserId,
+        input.mailboxId ?? null,
+        input.maxConsecutiveTurns ?? 5,
+        fromBool(input.requireApprovalExternalMail ?? true),
+        input.webhookUrl ?? null,
+        input.transportMode ?? "mcp+stream",
+        now,
+        now,
+      )
+      .run();
+    const agent = await this.getAgentById(id);
+    if (!agent) throw new Error("Failed to load created agent identity.");
+    return agent;
+  }
+
+  async getAgentById(id: string): Promise<AgentIdentityRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM agent_identities WHERE id = ?")
+      .bind(id)
+      .first<RawAgentRow>();
+    return row ? mapAgent(row) : null;
+  }
+
+  async getAgentByHandle(handle: string): Promise<AgentIdentityRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM agent_identities WHERE handle = ?")
+      .bind(handle.trim().toLowerCase().replace(/^@/, ""))
+      .first<RawAgentRow>();
+    return row ? mapAgent(row) : null;
+  }
+
+  async listAgentIdentities(): Promise<AgentIdentityWithChannels[]> {
+    const { results } = await this.#db
+      .prepare("SELECT * FROM agent_identities ORDER BY created_at ASC")
+      .all<RawAgentRow>();
+
+    if (results.length === 0) return [];
+
+    const agentIds = results.map((r) => r.id);
+    const placeholders = agentIds.map(() => "?").join(",");
+    const { results: chRows } = await this.#db
+      .prepare(
+        `SELECT am.agent_id, am.channel_id, c.name AS channel_name, am.visibility
+         FROM agent_channel_memberships am
+         INNER JOIN chat_channels c ON c.id = am.channel_id
+         WHERE am.agent_id IN (${placeholders})
+         ORDER BY c.name ASC`,
+      )
+      .bind(...agentIds)
+      .all<{
+        agent_id: string;
+        channel_id: string;
+        channel_name: string;
+        visibility: AgentVisibilityMode;
+      }>();
+
+    const channelsByAgent = new Map<
+      string,
+      Array<{ channelId: string; channelName: string; visibility: AgentVisibilityMode }>
+    >();
+    for (const c of chRows) {
+      const list = channelsByAgent.get(c.agent_id) ?? [];
+      list.push({
+        channelId: c.channel_id,
+        channelName: c.channel_name,
+        visibility: c.visibility,
+      });
+      channelsByAgent.set(c.agent_id, list);
+    }
+
+    return results.map((row) => ({
+      ...mapAgent(row),
+      joinedChannels: channelsByAgent.get(row.id) ?? [],
+    }));
+  }
+
+  async setAgentPaused(agentId: string, paused: boolean): Promise<AgentIdentityRecord | null> {
+    await this.#db
+      .prepare("UPDATE agent_identities SET paused = ?, updated_at = ? WHERE id = ?")
+      .bind(fromBool(paused), nowIso(), agentId)
+      .run();
+    return this.getAgentById(agentId);
+  }
+
+  async inviteAgentToChannel(input: {
+    agentId: string;
+    channelId: string;
+    visibility?: AgentVisibilityMode;
+    canPost?: boolean;
+    canUploadFiles?: boolean;
+    canReact?: boolean;
+    addedByUserId: string;
+  }): Promise<AgentChannelMembershipRecord> {
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO agent_channel_memberships (
+          agent_id, channel_id, visibility, can_post, can_upload_files, can_react, added_by_user_id, added_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, channel_id) DO UPDATE SET
+          visibility = excluded.visibility,
+          can_post = excluded.can_post,
+          can_upload_files = excluded.can_upload_files,
+          can_react = excluded.can_react`,
+      )
+      .bind(
+        input.agentId,
+        input.channelId,
+        input.visibility ?? "mention-only",
+        fromBool(input.canPost ?? true),
+        fromBool(input.canUploadFiles ?? false),
+        fromBool(input.canReact ?? true),
+        input.addedByUserId,
+        now,
+      )
+      .run();
+    const membership = await this.getAgentChannelMembership(input.channelId, input.agentId);
+    if (!membership) throw new Error("Failed to load agent channel membership.");
+    return membership;
+  }
+
+  async removeAgentFromChannel(channelId: string, agentId: string): Promise<boolean> {
+    const res = await this.#db
+      .prepare("DELETE FROM agent_channel_memberships WHERE channel_id = ? AND agent_id = ?")
+      .bind(channelId, agentId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async getAgentChannelMembership(
+    channelId: string,
+    agentId: string,
+  ): Promise<AgentChannelMembershipRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM agent_channel_memberships WHERE channel_id = ? AND agent_id = ?")
+      .bind(channelId, agentId)
+      .first<RawAgentMembershipRow>();
+    return row ? mapMembership(row) : null;
+  }
+
+  /**
+   * Evaluates full Module O guardrails: kill-switch pause, explicit room membership,
+   * `mention-only` vs `all-messages` visibility, `canPost`, and `maxConsecutiveTurns` anti-loop cap.
+   */
+  async canAgentRespondInChannel(
+    channelId: string,
+    agentId: string,
+    options: { threadRootId?: string | null; isMentioned?: boolean } = {},
+  ): Promise<{
+    allowed: boolean;
+    reason?:
+      | "not_found"
+      | "paused"
+      | "not_member"
+      | "no_post_permission"
+      | "mention_required"
+      | "max_turns_reached";
+    consecutiveTurns: number;
+  }> {
+    const agent = await this.getAgentById(agentId);
+    if (!agent) return { allowed: false, reason: "not_found", consecutiveTurns: 0 };
+    if (agent.paused) return { allowed: false, reason: "paused", consecutiveTurns: 0 };
+
+    const membership = await this.getAgentChannelMembership(channelId, agentId);
+    if (!membership) return { allowed: false, reason: "not_member", consecutiveTurns: 0 };
+    if (!membership.canPost) {
+      return { allowed: false, reason: "no_post_permission", consecutiveTurns: 0 };
+    }
+    if (membership.visibility === "mention-only" && !options.isMentioned) {
+      return { allowed: false, reason: "mention_required", consecutiveTurns: 0 };
+    }
+
+    const consecutiveTurns = await this.getConsecutiveAgentTurns(
+      channelId,
+      options.threadRootId ?? null,
+    );
+    if (consecutiveTurns >= agent.maxConsecutiveTurns) {
+      return { allowed: false, reason: "max_turns_reached", consecutiveTurns };
+    }
+
+    return { allowed: true, consecutiveTurns };
+  }
+
+  async createAgentCredential(input: {
+    id?: string;
+    agentId: string;
+    kind?: "api_key" | "oauth_client";
+    name: string;
+    prefix: string;
+    secretHash: string;
+    scopes: TowerScope[];
+    expiresAt?: string | null;
+  }): Promise<AgentCredentialRecord> {
+    const id = input.id ?? createId("agk");
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO agent_credentials (
+          id, agent_id, kind, name, prefix, secret_hash, scopes_json, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        input.agentId,
+        input.kind ?? "api_key",
+        input.name,
+        input.prefix,
+        input.secretHash,
+        JSON.stringify(input.scopes),
+        input.expiresAt ?? null,
+        now,
+      )
+      .run();
+    const row = await this.#db
+      .prepare("SELECT * FROM agent_credentials WHERE id = ?")
+      .bind(id)
+      .first<RawAgentCredentialRow>();
+    if (!row) throw new Error("Failed to load created agent credential.");
+    return mapAgentCredential(row);
+  }
+}

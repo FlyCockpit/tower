@@ -1,0 +1,42 @@
+{
+  "name": "web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev --host 127.0.0.1 --port 4321",
+    "build": "astro build",
+    "check-types": "astro check",
+    "preview": "astro preview --host 127.0.0.1 --port 4321",
+    "preview:cf": "astro build && wrangler dev --port 8787",
+    "deploy": "astro build && wrangler deploy",
+    "test": "vitest run --passWithNoTests",
+    "astro": "astro"
+  },
+  "dependencies": {
+    "@astrojs/cloudflare": "^14.0.0",
+    "@astrojs/react": "^7.0.0",
+    "@tower/api": "workspace:*",
+    "@tower/contracts": "workspace:*",
+    "@tower/core": "workspace:*",
+    "@tower/db": "workspace:*",
+    "@tower/ui": "workspace:*",
+    "astro": "^7.0.0",
+    "lucide-react": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.10",
+    "@cloudflare/workers-types": "catalog:",
+    "@tailwindcss/vite": "^4.3.0",
+    "@tower/config": "workspace:*",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "tailwindcss": "^4.3.0",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "wrangler": "^4.100.0"
+  }
+}

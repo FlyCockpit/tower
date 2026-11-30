@@ -1,0 +1,48 @@
+{
+  "name": "Cockpit Tower",
+  "short_name": "Tower",
+  "description": "Self-hosted FlyCockpit workspace for humans and AI agents — Mail, Team Messaging, Calendar, Video Calls, and OIDC/SAML SSO on Cloudflare Workers.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Inbox",
+      "short_name": "Mail",
+      "url": "/#mail"
+    },
+    {
+      "name": "Messages",
+      "short_name": "Chat",
+      "url": "/#chat"
+    },
+    {
+      "name": "Video Calls",
+      "short_name": "Meetings",
+      "url": "/#meetings"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{
+  "extends": "@tower/config/tsconfig.base.json"
+}

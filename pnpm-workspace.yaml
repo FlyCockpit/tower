@@ -1,0 +1,30 @@
+packages:
+  - apps/*
+  - packages/*
+
+minimumReleaseAge: 10080
+minimumReleaseAgeStrict: true
+minimumReleaseAgeIgnoreMissingTime: false
+
+supportedArchitectures:
+  libc: [current]
+
+allowBuilds:
+  esbuild: true
+  lefthook: true
+  sharp: true
+  workerd: true
+
+catalog:
+  zod: ^4.6.0
+  typescript: ^6.0.0
+  "@cloudflare/workers-types": ^5.0.0
+  hono: ^4.13.16
+  react: ^19.2.0
+  react-dom: ^19.2.0
+  "@types/react": ^19.2.0
+  "@types/react-dom": ^19.2.0
+  lucide-react: ^1.0.0
+  "@fontsource-variable/inter": ^5.2.0
+  sileo: ^0.1.6
+  vitest: ^4.0.0

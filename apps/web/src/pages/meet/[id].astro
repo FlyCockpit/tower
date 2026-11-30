@@ -1,0 +1,16 @@
+---
+import GuestMeetingView from "../../islands/views/GuestMeetingView.tsx";
+import Layout from "../../layouts/Layout.astro";
+
+const meetingId = Astro.params.id ?? "";
+---
+
+<Layout title="Join Meeting — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="meet-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-background text-foreground"
+  >
+    <GuestMeetingView client:load meetingId={meetingId} />
+  </main>
+</Layout>

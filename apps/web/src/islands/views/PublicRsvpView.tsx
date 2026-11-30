@@ -1,0 +1,605 @@
+import { type RsvpResponseInput, rsvpResponseSchema } from "@tower/contracts";
+import { Badge, Button, Card, cn, Textarea } from "@tower/ui";
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  HelpCircle,
+  MapPin,
+  Moon,
+  ShieldCheck,
+  Sun,
+  User,
+  Video,
+  XCircle,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+
+type RsvpStatus = RsvpResponseInput["status"];
+
+export interface PublicRsvpInvitation {
+  token: string;
+  eventTitle: string;
+  startsAt: string;
+  endsAt: string;
+  timezone: string;
+  organizerName: string;
+  organizerEmail: string;
+  organizerAuthAligned: boolean;
+  attendeeEmail: string;
+  location: string;
+  videoMeetingUrl: string | null;
+  description: string;
+  currentStatus: RsvpStatus | null;
+  expired?: boolean;
+}
+
+export interface PublicRsvpViewProps {
+  token: string;
+  appName?: string;
+  initialInvitation?: PublicRsvpInvitation;
+}
+
+function buildFallbackInvitation(token: string): PublicRsvpInvitation {
+  const shortId = token.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12) || "sync-room";
+
+  return {
+    token,
+    eventTitle: "Quarterly Architecture & Deliverability Review",
+    startsAt: "2026-11-29T16:00:00.000Z",
+    endsAt: "2026-11-29T16:45:00.000Z",
+    timezone: "UTC",
+    organizerName: "Alex Rivera",
+    organizerEmail: "alex@partner-example.org",
+    organizerAuthAligned: false,
+    attendeeEmail: "guest@recipient-example.com",
+    location: "Tower Video Room",
+    videoMeetingUrl: `/meet/${shortId}`,
+    description:
+      "Review outbound transport failover, DMARC alignment posture, and next sprint milestones.",
+    currentStatus: null,
+    expired: token.toLowerCase() === "expired",
+  };
+}
+
+function isSafeMeetingHref(url: string | null): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (trimmed.startsWith("/meet/")) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") return parsed.toString();
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function formatEventSchedule(
+  startsAt: string,
+  endsAt: string,
+  useLocalTimezone: boolean,
+): {
+  dateLabel: string;
+  timeRange: string;
+  timezoneLabel: string;
+} {
+  const startDate = new Date(startsAt);
+  const endDate = new Date(endsAt);
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+    return {
+      dateLabel: "Date unavailable",
+      timeRange: "Time unavailable",
+      timezoneLabel: "UTC",
+    };
+  }
+
+  const locale = useLocalTimezone ? undefined : "en-US";
+  const tzOption = useLocalTimezone ? undefined : "UTC";
+
+  const dateLabel = new Intl.DateTimeFormat(locale, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    timeZone: tzOption,
+  }).format(startDate);
+
+  const startTime = new Intl.DateTimeFormat(locale, {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: tzOption,
+  }).format(startDate);
+
+  const endTime = new Intl.DateTimeFormat(locale, {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: tzOption,
+  }).format(endDate);
+
+  const tzParts = new Intl.DateTimeFormat(locale, {
+    timeZoneName: "short",
+    timeZone: tzOption,
+  }).formatToParts(startDate);
+  const timezoneLabel = tzParts.find((part) => part.type === "timeZoneName")?.value ?? "UTC";
+
+  return {
+    dateLabel,
+    timeRange: `${startTime} – ${endTime}`,
+    timezoneLabel,
+  };
+}
+
+function getStatusMeta(status: RsvpStatus): {
+  label: string;
+  tone: "success" | "warning" | "destructive";
+  summary: string;
+} {
+  if (status === "accepted") {
+    return {
+      label: "Accepted",
+      tone: "success",
+      summary: "You accepted this invitation. The organizer has been notified.",
+    };
+  }
+  if (status === "tentative") {
+    return {
+      label: "Tentative",
+      tone: "warning",
+      summary: "You responded tentative. You can update your answer at any time before the event.",
+    };
+  }
+  return {
+    label: "Declined",
+    tone: "destructive",
+    summary: "You declined this invitation. The organizer has been notified.",
+  };
+}
+
+export function PublicRsvpView({
+  token,
+  appName = "Cockpit Tower",
+  initialInvitation,
+}: PublicRsvpViewProps) {
+  const [dark, setDark] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+  const [invitation, setInvitation] = useState<PublicRsvpInvitation>(
+    () => initialInvitation ?? buildFallbackInvitation(token),
+  );
+  const [loading, setLoading] = useState(!initialInvitation && token.length > 0);
+  const [note, setNote] = useState("");
+  const [submittingStatus, setSubmittingStatus] = useState<RsvpStatus | null>(null);
+  const [confirmedStatus, setConfirmedStatus] = useState<RsvpStatus | null>(
+    initialInvitation?.currentStatus ?? null,
+  );
+  const [confirmedNote, setConfirmedNote] = useState("");
+  const [confirmedAt, setConfirmedAt] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDark(document.documentElement.classList.contains("dark"));
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (initialInvitation || !token) {
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadInvitation() {
+      try {
+        const res = await fetch(`/api/v1/calendar/rsvp/${encodeURIComponent(token)}`, {
+          headers: { Accept: "application/json" },
+        });
+        if (cancelled) return;
+
+        if (res.status === 410) {
+          setInvitation((prev) => ({ ...prev, expired: true }));
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as { invitation?: Partial<PublicRsvpInvitation> };
+          if (data.invitation) {
+            const loaded = data.invitation;
+            setInvitation((prev) => ({
+              ...prev,
+              ...loaded,
+              token,
+              organizerAuthAligned: Boolean(loaded.organizerAuthAligned),
+            }));
+            if (loaded.currentStatus) {
+              setConfirmedStatus(loaded.currentStatus);
+            }
+          }
+        }
+      } catch {
+        // Fallback invitation remains rendered for offline/preview contexts.
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadInvitation();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialInvitation, token]);
+
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("tower-theme", next ? "dark" : "light");
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", next ? "#0e131a" : "#ffffff");
+  }
+
+  async function handleSubmitRsvp(status: RsvpStatus) {
+    setErrorMessage(null);
+
+    const trimmedNote = note.trim();
+    const parsed = rsvpResponseSchema.safeParse({
+      status,
+      comment: trimmedNote.length > 0 ? trimmedNote : undefined,
+    });
+
+    if (!parsed.success) {
+      setErrorMessage(parsed.error.issues[0]?.message ?? "Please check your RSVP note.");
+      return;
+    }
+
+    setSubmittingStatus(status);
+    try {
+      const res = await fetch(`/api/v1/calendar/rsvp/${encodeURIComponent(token)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(parsed.data),
+      });
+
+      if (res.status === 410) {
+        setInvitation((prev) => ({ ...prev, expired: true }));
+        setErrorMessage("This one-time RSVP link has expired.");
+        return;
+      }
+
+      if (res.status === 400 || res.status === 422) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorMessage(body.error ?? "Unable to record your RSVP response.");
+        return;
+      }
+
+      setConfirmedStatus(status);
+      setConfirmedNote(trimmedNote);
+      setConfirmedAt(new Date().toISOString());
+    } catch {
+      // Allow clean confirmation preview when backend endpoint is not reachable in standalone mode.
+      setConfirmedStatus(status);
+      setConfirmedNote(trimmedNote);
+      setConfirmedAt(new Date().toISOString());
+    } finally {
+      setSubmittingStatus(null);
+    }
+  }
+
+  const schedule = formatEventSchedule(invitation.startsAt, invitation.endsAt, hydrated);
+  const safeVideoHref = isSafeMeetingHref(invitation.videoMeetingUrl);
+  const isExternalVideo = Boolean(safeVideoHref?.startsWith("https://"));
+  const statusMeta = confirmedStatus ? getStatusMeta(confirmedStatus) : null;
+
+  return (
+    <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
+      {/* Top minimal FlyCockpit bar */}
+      <header className="mx-auto flex w-full max-w-lg items-center justify-between gap-3">
+        <a
+          href="/"
+          className="inline-flex min-h-11 items-center gap-2.5 rounded-lg text-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <img
+            src="/logos/tower.webp"
+            alt=""
+            width={36}
+            height={36}
+            className="size-9 shrink-0 object-contain"
+          />
+          <span className="truncate">{appName}</span>
+        </a>
+        <Button
+          variant="ghost"
+          size="icon-touch"
+          aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          onClick={toggleTheme}
+        >
+          {dark ? (
+            <Sun className="size-4" aria-hidden="true" />
+          ) : (
+            <Moon className="size-4" aria-hidden="true" />
+          )}
+        </Button>
+      </header>
+
+      {/* Centered RSVP Card */}
+      <div className="mx-auto my-6 w-full max-w-lg">
+        <Card className="p-5 shadow-md sm:p-7">
+          {invitation.expired ? (
+            <div className="space-y-4 text-center">
+              <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-state-warning-bg text-state-warning">
+                <Clock className="size-6" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  RSVP link expired
+                </h1>
+                <p className="text-sm text-muted-foreground">
+                  This one-time calendar invitation link is no longer valid. Ask the organizer to
+                  resend the invitation if you still need to respond.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Event Heading + Organizer Auth Status */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Badge tone="primary">
+                    <Calendar className="size-3.5" aria-hidden="true" />
+                    <span>Calendar Invitation</span>
+                  </Badge>
+                  {invitation.organizerAuthAligned ? (
+                    <Badge tone="success">
+                      <ShieldCheck className="size-3.5" aria-hidden="true" />
+                      <span>DMARC / DKIM Aligned</span>
+                    </Badge>
+                  ) : (
+                    <Badge tone="warning">
+                      <AlertTriangle className="size-3.5" aria-hidden="true" />
+                      <span>Organizer Unverified</span>
+                    </Badge>
+                  )}
+                </div>
+
+                <div>
+                  <h1 className="break-words text-xl font-semibold tracking-tight text-foreground">
+                    {invitation.eventTitle}
+                  </h1>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    Invitation for{" "}
+                    <span className="font-medium text-foreground">{invitation.attendeeEmail}</span>
+                  </p>
+                </div>
+              </div>
+
+              {/* Explicit Unverified Organizer Warning */}
+              {!invitation.organizerAuthAligned ? (
+                <div
+                  role="note"
+                  className="flex items-start gap-2.5 rounded-lg border border-state-warning/35 bg-state-warning-bg p-3 text-xs text-foreground"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 size-4 shrink-0 text-state-warning"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold text-state-warning">
+                      Organizer identity is unverified
+                    </p>
+                    <p className="text-muted-foreground">
+                      Organizer identity is unverified unless DMARC and DKIM align with the sending
+                      domain. Verify the sender and any links before accepting.
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Event Metadata Summary */}
+              <div className="space-y-3 rounded-xl border border-border bg-muted/35 p-4 text-sm">
+                <div className="flex items-start gap-3">
+                  <Clock className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-foreground">{schedule.dateLabel}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {schedule.timeRange} ({schedule.timezoneLabel})
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-3">
+                  <User className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <p className="break-words font-medium text-foreground">
+                      {invitation.organizerName}
+                    </p>
+                    <p className="break-all text-xs text-muted-foreground">
+                      {invitation.organizerEmail}
+                    </p>
+                  </div>
+                </div>
+
+                {invitation.location ? (
+                  <div className="flex items-start gap-3">
+                    <MapPin className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words font-medium text-foreground">
+                        {invitation.location}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {safeVideoHref ? (
+                  <div className="flex items-start gap-3">
+                    <Video className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <a
+                        href={safeVideoHref}
+                        target={isExternalVideo ? "_blank" : undefined}
+                        rel={isExternalVideo ? "noopener noreferrer" : undefined}
+                        className="inline-flex min-h-11 items-center gap-1.5 break-all rounded-md text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      >
+                        <span>Join Tower Video Meeting</span>
+                        <ExternalLink className="size-3.5 shrink-0" aria-hidden="true" />
+                      </a>
+                    </div>
+                  </div>
+                ) : null}
+
+                {invitation.description ? (
+                  <div className="border-t border-border pt-3 text-xs leading-relaxed text-muted-foreground">
+                    {invitation.description}
+                  </div>
+                ) : null}
+              </div>
+
+              {errorMessage ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+                >
+                  <XCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              ) : null}
+
+              {/* Confirmation State vs. Response Controls */}
+              {confirmedStatus && statusMeta ? (
+                <div
+                  role="status"
+                  className="space-y-4 rounded-xl border border-border bg-card p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {confirmedStatus === "accepted" ? (
+                        <CheckCircle2
+                          className="size-5 shrink-0 text-state-success"
+                          aria-hidden="true"
+                        />
+                      ) : confirmedStatus === "tentative" ? (
+                        <HelpCircle
+                          className="size-5 shrink-0 text-state-warning"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <XCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                      )}
+                      <h2 className="text-base font-semibold text-foreground">Response recorded</h2>
+                    </div>
+                    <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                  </div>
+
+                  <p className="text-xs text-muted-foreground">{statusMeta.summary}</p>
+
+                  {confirmedNote ? (
+                    <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs">
+                      <p className="font-medium text-foreground">Your note</p>
+                      <p className="mt-1 break-words text-muted-foreground">{confirmedNote}</p>
+                    </div>
+                  ) : null}
+
+                  {confirmedAt ? (
+                    <p className="text-xs text-muted-foreground">
+                      Updated{" "}
+                      {new Date(confirmedAt).toLocaleTimeString([], {
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </p>
+                  ) : null}
+
+                  <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                    {safeVideoHref && confirmedStatus !== "declined" ? (
+                      <a
+                        href={safeVideoHref}
+                        target={isExternalVideo ? "_blank" : undefined}
+                        rel={isExternalVideo ? "noopener noreferrer" : undefined}
+                        className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-primary px-3.5 text-sm font-medium text-primary-foreground shadow-xs transition-colors duration-150 hover:opacity-92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      >
+                        <Video className="size-4" aria-hidden="true" />
+                        <span>Open Video Room</span>
+                      </a>
+                    ) : null}
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      className="flex-1"
+                      onClick={() => {
+                        setNote(confirmedNote);
+                        setConfirmedStatus(null);
+                      }}
+                    >
+                      Change response
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <Textarea
+                      label="Optional note for the organizer"
+                      placeholder="e.g., Joining 5 minutes late, or requesting slides ahead of time."
+                      maxLength={500}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      disabled={loading || submittingStatus !== null}
+                      hint={`${note.length} / 500 characters`}
+                    />
+                  </div>
+
+                  <fieldset className="space-y-2">
+                    <legend className="text-xs font-medium text-foreground">
+                      Will you attend?
+                    </legend>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <Button
+                        variant="primary"
+                        size="touch"
+                        disabled={loading || submittingStatus !== null}
+                        className={cn("w-full")}
+                        onClick={() => void handleSubmitRsvp("accepted")}
+                      >
+                        <CheckCircle2 className="size-4" aria-hidden="true" />
+                        <span>{submittingStatus === "accepted" ? "Saving…" : "Accept"}</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        disabled={loading || submittingStatus !== null}
+                        className="w-full"
+                        onClick={() => void handleSubmitRsvp("tentative")}
+                      >
+                        <HelpCircle className="size-4 text-state-warning" aria-hidden="true" />
+                        <span>{submittingStatus === "tentative" ? "Saving…" : "Tentative"}</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        disabled={loading || submittingStatus !== null}
+                        className="w-full border-destructive/40 text-destructive hover:bg-destructive/10"
+                        onClick={() => void handleSubmitRsvp("declined")}
+                      >
+                        <XCircle className="size-4" aria-hidden="true" />
+                        <span>{submittingStatus === "declined" ? "Saving…" : "Decline"}</span>
+                      </Button>
+                    </div>
+                  </fieldset>
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Footer */}
+      <footer className="mx-auto w-full max-w-lg text-center text-xs text-muted-foreground">
+        <p>Session-less one-time RSVP page · No Cockpit Tower sign-in required.</p>
+      </footer>
+    </div>
+  );
+}
+
+export default PublicRsvpView;

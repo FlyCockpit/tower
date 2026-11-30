@@ -1,0 +1,16 @@
+---
+export const prerender = true;
+
+import AuthSecurityView from "../islands/views/AuthSecurityView.tsx";
+import Layout from "../layouts/Layout.astro";
+---
+
+<Layout title="Sign In — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="auth-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-background text-foreground"
+  >
+    <AuthSecurityView client:load />
+  </main>
+</Layout>
