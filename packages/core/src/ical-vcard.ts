@@ -8,6 +8,8 @@
 // Shared RFC 5545 / RFC 6350 Content-Line Helpers
 // ============================================================================
 
+const utf8Encoder = new TextEncoder();
+
 function unfoldContentLines(raw: string): string[] {
   const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const rawLines = normalized.split("\n");
@@ -22,14 +24,32 @@ function unfoldContentLines(raw: string): string[] {
   return unfolded;
 }
 
-function foldContentLine(line: string, maxLen = 75): string {
-  if (line.length <= maxLen) return line;
+/**
+ * Folds an RFC 5545 / RFC 6350 content line to at most `maxOctets` (default 75) UTF-8 octets
+ * per physical line, never splitting multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
+ */
+function foldContentLine(line: string, maxOctets = 75): string {
+  if (utf8Encoder.encode(line).byteLength <= maxOctets) return line;
   const parts: string[] = [];
-  let offset = 0;
-  while (offset < line.length) {
-    const limit = offset === 0 ? maxLen : maxLen - 1;
-    parts.push(line.slice(offset, offset + limit));
-    offset += limit;
+  let current = "";
+  let currentBytes = 0;
+  let limit = maxOctets;
+
+  for (const ch of line) {
+    const chBytes = utf8Encoder.encode(ch).byteLength;
+    if (currentBytes > 0 && currentBytes + chBytes > limit) {
+      parts.push(current);
+      current = ch;
+      currentBytes = chBytes;
+      // Continuation lines begin with a single-octet SP (" ").
+      limit = Math.max(1, maxOctets - 1);
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current.length > 0) {
+    parts.push(current);
   }
   return parts.join("\r\n ");
 }
@@ -40,6 +60,13 @@ interface ParsedContentLine {
   params: Record<string, string[]>;
   rawParams: string;
   value: string;
+}
+
+function unquoteParamValue(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2
+    ? trimmed.slice(1, -1)
+    : trimmed;
 }
 
 function parseContentLine(line: string): ParsedContentLine | null {
@@ -88,12 +115,24 @@ function parseContentLine(line: string): ParsedContentLine | null {
   for (let i = 1; i < segments.length; i++) {
     const seg = segments[i] ?? "";
     const eq = seg.indexOf("=");
-    if (eq <= 0) continue;
+    if (eq === 0) continue;
+    if (eq < 0) {
+      // Preserve valueless vCard 2.1/3.0 TYPE shorthand parameters (e.g. EMAIL;INTERNET;WORK, TEL;CELL;VOICE;PREF).
+      const tokens = seg
+        .split(",")
+        .map((v) => unquoteParamValue(v))
+        .filter((v) => v.length > 0);
+      if (tokens.length > 0) {
+        params.TYPE = [...(params.TYPE ?? []), ...tokens];
+      }
+      continue;
+    }
     const pName = seg.slice(0, eq).trim().toUpperCase();
     const rawVal = seg.slice(eq + 1).trim();
     const vals = rawVal
       .split(",")
-      .map((v) => (v.startsWith('"') && v.endsWith('"') && v.length >= 2 ? v.slice(1, -1) : v));
+      .map((v) => unquoteParamValue(v))
+      .filter((v) => v.length > 0);
     params[pName] = [...(params[pName] ?? []), ...vals];
   }
 
@@ -107,6 +146,14 @@ function escapeIcalText(value: string): string {
     .replace(/\r\n/g, "\\n")
     .replace(/\n/g, "\\n")
     .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,");
+}
+
+function escapeVcardStructuredOrg(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/\r\n/g, "\\n")
+    .replace(/\n/g, "\\n")
     .replace(/,/g, "\\,");
 }
 
@@ -152,6 +199,7 @@ export interface IcalRrule {
   byday?: IcalByDaySpec[];
   bymonthday?: number[];
   bymonth?: number[];
+  wkst?: IcalWeekday;
 }
 
 export interface IcalEvent {
@@ -173,6 +221,7 @@ export interface IcalEvent {
   rrule?: IcalRrule;
   exdates?: string[];
   recurrenceId?: string;
+  alarms?: Array<Record<string, string>>;
 }
 
 export interface ParsedIcalendar {
@@ -182,7 +231,145 @@ export interface ParsedIcalendar {
   events: IcalEvent[];
 }
 
-function parseIcalDateTime(raw: string): { iso: string; allDay: boolean } {
+const tzFormatterCache = new Map<string, Intl.DateTimeFormat | null>();
+
+function getTimeZoneFormatter(tzid: string): Intl.DateTimeFormat | null {
+  const key = tzid.trim();
+  if (!key) return null;
+  const cached = tzFormatterCache.get(key);
+  if (cached !== undefined) return cached;
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: key,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    if (tzFormatterCache.size >= 128) {
+      tzFormatterCache.clear();
+    }
+    tzFormatterCache.set(key, formatter);
+    return formatter;
+  } catch {
+    if (tzFormatterCache.size >= 128) {
+      tzFormatterCache.clear();
+    }
+    tzFormatterCache.set(key, null);
+    return null;
+  }
+}
+
+function getZonedDateParts(
+  epochMs: number,
+  formatter: Intl.DateTimeFormat,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts = formatter.formatToParts(new Date(epochMs));
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    switch (part.type) {
+      case "year":
+        year = Number.parseInt(part.value, 10);
+        break;
+      case "month":
+        month = Number.parseInt(part.value, 10);
+        break;
+      case "day":
+        day = Number.parseInt(part.value, 10);
+        break;
+      case "hour": {
+        const parsedHour = Number.parseInt(part.value, 10);
+        hour = parsedHour === 24 ? 0 : parsedHour;
+        break;
+      }
+      case "minute":
+        minute = Number.parseInt(part.value, 10);
+        break;
+      case "second":
+        second = Number.parseInt(part.value, 10);
+        break;
+    }
+  }
+  return { year, month, day, hour, minute, second };
+}
+
+function zonedWallClockToUtcIso(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  tzid: string,
+): string | null {
+  const formatter = getTimeZoneFormatter(tzid);
+  if (!formatter) return null;
+  const targetWallAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  let guess = targetWallAsUtc;
+  for (let i = 0; i < 2; i++) {
+    const observed = getZonedDateParts(guess, formatter);
+    const observedWallAsUtc = Date.UTC(
+      observed.year,
+      observed.month - 1,
+      observed.day,
+      observed.hour,
+      observed.minute,
+      observed.second,
+    );
+    const diff = targetWallAsUtc - observedWallAsUtc;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return new Date(guess).toISOString();
+}
+
+function formatIcalDateTimeInTz(iso: string, tzid: string): string | null {
+  const cleanTzid = tzid.trim();
+  if (!cleanTzid || cleanTzid.toUpperCase() === "UTC") return null;
+  const formatter = getTimeZoneFormatter(cleanTzid);
+  if (!formatter) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error(`Invalid ISO date for iCalendar formatting: "${iso}"`);
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const p = getZonedDateParts(d.getTime(), formatter);
+  return `${String(p.year).padStart(4, "0")}${pad(p.month)}${pad(p.day)}T${pad(p.hour)}${pad(p.minute)}${pad(p.second)}`;
+}
+
+function parseIcalDurationMs(raw: string): number | null {
+  const clean = raw.trim().toUpperCase();
+  const match = /^([+-])?P(?:(\d+)W|(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?)$/.exec(
+    clean,
+  );
+  if (!match) return null;
+  const hasAnyUnit =
+    match[2] !== undefined ||
+    match[3] !== undefined ||
+    match[4] !== undefined ||
+    match[5] !== undefined ||
+    match[6] !== undefined;
+  if (!hasAnyUnit) return null;
+
+  const sign = match[1] === "-" ? -1 : 1;
+  const weeks = match[2] ? Number.parseInt(match[2], 10) : 0;
+  const days = match[3] ? Number.parseInt(match[3], 10) : 0;
+  const hours = match[4] ? Number.parseInt(match[4], 10) : 0;
+  const minutes = match[5] ? Number.parseInt(match[5], 10) : 0;
+  const seconds = match[6] ? Number.parseInt(match[6], 10) : 0;
+  const totalSeconds = (weeks * 7 + days) * 86_400 + hours * 3_600 + minutes * 60 + seconds;
+  return sign * totalSeconds * 1000;
+}
+
+function parseIcalDateTime(raw: string, tzid?: string): { iso: string; allDay: boolean } {
   const clean = raw.trim();
   const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(clean);
   if (dateOnly) {
@@ -193,6 +380,22 @@ function parseIcalDateTime(raw: string): { iso: string; allDay: boolean } {
   }
   const dateTime = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/.exec(clean);
   if (dateTime) {
+    const isUtc = dateTime[7] === "Z";
+    const trimmedTzid = tzid?.trim();
+    if (!isUtc && trimmedTzid && trimmedTzid.toUpperCase() !== "UTC") {
+      const converted = zonedWallClockToUtcIso(
+        Number.parseInt(dateTime[1] ?? "1970", 10),
+        Number.parseInt(dateTime[2] ?? "1", 10),
+        Number.parseInt(dateTime[3] ?? "1", 10),
+        Number.parseInt(dateTime[4] ?? "0", 10),
+        Number.parseInt(dateTime[5] ?? "0", 10),
+        Number.parseInt(dateTime[6] ?? "0", 10),
+        trimmedTzid,
+      );
+      if (converted) {
+        return { iso: converted, allDay: false };
+      }
+    }
     return {
       iso: `${dateTime[1]}-${dateTime[2]}-${dateTime[3]}T${dateTime[4]}:${dateTime[5]}:${dateTime[6]}.000Z`,
       allDay: false,
@@ -231,6 +434,7 @@ interface ParsedByDaySpec {
 }
 
 const BYDAY_REGEX = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/;
+const VALID_WEEKDAY_SET = new Set<IcalWeekday>(["SU", "MO", "TU", "WE", "TH", "FR", "SA"]);
 
 function parseByDaySpec(raw: string): ParsedByDaySpec | null {
   const match = BYDAY_REGEX.exec(raw.trim().toUpperCase());
@@ -247,9 +451,14 @@ function parseByDaySpec(raw: string): ParsedByDaySpec | null {
   return { ord, weekday, canonical };
 }
 
-function parseRrule(value: string): IcalRrule | undefined {
+/**
+ * Parses an RFC 5545 `RRULE` value (with optional leading `RRULE:` prefix) into a canonical `IcalRrule`.
+ */
+export function parseRrule(value: string | null | undefined): IcalRrule | undefined {
+  if (!value?.trim()) return undefined;
+  const cleaned = value.trim().replace(/^RRULE:/i, "");
   const map: Record<string, string> = {};
-  for (const part of value.split(";")) {
+  for (const part of cleaned.split(";")) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     map[part.slice(0, eq).trim().toUpperCase()] = part
@@ -275,7 +484,16 @@ function parseRrule(value: string): IcalRrule | undefined {
     }
   }
   if (map.UNTIL) {
-    rrule.until = parseIcalDateTime(map.UNTIL).iso;
+    try {
+      const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(map.UNTIL);
+      if (dateOnly) {
+        rrule.until = `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T23:59:59.000Z`;
+      } else {
+        rrule.until = parseIcalDateTime(map.UNTIL).iso;
+      }
+    } catch {
+      // Ignore malformed UNTIL rather than throwing on invalid client rules
+    }
   }
   if (map.BYDAY) {
     const days = map.BYDAY.split(",")
@@ -295,10 +513,16 @@ function parseRrule(value: string): IcalRrule | undefined {
       .filter((n) => Number.isInteger(n) && n >= 1 && n <= 12);
     if (months.length > 0) rrule.bymonth = months;
   }
+  if (map.WKST && VALID_WEEKDAY_SET.has(map.WKST as IcalWeekday)) {
+    rrule.wkst = map.WKST as IcalWeekday;
+  }
   return rrule;
 }
 
-function formatRrule(rrule: IcalRrule): string {
+/**
+ * Formats an `IcalRrule` into a canonical RFC 5545 `RRULE` property value (without the `RRULE:` prefix).
+ */
+export function formatRrule(rrule: IcalRrule): string {
   const parts = [`FREQ=${rrule.freq}`];
   if (rrule.interval && rrule.interval > 1) parts.push(`INTERVAL=${rrule.interval}`);
   if (rrule.count !== undefined) parts.push(`COUNT=${rrule.count}`);
@@ -309,6 +533,9 @@ function formatRrule(rrule: IcalRrule): string {
   if (rrule.byday && rrule.byday.length > 0) parts.push(`BYDAY=${rrule.byday.join(",")}`);
   if (rrule.bymonthday && rrule.bymonthday.length > 0) {
     parts.push(`BYMONTHDAY=${rrule.bymonthday.join(",")}`);
+  }
+  if (rrule.wkst && VALID_WEEKDAY_SET.has(rrule.wkst)) {
+    parts.push(`WKST=${rrule.wkst}`);
   }
   return parts.join(";");
 }
@@ -324,45 +551,91 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
   const events: IcalEvent[] = [];
 
   let inEvent = false;
+  let inValarm = false;
+  let nestedComponentDepth = 0;
+  let currentAlarm: Record<string, string> | null = null;
   let current: Partial<IcalEvent> & {
     attendees: IcalAttendee[];
     exdates: string[];
-  } = { attendees: [], exdates: [] };
+    alarms: Array<Record<string, string>>;
+    durationMs?: number;
+  } = { attendees: [], exdates: [], alarms: [] };
 
   for (const rawLine of lines) {
     const parsed = parseContentLine(rawLine);
     if (!parsed) continue;
 
-    if (parsed.name === "BEGIN" && parsed.value.trim().toUpperCase() === "VEVENT") {
-      inEvent = true;
-      current = { attendees: [], exdates: [] };
+    if (parsed.name === "BEGIN") {
+      const component = parsed.value.trim().toUpperCase();
+      if (!inEvent && component === "VEVENT") {
+        inEvent = true;
+        inValarm = false;
+        nestedComponentDepth = 0;
+        currentAlarm = null;
+        current = { attendees: [], exdates: [], alarms: [] };
+        continue;
+      }
+      if (inEvent) {
+        if (nestedComponentDepth === 0 && component === "VALARM") {
+          inValarm = true;
+          currentAlarm = {};
+        }
+        nestedComponentDepth += 1;
+        continue;
+      }
       continue;
     }
 
-    if (parsed.name === "END" && parsed.value.trim().toUpperCase() === "VEVENT") {
-      if (inEvent && current.uid && current.dtstart) {
-        events.push({
-          uid: current.uid,
-          summary: current.summary ?? "",
-          ...(current.description !== undefined ? { description: current.description } : {}),
-          ...(current.location !== undefined ? { location: current.location } : {}),
-          dtstart: current.dtstart,
-          dtend: current.dtend ?? current.dtstart,
-          ...(current.dtstartTzid ? { dtstartTzid: current.dtstartTzid } : {}),
-          ...(current.dtendTzid ? { dtendTzid: current.dtendTzid } : {}),
-          ...(current.tzid ? { tzid: current.tzid } : {}),
-          ...(current.dtstamp ? { dtstamp: current.dtstamp } : {}),
-          ...(current.allDay ? { allDay: true } : {}),
-          ...(current.sequence !== undefined ? { sequence: current.sequence } : {}),
-          ...(current.status ? { status: current.status } : {}),
-          ...(current.organizer ? { organizer: current.organizer } : {}),
-          ...(current.attendees.length > 0 ? { attendees: current.attendees } : {}),
-          ...(current.rrule ? { rrule: current.rrule } : {}),
-          ...(current.exdates.length > 0 ? { exdates: current.exdates } : {}),
-          ...(current.recurrenceId ? { recurrenceId: current.recurrenceId } : {}),
-        });
+    if (parsed.name === "END") {
+      const component = parsed.value.trim().toUpperCase();
+      if (inEvent && nestedComponentDepth > 0) {
+        if (nestedComponentDepth === 1 && inValarm && component === "VALARM") {
+          if (currentAlarm && Object.keys(currentAlarm).length > 0) {
+            current.alarms.push(currentAlarm);
+          }
+          inValarm = false;
+          currentAlarm = null;
+        }
+        nestedComponentDepth -= 1;
+        continue;
       }
-      inEvent = false;
+      if (inEvent && component === "VEVENT") {
+        if (current.uid && current.dtstart) {
+          let resolvedDtend = current.dtend;
+          if (!resolvedDtend && current.durationMs !== undefined) {
+            const startMs = Date.parse(current.dtstart);
+            if (!Number.isNaN(startMs)) {
+              resolvedDtend = new Date(startMs + current.durationMs).toISOString();
+            }
+          }
+          events.push({
+            uid: current.uid,
+            summary: current.summary ?? "",
+            ...(current.description !== undefined ? { description: current.description } : {}),
+            ...(current.location !== undefined ? { location: current.location } : {}),
+            dtstart: current.dtstart,
+            dtend: resolvedDtend ?? current.dtstart,
+            ...(current.dtstartTzid ? { dtstartTzid: current.dtstartTzid } : {}),
+            ...(current.dtendTzid ? { dtendTzid: current.dtendTzid } : {}),
+            ...(current.tzid ? { tzid: current.tzid } : {}),
+            ...(current.dtstamp ? { dtstamp: current.dtstamp } : {}),
+            ...(current.allDay ? { allDay: true } : {}),
+            ...(current.sequence !== undefined ? { sequence: current.sequence } : {}),
+            ...(current.status ? { status: current.status } : {}),
+            ...(current.organizer ? { organizer: current.organizer } : {}),
+            ...(current.attendees.length > 0 ? { attendees: current.attendees } : {}),
+            ...(current.rrule ? { rrule: current.rrule } : {}),
+            ...(current.exdates.length > 0 ? { exdates: current.exdates } : {}),
+            ...(current.recurrenceId ? { recurrenceId: current.recurrenceId } : {}),
+            ...(current.alarms.length > 0 ? { alarms: current.alarms } : {}),
+          });
+        }
+        inEvent = false;
+        inValarm = false;
+        nestedComponentDepth = 0;
+        currentAlarm = null;
+        continue;
+      }
       continue;
     }
 
@@ -374,6 +647,13 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
         if (m === "PUBLISH" || m === "REQUEST" || m === "REPLY" || m === "CANCEL") {
           method = m;
         }
+      }
+      continue;
+    }
+
+    if (nestedComponentDepth > 0) {
+      if (inValarm && nestedComponentDepth === 1 && currentAlarm) {
+        currentAlarm[parsed.name] = unescapeIcalText(parsed.value);
       }
       continue;
     }
@@ -392,9 +672,9 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
         current.location = unescapeIcalText(parsed.value);
         break;
       case "DTSTART": {
-        const dt = parseIcalDateTime(parsed.value);
-        current.dtstart = dt.iso;
         const tzid = parsed.params.TZID?.[0]?.trim();
+        const dt = parseIcalDateTime(parsed.value, tzid);
+        current.dtstart = dt.iso;
         if (tzid) {
           current.dtstartTzid = tzid;
           current.tzid = tzid;
@@ -405,12 +685,19 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
         break;
       }
       case "DTEND": {
-        const dt = parseIcalDateTime(parsed.value);
-        current.dtend = dt.iso;
         const tzid = parsed.params.TZID?.[0]?.trim();
+        const dt = parseIcalDateTime(parsed.value, tzid);
+        current.dtend = dt.iso;
         if (tzid) {
           current.dtendTzid = tzid;
           if (!current.tzid) current.tzid = tzid;
+        }
+        break;
+      }
+      case "DURATION": {
+        const durMs = parseIcalDurationMs(parsed.value);
+        if (durMs !== null && durMs >= 0) {
+          current.durationMs = durMs;
         }
         break;
       }
@@ -457,14 +744,17 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
         break;
       }
       case "EXDATE": {
+        const exTzid = parsed.params.TZID?.[0]?.trim();
         for (const item of parsed.value.split(",")) {
-          if (item.trim()) current.exdates.push(parseIcalDateTime(item).iso);
+          if (item.trim()) current.exdates.push(parseIcalDateTime(item, exTzid).iso);
         }
         break;
       }
-      case "RECURRENCE-ID":
-        current.recurrenceId = parseIcalDateTime(parsed.value).iso;
+      case "RECURRENCE-ID": {
+        const recTzid = parsed.params.TZID?.[0]?.trim();
+        current.recurrenceId = parseIcalDateTime(parsed.value, recTzid).iso;
         break;
+      }
     }
   }
 
@@ -506,17 +796,15 @@ export function generateIcalendar(input: GenerateIcalendarInput): string {
     } else {
       const startTzid = ev.dtstartTzid ?? ev.tzid;
       const endTzid = ev.dtendTzid ?? ev.tzid;
-      if (startTzid) {
-        lines.push(
-          `DTSTART;TZID=${quoteParam(startTzid)}:${formatIcalDateTime(ev.dtstart, false, true)}`,
-        );
+      const startLocal = startTzid ? formatIcalDateTimeInTz(ev.dtstart, startTzid) : null;
+      if (startTzid && startLocal) {
+        lines.push(`DTSTART;TZID=${quoteParam(startTzid)}:${startLocal}`);
       } else {
         lines.push(`DTSTART:${formatIcalDateTime(ev.dtstart, false)}`);
       }
-      if (endTzid) {
-        lines.push(
-          `DTEND;TZID=${quoteParam(endTzid)}:${formatIcalDateTime(ev.dtend, false, true)}`,
-        );
+      const endLocal = endTzid ? formatIcalDateTimeInTz(ev.dtend, endTzid) : null;
+      if (endTzid && endLocal) {
+        lines.push(`DTEND;TZID=${quoteParam(endTzid)}:${endLocal}`);
       } else {
         lines.push(`DTEND:${formatIcalDateTime(ev.dtend, false)}`);
       }
@@ -560,6 +848,84 @@ export function generateIcalendar(input: GenerateIcalendarInput): string {
     lines.push("END:VEVENT");
   }
 
+  lines.push("END:VCALENDAR");
+  return `${lines.map((l) => foldContentLine(l)).join("\r\n")}\r\n`;
+}
+
+export interface VfreebusySlot {
+  start: string;
+  end: string;
+  fbtype?: "BUSY" | "BUSY-UNAVAILABLE" | "BUSY-TENTATIVE" | "FREE";
+}
+
+export interface GenerateVfreebusyInput {
+  dtstart: string;
+  dtend: string;
+  dtstamp?: string;
+  uid?: string;
+  prodId?: string;
+  organizer?: { email: string; name?: string } | string;
+  attendee?: { email: string; name?: string } | string;
+  busySlots: VfreebusySlot[];
+}
+
+/**
+ * Generates a folded RFC 4791 / RFC 5545 `VFREEBUSY` `VCALENDAR` payload with `\r\n` line endings.
+ */
+export function generateVfreebusyIcalendar(input: GenerateVfreebusyInput): string {
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    `PRODID:${input.prodId ?? "-//FlyCockpit//Tower//EN"}`,
+    "BEGIN:VFREEBUSY",
+  ];
+  if (input.uid) {
+    lines.push(`UID:${input.uid}`);
+  }
+  lines.push(`DTSTAMP:${formatIcalDateTime(input.dtstamp ?? new Date().toISOString(), false)}`);
+  lines.push(`DTSTART:${formatIcalDateTime(input.dtstart, false)}`);
+  lines.push(`DTEND:${formatIcalDateTime(input.dtend, false)}`);
+
+  if (input.organizer) {
+    if (typeof input.organizer === "string") {
+      lines.push(`ORGANIZER:mailto:${stripMailto(input.organizer)}`);
+    } else {
+      const cn = input.organizer.name ? `;CN=${quoteParam(input.organizer.name)}` : "";
+      lines.push(`ORGANIZER${cn}:mailto:${stripMailto(input.organizer.email)}`);
+    }
+  }
+  if (input.attendee) {
+    if (typeof input.attendee === "string") {
+      lines.push(`ATTENDEE:mailto:${stripMailto(input.attendee)}`);
+    } else {
+      const cn = input.attendee.name ? `;CN=${quoteParam(input.attendee.name)}` : "";
+      lines.push(`ATTENDEE${cn}:mailto:${stripMailto(input.attendee.email)}`);
+    }
+  }
+
+  const normalizedSlots = input.busySlots
+    .map((slot) => {
+      const startMs = Date.parse(slot.start);
+      const endMs = Date.parse(slot.end);
+      if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return null;
+      return {
+        startMs,
+        endMs,
+        startIso: new Date(startMs).toISOString(),
+        endIso: new Date(endMs).toISOString(),
+        fbtype: slot.fbtype ?? "BUSY",
+      };
+    })
+    .filter((slot): slot is NonNullable<typeof slot> => slot !== null)
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  for (const slot of normalizedSlots) {
+    lines.push(
+      `FREEBUSY;FBTYPE=${slot.fbtype}:${formatIcalDateTime(slot.startIso, false)}/${formatIcalDateTime(slot.endIso, false)}`,
+    );
+  }
+
+  lines.push("END:VFREEBUSY");
   lines.push("END:VCALENDAR");
   return `${lines.map((l) => foldContentLine(l)).join("\r\n")}\r\n`;
 }
@@ -794,18 +1160,22 @@ export function expandRruleOccurrences(
   }
 
   if (rule.freq === "WEEKLY") {
-    const targetDays =
+    const wkstIdx = rule.wkst ? WEEKDAY_INDEX[rule.wkst] : WEEKDAY_INDEX.MO;
+    const rawTargetDays =
       parsedByDay.length > 0
-        ? Array.from(new Set(parsedByDay.map((d) => WEEKDAY_INDEX[d.weekday]))).sort(
-            (a, b) => a - b,
-          )
+        ? Array.from(new Set(parsedByDay.map((d) => WEEKDAY_INDEX[d.weekday])))
         : [baseDate.getUTCDay()];
+    // Order target weekdays relative to WKST so occurrences within each week stay strictly chronological.
+    const targetDayOffsets = rawTargetDays
+      .map((dayIdx) => (dayIdx - wkstIdx + 7) % 7)
+      .sort((a, b) => a - b);
 
-    // Start of week (Sunday 00:00 UTC) containing dtstart
-    const startSunday = Date.UTC(
+    // Start of week (at WKST) containing dtstart
+    const offsetFromWkst = (baseDate.getUTCDay() - wkstIdx + 7) % 7;
+    const startWeekBase = Date.UTC(
       baseDate.getUTCFullYear(),
       baseDate.getUTCMonth(),
-      baseDate.getUTCDate() - baseDate.getUTCDay(),
+      baseDate.getUTCDate() - offsetFromWkst,
       baseHours,
       baseMinutes,
       baseSeconds,
@@ -818,11 +1188,11 @@ export function expandRruleOccurrences(
       generatedCount < maxCount &&
       safetyIterations < maxIterations
     ) {
-      const weekBaseMs = startSunday + weekIndex * interval * 7 * 86_400_000;
+      const weekBaseMs = startWeekBase + weekIndex * interval * 7 * 86_400_000;
       if (weekBaseMs > hardStopMs) break;
-      for (const dayIdx of targetDays) {
+      for (const dayOffset of targetDayOffsets) {
         safetyIterations += 1;
-        const occMs = weekBaseMs + dayIdx * 86_400_000;
+        const occMs = weekBaseMs + dayOffset * 86_400_000;
         if (occMs < startMs) continue;
         if (occMs > hardStopMs || generatedCount >= maxCount || results.length >= maxOccurrences) {
           return results;
@@ -1189,7 +1559,7 @@ export function buildVcard(card: ParsedVcard): string {
     const pStr = params.length > 0 ? `;${params.join(";")}` : "";
     lines.push(`${prefix}${pStr}:${escapeIcalText(tel.value)}`);
   }
-  if (card.org !== undefined) lines.push(`ORG:${escapeIcalText(card.org)}`);
+  if (card.org !== undefined) lines.push(`ORG:${escapeVcardStructuredOrg(card.org)}`);
   if (card.title !== undefined) lines.push(`TITLE:${escapeIcalText(card.title)}`);
   if (card.note !== undefined) lines.push(`NOTE:${escapeIcalText(card.note)}`);
   if (card.rev) lines.push(`REV:${card.rev}`);

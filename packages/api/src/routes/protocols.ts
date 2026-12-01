@@ -11,15 +11,16 @@ import {
   type DlpRule,
   type DlpVerdict,
   expandRruleOccurrences,
+  formatRrule,
   generateIcalendar,
+  generateVfreebusyIcalendar,
   type IcalEvent,
   type IcalPartStat,
-  type IcalRrule,
-  type IcalWeekday,
   OUTBOUND_MAIL_MACHINE,
   type ParsedAttachment,
   parseIcalendar,
   parseMimeMessage,
+  parseRrule,
   parseVcard,
   sanitizeEmailHtml,
   scanOutboundDlp,
@@ -28,11 +29,13 @@ import {
 import {
   type AddressBookRecord,
   type CalendarEventAttendee,
+  CalendarEventConflictError,
   type CalendarEventRecord,
   type CalendarRecord,
   ContactCardEtagConflictError,
   type ContactCardRecord,
   createId,
+  type DavCollectionType,
   type DlpPolicyRecord,
   DraftRevisionConflictError,
   type EffectiveCalendarPermission,
@@ -60,6 +63,7 @@ import {
   isClientIpAllowed,
   readRequestTextWithLimit,
   resolveAuthorizedMailbox,
+  TowerHttpError,
   type TowerRepositories,
   type TowerRuntime,
   unauthorizedResponse,
@@ -83,13 +87,11 @@ const JMAP_MAX_OBJECTS_IN_GET = 100;
 const JMAP_MAX_OBJECTS_IN_SET = 50;
 const JMAP_MAX_MUTATION_OBJECTS_PER_REQUEST = 50;
 const JMAP_MAX_FULL_BODY_EMAILS_PER_REQUEST = 50;
-const DAV_MAX_BODY_BYTES = 1_048_576;
+const DAV_MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB (high-res Apple Contacts PHOTO & large ICS)
 const DAV_MAX_MULTIGET_HREFS = 100;
 const DAV_MAX_RANGE_ROWS = 500;
 const MCP_MAX_TOTAL_OCCURRENCES = 1000;
 const MCP_EVENTS_RESPONSE_BYTE_CAP = 200 * 1024;
-
-const VALID_WEEKDAYS = new Set<IcalWeekday>(["SU", "MO", "TU", "WE", "TH", "FR", "SA"]);
 
 // ============================================================================
 // Shared Helpers (ACL, ETag, HTML/Text, RRULE, DLP, Outbound Queue, Liveness)
@@ -289,83 +291,6 @@ function containsHandleMention(text: string, handle: string): boolean {
   return pattern.test(text);
 }
 
-function parseRruleString(raw: string | null | undefined): IcalRrule | undefined {
-  if (!raw?.trim()) return undefined;
-  const cleaned = raw.trim().replace(/^RRULE:/i, "");
-  const map: Record<string, string> = {};
-  for (const part of cleaned.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    map[part.slice(0, eq).trim().toUpperCase()] = part
-      .slice(eq + 1)
-      .trim()
-      .toUpperCase();
-  }
-  const freq = map.FREQ;
-  if (freq !== "DAILY" && freq !== "WEEKLY" && freq !== "MONTHLY") {
-    return undefined;
-  }
-  const rrule: IcalRrule = { freq };
-  if (map.INTERVAL) {
-    const interval = Number.parseInt(map.INTERVAL, 10);
-    if (Number.isInteger(interval) && interval >= 1 && interval <= 366) {
-      rrule.interval = interval;
-    }
-  }
-  if (map.COUNT) {
-    const count = Number.parseInt(map.COUNT, 10);
-    if (Number.isInteger(count) && count >= 1 && count <= 10_000) {
-      rrule.count = count;
-    }
-  }
-  if (map.UNTIL) {
-    const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?$/.exec(map.UNTIL);
-    if (m) {
-      const iso = m[4]
-        ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.000Z`
-        : `${m[1]}-${m[2]}-${m[3]}T23:59:59.000Z`;
-      rrule.until = iso;
-    } else {
-      const d = new Date(map.UNTIL);
-      if (!Number.isNaN(d.getTime())) rrule.until = d.toISOString();
-    }
-  }
-  if (map.BYDAY) {
-    const days = map.BYDAY.split(",")
-      .map((d) => d.trim() as IcalWeekday)
-      .filter((d) => VALID_WEEKDAYS.has(d));
-    if (days.length > 0) rrule.byday = days;
-  }
-  if (map.BYMONTHDAY) {
-    const nums = map.BYMONTHDAY.split(",")
-      .map((n) => Number.parseInt(n.trim(), 10))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 31);
-    if (nums.length > 0) rrule.bymonthday = nums;
-  }
-  return rrule;
-}
-
-function formatRruleString(rrule: IcalRrule | undefined): string | null {
-  if (!rrule) return null;
-  const parts = [`FREQ=${rrule.freq}`];
-  if (rrule.interval && rrule.interval > 1) parts.push(`INTERVAL=${rrule.interval}`);
-  if (rrule.count !== undefined) parts.push(`COUNT=${rrule.count}`);
-  if (rrule.until) {
-    const d = new Date(rrule.until);
-    if (!Number.isNaN(d.getTime())) {
-      const pad = (n: number) => String(n).padStart(2, "0");
-      parts.push(
-        `UNTIL=${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`,
-      );
-    }
-  }
-  if (rrule.byday && rrule.byday.length > 0) parts.push(`BYDAY=${rrule.byday.join(",")}`);
-  if (rrule.bymonthday && rrule.bymonthday.length > 0) {
-    parts.push(`BYMONTHDAY=${rrule.bymonthday.join(",")}`);
-  }
-  return parts.join(";");
-}
-
 function mapRsvpToPartStat(status: string): IcalPartStat {
   if (status === "accepted") return "ACCEPTED";
   if (status === "declined") return "DECLINED";
@@ -396,7 +321,14 @@ function eventRecordToIcalEvent(
         ? e.attendees.filter((a) => a.email.trim().toLowerCase() === normalizedViewer)
         : []
       : e.attendees;
-  const parsedRrule = parseRruleString(e.rrule);
+  const parsedRrule = parseRrule(e.rrule);
+  const tzid =
+    !e.allDay &&
+    e.timezone &&
+    e.timezone.trim().length > 0 &&
+    e.timezone.trim().toUpperCase() !== "UTC"
+      ? e.timezone.trim()
+      : undefined;
   return {
     uid: e.uid,
     summary: isRedacted ? "Busy" : e.title,
@@ -404,6 +336,7 @@ function eventRecordToIcalEvent(
     location: isRedacted ? "" : e.location,
     dtstart: e.startsAt,
     dtend: e.endsAt,
+    ...(tzid ? { tzid } : {}),
     allDay: e.allDay,
     ...(parsedRrule ? { rrule: parsedRrule } : {}),
     ...(e.exdates.length > 0 ? { exdates: e.exdates } : {}),
@@ -412,6 +345,20 @@ function eventRecordToIcalEvent(
       partstat: mapRsvpToPartStat(a.status),
     })),
   };
+}
+
+function eventRecordToCalDavIcs(
+  e: CalendarEventRecord,
+  canWrite: boolean,
+  viewerEmail?: string | null,
+): string {
+  const needsRedaction = !canWrite && (e.privacy === "private" || e.hideGuestList);
+  if (!needsRedaction && e.rawIcs && e.rawIcs.includes("BEGIN:VCALENDAR")) {
+    return e.rawIcs;
+  }
+  return generateIcalendar({
+    events: [eventRecordToIcalEvent(e, !canWrite, viewerEmail)],
+  });
 }
 
 function projectEventForClient(
@@ -2269,17 +2216,231 @@ function extractAllXmlTagTexts(xml: string, localTagName: string): string[] {
   return out;
 }
 
+const DAV_WWW_AUTHENTICATE = 'Basic realm="Cockpit Tower", Bearer realm="Cockpit Tower"';
+const DAV_COMPLIANCE_HEADER = "1, 3, calendar-access, addressbook, extended-mkcol";
+const DAV_ALLOW_HEADER =
+  "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT, MKCOL, MKCALENDAR";
+
+function davUnauthorizedResponse(
+  c: Context,
+  error = "Authentication required",
+  code = "AUTH_REQUIRED",
+): Response {
+  return c.json({ error, code }, 401, {
+    "WWW-Authenticate": DAV_WWW_AUTHENTICATE,
+  });
+}
+
+function davInvalidSyncTokenResponse(c: Context): Response {
+  return c.body(
+    '<?xml version="1.0" encoding="utf-8"?>\n<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>',
+    403,
+    { "Content-Type": "application/xml; charset=utf-8" },
+  );
+}
+
+function formatDavSyncToken(
+  collectionType: DavCollectionType,
+  collectionId: string,
+  syncSeq: number,
+): string {
+  const safeSeq = Number.isFinite(syncSeq) && syncSeq >= 0 ? Math.trunc(syncSeq) : 0;
+  return `https://tower.local/dav/sync/${collectionType}/${encodeURIComponent(collectionId)}/${safeSeq}`;
+}
+
+type ParsedDavSyncToken =
+  | { kind: "initial" }
+  | { kind: "up_to_date" }
+  | { kind: "delta"; sinceSeq: number }
+  | { kind: "invalid" };
+
+function parseDavSyncToken(
+  rawToken: string,
+  expectedType: DavCollectionType,
+  expectedCollectionId: string,
+  currentSeq: number,
+): ParsedDavSyncToken {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return { kind: "initial" };
+  const match = /^https:\/\/tower\.local\/dav\/sync\/(calendar|addressbook)\/([^/]+)\/(\d+)$/.exec(
+    trimmed,
+  );
+  if (!match) return { kind: "invalid" };
+  const [, kind, encodedId, seqRaw] = match;
+  if (kind !== expectedType || !encodedId || !seqRaw) return { kind: "invalid" };
+  let decodedId: string;
+  try {
+    decodedId = decodeURIComponent(encodedId);
+  } catch {
+    return { kind: "invalid" };
+  }
+  if (decodedId !== expectedCollectionId) return { kind: "invalid" };
+  const seq = Number.parseInt(seqRaw, 10);
+  if (!Number.isSafeInteger(seq) || seq < 0 || seq > currentSeq) {
+    return { kind: "invalid" };
+  }
+  if (seq === currentSeq) return { kind: "up_to_date" };
+  return { kind: "delta", sinceSeq: seq };
+}
+
+function extractOptionalXmlTagText(
+  xml: string,
+  localTagName: string,
+): { present: boolean; value: string } {
+  const pairedRe = new RegExp(
+    `<(?:[a-zA-Z0-9_-]+:)?${localTagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-zA-Z0-9_-]+:)?${localTagName}>`,
+    "i",
+  );
+  const paired = pairedRe.exec(xml);
+  if (paired) {
+    return { present: true, value: xmlUnescape((paired[1] ?? "").trim()) };
+  }
+  const selfClosingRe = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${localTagName}(?:\\s[^>]*)?\\/>`, "i");
+  if (selfClosingRe.test(xml)) {
+    return { present: true, value: "" };
+  }
+  return { present: false, value: "" };
+}
+
+function extractTimezoneFromDavProp(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const tzidMatch = /^TZID(?:;[^:]*)?:([^\r\n]+)$/im.exec(trimmed);
+  if (tzidMatch?.[1]) {
+    const candidate = tzidMatch[1].trim();
+    if (candidate.length > 0 && candidate.length <= 100) return candidate;
+  }
+  if (!trimmed.includes("\n") && !trimmed.includes("\r") && trimmed.length <= 100) {
+    return trimmed;
+  }
+  return null;
+}
+
+function parseRequestedDavProps(
+  xml: string,
+  dataTagName: "calendar-data" | "address-data",
+): { includeData: boolean; includeEtag: boolean; includeContentType: boolean } {
+  if (/<(?:[a-zA-Z0-9_-]+:)?allprop\b/i.test(xml)) {
+    return { includeData: true, includeEtag: true, includeContentType: true };
+  }
+  const propMatch =
+    /<(?:[a-zA-Z0-9_-]+:)?prop(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?prop>/i.exec(xml);
+  if (!propMatch) {
+    return { includeData: true, includeEtag: true, includeContentType: false };
+  }
+  const inner = propMatch[1] ?? "";
+  const dataRe = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${dataTagName}\\b`, "i");
+  const includeData = dataRe.test(inner);
+  const includeEtag = /<(?:[a-zA-Z0-9_-]+:)?getetag\b/i.test(inner) || !includeData;
+  const includeContentType = /<(?:[a-zA-Z0-9_-]+:)?getcontenttype\b/i.test(inner);
+  return { includeData, includeEtag, includeContentType };
+}
+
+function calendarQueryMatchesVevent(xml: string): boolean {
+  const compFilters: string[] = [];
+  for (const match of xml.matchAll(/<(?:[a-zA-Z0-9_-]+:)?comp-filter\b([^>]*)>/gi)) {
+    const attrs = match[1] ?? "";
+    const nameMatch = /\bname=["']([^"']+)["']/i.exec(attrs);
+    if (nameMatch?.[1]) {
+      const upper = nameMatch[1].trim().toUpperCase();
+      if (upper && upper !== "VCALENDAR") {
+        compFilters.push(upper);
+      }
+    }
+  }
+  if (compFilters.length === 0) return true;
+  return compFilters.includes("VEVENT");
+}
+
+function eventDavHrefSegment(ev: CalendarEventRecord): string {
+  const custom = ev.davHref?.trim();
+  return custom && custom.length > 0 ? custom : `${ev.uid}.ics`;
+}
+
+function cardDavHrefSegment(card: ContactCardRecord): string {
+  const custom = card.davHref?.trim();
+  return custom && custom.length > 0 ? custom : `${card.uid}.vcf`;
+}
+
+function buildCalendarCollectionPropsXml(
+  cal: CalendarRecord,
+  syncToken: string,
+  canWrite: boolean,
+): string {
+  return `        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        <d:displayname>${xmlEscape(cal.name)}</d:displayname>
+        <cs:getctag>${xmlEscape(cal.ctag)}</cs:getctag>
+        <d:sync-token>${xmlEscape(syncToken)}</d:sync-token>
+        <d:getetag>"${xmlEscape(cal.ctag)}"</d:getetag>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+        <apple:calendar-color xmlns:apple="http://apple.com/ns/ical/">${xmlEscape(cal.color)}</apple:calendar-color>
+        <c:calendar-description>${xmlEscape(cal.description ?? "")}</c:calendar-description>
+        <c:max-resource-size>${DAV_MAX_BODY_BYTES}</c:max-resource-size>
+        <d:current-user-privilege-set>
+          <d:privilege><d:read/></d:privilege>${
+            canWrite
+              ? `
+          <d:privilege><d:write/></d:privilege>
+          <d:privilege><d:write-content/></d:privilege>
+          <d:privilege><d:unbind/></d:privilege>`
+              : ""
+          }
+        </d:current-user-privilege-set>
+        <d:supported-report-set>
+          <d:supported-report><d:report><c:calendar-query/></d:report></d:supported-report>
+          <d:supported-report><d:report><c:calendar-multiget/></d:report></d:supported-report>
+          <d:supported-report><d:report><c:free-busy-query/></d:report></d:supported-report>
+          <d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>
+        </d:supported-report-set>`;
+}
+
+function buildAddressBookCollectionPropsXml(
+  book: AddressBookRecord,
+  syncToken: string,
+  canWrite: boolean,
+): string {
+  return `        <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
+        <d:displayname>${xmlEscape(book.name)}</d:displayname>
+        <cs:getctag>${xmlEscape(book.ctag)}</cs:getctag>
+        <d:sync-token>${xmlEscape(syncToken)}</d:sync-token>
+        <d:getetag>"${xmlEscape(book.ctag)}"</d:getetag>
+        <card:supported-address-data>
+          <card:address-data-type content-type="text/vcard" version="3.0"/>
+          <card:address-data-type content-type="text/vcard" version="4.0"/>
+        </card:supported-address-data>
+        <card:max-resource-size>${DAV_MAX_BODY_BYTES}</card:max-resource-size>
+        <card:addressbook-description>${xmlEscape(book.description ?? "")}</card:addressbook-description>
+        <d:current-user-privilege-set>
+          <d:privilege><d:read/></d:privilege>${
+            canWrite
+              ? `
+          <d:privilege><d:write/></d:privilege>
+          <d:privilege><d:write-content/></d:privilege>
+          <d:privilege><d:unbind/></d:privilege>`
+              : ""
+          }
+        </d:current-user-privilege-set>
+        <d:supported-report-set>
+          <d:supported-report><d:report><card:addressbook-query/></d:report></d:supported-report>
+          <d:supported-report><d:report><card:addressbook-multiget/></d:report></d:supported-report>
+          <d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>
+        </d:supported-report-set>`;
+}
+
 function parseTimeRangeFromReport(xml: string): { start?: string; end?: string } | null {
   const tagMatch = /<(?:[a-zA-Z0-9_-]+:)?time-range\b([^>]*)\/?>/i.exec(xml);
   if (!tagMatch) return null;
   const attrs = tagMatch[1] ?? "";
-  const startRaw = /\bstart="([^"]+)"/i.exec(attrs)?.[1];
-  const endRaw = /\bend="([^"]+)"/i.exec(attrs)?.[1];
+  const startRaw = /\bstart=["']([^"']+)["']/i.exec(attrs)?.[1];
+  const endRaw = /\bend=["']([^"']+)["']/i.exec(attrs)?.[1];
   const parseCompact = (raw: string | undefined): string | undefined => {
     if (!raw) return undefined;
-    const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(raw.trim());
-    if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.000Z`;
-    const d = new Date(raw);
+    const trimmed = raw.trim();
+    const dt = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(trimmed);
+    if (dt) return `${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}:${dt[6]}.000Z`;
+    const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+    if (dateOnly) return `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00.000Z`;
+    const d = new Date(trimmed);
     return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
   };
   return { start: parseCompact(startRaw), end: parseCompact(endRaw) };
@@ -2287,13 +2448,13 @@ function parseTimeRangeFromReport(xml: string): { start?: string; end?: string }
 
 function buildMultiStatusXml(responsesXml: string[], syncToken?: string): string {
   const syncXml = syncToken ? `\n  <d:sync-token>${xmlEscape(syncToken)}</d:sync-token>` : "";
-  return `<?xml version="1.0" encoding="utf-8"?>\n<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">\n${responsesXml.join("\n")}${syncXml}\n</d:multistatus>`;
+  return `<?xml version="1.0" encoding="utf-8"?>\n<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/" xmlns:apple="http://apple.com/ns/ical/">\n${responsesXml.join("\n")}${syncXml}\n</d:multistatus>`;
 }
 
 function davOptionsResponse(c: Context) {
   return c.body(null, 200, {
-    DAV: "1, 2, 3, calendar-access, addressbook, sync-collection",
-    Allow: "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, REPORT, MKCOL, MKCALENDAR",
+    DAV: DAV_COMPLIANCE_HEADER,
+    Allow: DAV_ALLOW_HEADER,
     "Cache-Control": "private, no-store",
   });
 }
@@ -2852,12 +3013,10 @@ async function checkDavOAuthAudienceRejection(
 
   const origin = new URL(c.req.url).origin;
   if (!isDavOAuthAudienceAllowed(oauthToken.audience, origin)) {
-    return c.json(
-      {
-        error: "OAuth token audience is not permitted for DAV endpoints",
-        code: "INVALID_AUDIENCE",
-      },
-      401,
+    return davUnauthorizedResponse(
+      c,
+      "OAuth token audience is not permitted for DAV endpoints",
+      "INVALID_AUDIENCE",
     );
   }
   return null;
@@ -4137,7 +4296,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               break;
             }
             const canWrite = writeMap.get(ev.calendarId) ?? false;
-            const parsedRrule = parseRruleString(ev.rrule);
+            const parsedRrule = parseRrule(ev.rrule);
             if (parsedRrule && windowStartIso && windowEndIso) {
               const occCap = Math.min(parsed.data.limit - projected.length, remainingOccurrences);
               const occs = expandRruleOccurrences(
@@ -4485,7 +4644,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               truncated = true;
               break;
             }
-            const parsedRrule = parseRruleString(ev.rrule);
+            const parsedRrule = parseRrule(ev.rrule);
             if (parsedRrule) {
               const occs = expandRruleOccurrences(
                 eventRecordToIcalEvent(ev, true),
@@ -7534,7 +7693,11 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
   // Bidirectional CalDAV (RFC 4791) & CardDAV (RFC 6352) + WebDAV Sync (RFC 6578)
   // ============================================================================
 
-  const handleDavWellKnownRedirect = async (c: Context, targetPath: string) => {
+  const handleDavWellKnownRedirect = async (
+    c: Context,
+    targetPath: string,
+    includeDavHeaders = false,
+  ) => {
     const authHeader = c.req.header("Authorization") ?? "";
     if (authHeader.startsWith("Bearer ")) {
       const repos = await runtime.getRepos();
@@ -7543,29 +7706,44 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         if (audienceRejection) {
           return audienceRejection;
         }
-        const actor = await runtime.resolveActor(c, repos, {
-          allowDemoFallback: false,
-          allowBasic: false,
-        });
-        if (!actor) {
-          return unauthorizedResponse(c);
+        try {
+          const actor = await runtime.resolveActor(c, repos, {
+            allowDemoFallback: false,
+            allowBasic: false,
+            allowedAudience: "dav",
+          });
+          if (!actor) {
+            return davUnauthorizedResponse(c);
+          }
+        } catch (err) {
+          if (err instanceof TowerHttpError && err.status === 401) {
+            return davUnauthorizedResponse(c, err.message, err.code);
+          }
+          throw err;
         }
       }
     }
-    return c.redirect(targetPath, 301);
+    const headers: Record<string, string> = {
+      Location: targetPath,
+    };
+    if (includeDavHeaders) {
+      headers.DAV = DAV_COMPLIANCE_HEADER;
+      headers.Allow = DAV_ALLOW_HEADER;
+    }
+    return c.body(null, 301, headers);
   };
 
-  app.get("/.well-known/caldav", (c) =>
+  app.on(["GET", "HEAD"], "/.well-known/caldav", (c) =>
     handleDavWellKnownRedirect(c, "/dav/calendars/primary.ics"),
   );
-  app.get("/.well-known/carddav", (c) =>
+  app.on(["GET", "HEAD"], "/.well-known/carddav", (c) =>
     handleDavWellKnownRedirect(c, "/dav/addressbooks/primary.vcf"),
   );
-  app.on("PROPFIND", "/.well-known/caldav", (c) =>
-    handleDavWellKnownRedirect(c, "/dav/calendars/"),
+  app.on(["OPTIONS", "PROPFIND"], "/.well-known/caldav", (c) =>
+    handleDavWellKnownRedirect(c, "/dav/", c.req.method === "OPTIONS"),
   );
-  app.on("PROPFIND", "/.well-known/carddav", (c) =>
-    handleDavWellKnownRedirect(c, "/dav/addressbooks/"),
+  app.on(["OPTIONS", "PROPFIND"], "/.well-known/carddav", (c) =>
+    handleDavWellKnownRedirect(c, "/dav/", c.req.method === "OPTIONS"),
   );
 
   const authenticateDav = async (
@@ -7582,11 +7760,21 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     if (audienceRejection) return { ok: false, response: audienceRejection };
 
     const hasAuthHeader = Boolean(c.req.header("Authorization")?.trim());
-    const actor = await runtime.resolveActor(c, repos, {
-      allowDemoFallback: !hasAuthHeader,
-      allowBasic: true,
-    });
-    if (!actor) return { ok: false, response: unauthorizedResponse(c) };
+    const allowDemoFallback = !hasAuthHeader && runtime.isDemoAllowed();
+    let actor: ActorContext | null = null;
+    try {
+      actor = await runtime.resolveActor(c, repos, {
+        allowDemoFallback,
+        allowBasic: true,
+        allowedAudience: "dav",
+      });
+    } catch (err) {
+      if (err instanceof TowerHttpError && err.status === 401) {
+        return { ok: false, response: davUnauthorizedResponse(c, err.message, err.code) };
+      }
+      throw err;
+    }
+    if (!actor) return { ok: false, response: davUnauthorizedResponse(c) };
 
     const hasCalScope =
       mode === "write" ? hasScope(actor, "calendar:write") : hasScope(actor, "calendar:read");
@@ -7603,6 +7791,30 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     }
     return { ok: true, repos, actor };
   };
+
+  // ---- Bare-domain DAV Discovery (OPTIONS / and PROPFIND /) ----
+  app.on(["OPTIONS", "PROPFIND"], "/", async (c) => {
+    if (c.req.method === "OPTIONS") return davOptionsResponse(c);
+    const auth = await authenticateDav(c, "root", "read");
+    if (!auth.ok) return auth.response;
+    const responses: string[] = [
+      `  <d:response>
+    <d:href>/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
+        <c:calendar-home-set><d:href>/dav/calendars/</d:href></c:calendar-home-set>
+        <card:addressbook-home-set><d:href>/dav/addressbooks/</d:href></card:addressbook-home-set>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`,
+    ];
+    return c.body(buildMultiStatusXml(responses), 207, {
+      "Content-Type": "application/xml; charset=utf-8",
+    });
+  });
 
   const resolveUserCalendar = async (
     repos: TowerRepositories,
@@ -7640,16 +7852,19 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     if (c.req.method === "OPTIONS") return davOptionsResponse(c);
     const auth = await authenticateDav(c, "root", "read");
     if (!auth.ok) return auth.response;
+    const { actor } = auth;
     const depth = (c.req.header("Depth") ?? "0").trim();
     const responses: string[] = [
       `  <d:response>
     <d:href>/dav/</d:href>
     <d:propstat>
       <d:prop>
-        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:resourcetype><d:collection/><d:principal/></d:resourcetype>
         <d:displayname>Tower DAV Root</d:displayname>
         <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
+        <d:principal-URL><d:href>/dav/</d:href></d:principal-URL>
         <c:calendar-home-set><d:href>/dav/calendars/</d:href></c:calendar-home-set>
+        <c:calendar-user-address-set><d:href>mailto:${xmlEscape(actor.user.email)}</d:href></c:calendar-user-address-set>
         <card:addressbook-home-set><d:href>/dav/addressbooks/</d:href></card:addressbook-home-set>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
@@ -7664,6 +7879,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       <d:prop>
         <d:resourcetype><d:collection/></d:resourcetype>
         <d:displayname>Calendars</d:displayname>
+        <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -7674,6 +7890,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       <d:prop>
         <d:resourcetype><d:collection/></d:resourcetype>
         <d:displayname>Address Books</d:displayname>
+        <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -7709,6 +7926,8 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       <d:prop>
         <d:resourcetype><d:collection/></d:resourcetype>
         <d:displayname>Calendars</d:displayname>
+        <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
+        <c:calendar-home-set><d:href>/dav/calendars/</d:href></c:calendar-home-set>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -7717,15 +7936,16 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
 
     if (depth !== "0") {
       for (const cal of calendars) {
+        const [syncSeq, canWrite] = await Promise.all([
+          repos.cal.getDavSyncSeq("calendar", cal.id),
+          canWriteCalendarForActor(repos, actor, cal, false),
+        ]);
+        const calSyncToken = formatDavSyncToken("calendar", cal.id, syncSeq);
         responses.push(`  <d:response>
     <d:href>/dav/calendars/${encodeURIComponent(cal.id)}/</d:href>
     <d:propstat>
       <d:prop>
-        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-        <d:displayname>${xmlEscape(cal.name)}</d:displayname>
-        <cs:getctag>${xmlEscape(cal.ctag)}</cs:getctag>
-        <d:sync-token>https://tower.local/sync/cal/${xmlEscape(cal.ctag)}</d:sync-token>
-        <d:getetag>"${xmlEscape(cal.ctag)}"</d:getetag>
+${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -7745,7 +7965,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
   const handleCalendarCollection = async (c: Context) => {
     if (c.req.method === "OPTIONS") return davOptionsResponse(c);
 
-    if (c.req.method === "MKCALENDAR") {
+    if (c.req.method === "MKCALENDAR" || c.req.method === "MKCOL") {
       const auth = await authenticateDav(c, "cal", "write");
       if (!auth.ok) return auth.response;
       const { repos, actor } = auth;
@@ -7764,12 +7984,27 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         return c.json({ error: "Calendar collection already exists" }, 405);
       }
       const xmlBody = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
-      const rawXml = xmlBody.ok ? xmlBody.text : "";
+      if (!xmlBody.ok) return c.json({ error: xmlBody.error }, xmlBody.status);
+      const rawXml = xmlBody.text;
+      if (c.req.method === "MKCOL" && !/<(?:[a-zA-Z0-9_-]+:)?calendar\b/i.test(rawXml)) {
+        return c.body(
+          '<?xml version="1.0" encoding="utf-8"?>\n<d:error xmlns:d="DAV:"><d:valid-resourcetype/></d:error>',
+          403,
+          { "Content-Type": "application/xml; charset=utf-8" },
+        );
+      }
       const displayName = extractXmlTagText(rawXml, "displayname") || calId;
+      const description = extractXmlTagText(rawXml, "calendar-description") ?? "";
+      const color = extractXmlTagText(rawXml, "calendar-color")?.trim() || undefined;
+      const tzRaw = extractXmlTagText(rawXml, "calendar-timezone");
+      const timezone = tzRaw ? (extractTimezoneFromDavProp(tzRaw) ?? undefined) : undefined;
       const created = await repos.cal.createCalendar({
         id: calId,
         ownerUserId: actor.user.id,
         name: displayName,
+        description,
+        ...(color ? { color } : {}),
+        ...(timezone ? { timezone } : {}),
       });
       await runtime.appendAudit(repos, actor, "dav.calendars.mkcalendar", `calendar:${created.id}`);
       return c.body(null, 201, {
@@ -7778,24 +8013,105 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       });
     }
 
+    if (c.req.method === "PROPPATCH") {
+      const auth = await authenticateDav(c, "cal", "write");
+      if (!auth.ok) return auth.response;
+      const { repos, actor } = auth;
+      const target = await resolveUserCalendar(repos, actor, c.req.param("id") ?? "");
+      if (!target) return c.json({ error: "Calendar not found" }, 404);
+      const canWrite = await canWriteCalendarForActor(repos, actor, target, false);
+      if (!canWrite) {
+        return c.json({ error: "Write permission required for this calendar" }, 403);
+      }
+      const xmlBody = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
+      if (!xmlBody.ok) return c.json({ error: xmlBody.error }, xmlBody.status);
+      const rawXml = xmlBody.text;
+
+      const nameProp = extractOptionalXmlTagText(rawXml, "displayname");
+      const colorProp = extractOptionalXmlTagText(rawXml, "calendar-color");
+      const descProp = extractOptionalXmlTagText(rawXml, "calendar-description");
+      const tzProp = extractOptionalXmlTagText(rawXml, "calendar-timezone");
+
+      const patch: {
+        name?: string;
+        color?: string;
+        description?: string;
+        timezone?: string;
+      } = {};
+      const updatedTags: string[] = [];
+      if (nameProp.present && nameProp.value.trim()) {
+        patch.name = nameProp.value.trim();
+        updatedTags.push("<d:displayname/>");
+      }
+      if (colorProp.present && colorProp.value.trim()) {
+        patch.color = colorProp.value.trim();
+        updatedTags.push('<apple:calendar-color xmlns:apple="http://apple.com/ns/ical/"/>');
+      }
+      if (descProp.present) {
+        patch.description = descProp.value;
+        updatedTags.push("<c:calendar-description/>");
+      }
+      if (tzProp.present) {
+        const tz = extractTimezoneFromDavProp(tzProp.value);
+        if (tz) {
+          patch.timezone = tz;
+          updatedTags.push("<c:calendar-timezone/>");
+        }
+      }
+
+      if (Object.keys(patch).length > 0) {
+        await repos.cal.updateCalendar(target.id, patch);
+        await runtime.appendAudit(repos, actor, "dav.calendars.proppatch", `calendar:${target.id}`);
+      }
+      const propXml = updatedTags.length > 0 ? updatedTags.join("") : "<d:displayname/>";
+      return c.body(
+        buildMultiStatusXml([
+          `  <d:response>
+    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/</d:href>
+    <d:propstat>
+      <d:prop>${propXml}</d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`,
+        ]),
+        207,
+        { "Content-Type": "application/xml; charset=utf-8" },
+      );
+    }
+
+    if (c.req.method === "DELETE") {
+      const auth = await authenticateDav(c, "cal", "write");
+      if (!auth.ok) return auth.response;
+      const { repos, actor } = auth;
+      const target = await resolveUserCalendar(repos, actor, c.req.param("id") ?? "");
+      if (!target) return c.json({ error: "Calendar not found" }, 404);
+      if (
+        target.ownerUserId !== actor.user.id ||
+        !hasDavCollectionGrant(actor, [target.id, `calendar:${target.id}`], "write")
+      ) {
+        return c.json({ error: "Only the owner can delete this calendar collection" }, 403);
+      }
+      const ownedCalendars = await repos.cal.listCalendars(actor.user.id);
+      if (ownedCalendars[0]?.id === target.id) {
+        return c.json({ error: "Cannot delete primary calendar collection" }, 403);
+      }
+      const deleted = await repos.cal.deleteCalendar(target.id);
+      if (!deleted) return c.json({ error: "Calendar not found" }, 404);
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "dav.calendars.delete_collection",
+        `calendar:${target.id}`,
+      );
+      return c.body(null, 204);
+    }
+
     const auth = await authenticateDav(c, "cal", "read");
     if (!auth.ok) return auth.response;
     const { repos, actor } = auth;
 
     const target = await resolveUserCalendar(repos, actor, c.req.param("id") ?? "");
     if (!target) return c.json({ error: "Calendar not found" }, 404);
-
-    if (!isCalendarDbReadable(target.permission)) {
-      await runtime.appendAudit(
-        repos,
-        actor,
-        `dav.calendars.${c.req.method.toLowerCase()}`,
-        `calendar:${target.id}`,
-        "denied",
-        { reason: "calendar_freebusy_only" },
-      );
-      return c.json({ error: "Read permission required for this calendar" }, 403);
-    }
 
     if (!hasDavCollectionGrant(actor, [target.id, `calendar:${target.id}`], "read")) {
       await runtime.appendAudit(
@@ -7809,12 +8125,108 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       return c.json({ error: "Credential is not authorized for this calendar collection" }, 403);
     }
 
-    const canWrite = await canWriteCalendarForActor(repos, actor, target, false);
-    const syncToken = `https://tower.local/sync/cal/${target.ctag}`;
+    // Handle RFC 4791 §7.10 free-busy-query BEFORE readable check so `freebusy` grant works!
+    let reportXml: string | null = null;
+    if (c.req.method === "REPORT") {
+      const bodyRead = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
+      if (!bodyRead.ok) return c.json({ error: bodyRead.error }, bodyRead.status);
+      reportXml = bodyRead.text;
+
+      if (/<(?:[a-zA-Z0-9_-]+:)?free-busy-query\b/i.test(reportXml)) {
+        const range = parseTimeRangeFromReport(reportXml);
+        if (!range?.start || !range?.end) {
+          return c.json({ error: "free-busy-query requires a time-range with start and end" }, 400);
+        }
+        const startMs = Date.parse(range.start);
+        const endMs = Date.parse(range.end);
+        if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+          return c.json({ error: "Invalid free-busy-query time-range" }, 400);
+        }
+        if (endMs - startMs > MAX_CALENDAR_WINDOW_MS) {
+          return c.json({ error: "free-busy-query time-range exceeds maximum window" }, 400);
+        }
+        const events = await repos.cal.listEventsByCalendarId(target.id, {
+          start: range.start,
+          end: range.end,
+          limit: DAV_MAX_RANGE_ROWS,
+        });
+        const busySlots: Array<{
+          start: string;
+          end: string;
+          fbtype?: "BUSY" | "BUSY-TENTATIVE";
+        }> = [];
+        for (const ev of events) {
+          if (ev.rawIcs && /^TRANSP\s*:\s*TRANSPARENT\b/im.test(ev.rawIcs)) continue;
+          if (ev.rawIcs && /^STATUS\s*:\s*CANCELLED\b/im.test(ev.rawIcs)) continue;
+          const fbtype: "BUSY" | "BUSY-TENTATIVE" =
+            ev.rawIcs && /^STATUS\s*:\s*TENTATIVE\b/im.test(ev.rawIcs) ? "BUSY-TENTATIVE" : "BUSY";
+          const parsedRrule = parseRrule(ev.rrule);
+          if (parsedRrule) {
+            const occs = expandRruleOccurrences(
+              eventRecordToIcalEvent(ev, true),
+              range.start,
+              range.end,
+              500,
+            );
+            for (const occ of occs) {
+              const s = Math.max(startMs, Date.parse(occ.start));
+              const e = Math.min(endMs, Date.parse(occ.end));
+              if (e > s) {
+                busySlots.push({
+                  start: new Date(s).toISOString(),
+                  end: new Date(e).toISOString(),
+                  fbtype,
+                });
+              }
+            }
+          } else {
+            const s = Math.max(startMs, Date.parse(ev.startsAt));
+            const e = Math.min(endMs, Date.parse(ev.endsAt));
+            if (e > s) {
+              busySlots.push({
+                start: new Date(s).toISOString(),
+                end: new Date(e).toISOString(),
+                fbtype,
+              });
+            }
+          }
+        }
+        const vfreebusy = generateVfreebusyIcalendar({
+          dtstart: range.start,
+          dtend: range.end,
+          busySlots,
+        });
+        return c.text(vfreebusy, 200, {
+          "Content-Type": "text/calendar; charset=utf-8",
+        });
+      }
+    }
+
+    if (!isCalendarDbReadable(target.permission)) {
+      await runtime.appendAudit(
+        repos,
+        actor,
+        `dav.calendars.${c.req.method.toLowerCase()}`,
+        `calendar:${target.id}`,
+        "denied",
+        { reason: "calendar_freebusy_only" },
+      );
+      return c.json({ error: "Read permission required for this calendar" }, 403);
+    }
+
+    const [canWrite, currentSyncSeq] = await Promise.all([
+      canWriteCalendarForActor(repos, actor, target, false),
+      repos.cal.getDavSyncSeq("calendar", target.id),
+    ]);
+    const syncToken = formatDavSyncToken("calendar", target.id, currentSyncSeq);
 
     if (c.req.method === "GET" || c.req.method === "HEAD") {
-      const events = await repos.cal.listEvents(target.ownerUserId, {
-        calendarId: target.id,
+      const colEtag = `"${target.ctag}"`;
+      const ifNoneMatch = c.req.header("If-None-Match")?.trim();
+      if (ifNoneMatch && etagMatchesHeader(colEtag, ifNoneMatch)) {
+        return c.body(null, 304, { ETag: colEtag });
+      }
+      const events = await repos.cal.listEventsByCalendarId(target.id, {
         limit: DAV_MAX_RANGE_ROWS,
       });
       const ics = generateIcalendar({
@@ -7823,12 +8235,12 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (c.req.method === "HEAD") {
         return c.body(null, 200, {
           "Content-Type": "text/calendar; charset=utf-8",
-          ETag: `"${target.ctag}"`,
+          ETag: colEtag,
         });
       }
       return c.text(ics, 200, {
         "Content-Type": "text/calendar; charset=utf-8",
-        ETag: `"${target.ctag}"`,
+        ETag: colEtag,
       });
     }
 
@@ -7839,24 +8251,20 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     <d:href>/dav/calendars/${encodeURIComponent(target.id)}/</d:href>
     <d:propstat>
       <d:prop>
-        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-        <d:displayname>${xmlEscape(target.name)}</d:displayname>
-        <cs:getctag>${xmlEscape(target.ctag)}</cs:getctag>
-        <d:sync-token>${xmlEscape(syncToken)}</d:sync-token>
-        <d:getetag>"${xmlEscape(target.ctag)}"</d:getetag>
+${buildCalendarCollectionPropsXml(target, syncToken, canWrite)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
   </d:response>`,
       ];
       if (depth !== "0") {
-        const events = await repos.cal.listEvents(target.ownerUserId, {
-          calendarId: target.id,
+        const events = await repos.cal.listEventsByCalendarId(target.id, {
           limit: DAV_MAX_RANGE_ROWS,
         });
         for (const ev of events) {
+          const hrefSeg = eventDavHrefSegment(ev);
           responses.push(`  <d:response>
-    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(ev.uid)}.ics</d:href>
+    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
         <d:resourcetype/>
@@ -7874,38 +8282,76 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     }
 
     if (c.req.method === "REPORT") {
-      const bodyRead = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
-      if (!bodyRead.ok) return c.json({ error: bodyRead.error }, bodyRead.status);
-      const xml = bodyRead.text;
+      const xml = reportXml ?? "";
       const isSync = /<(?:[a-zA-Z0-9_-]+:)?sync-collection\b/i.test(xml);
       const isMultiget = /<(?:[a-zA-Z0-9_-]+:)?calendar-multiget\b/i.test(xml);
+      const reqProps = parseRequestedDavProps(xml, "calendar-data");
+
+      const renderEventPropXml = (ev: CalendarEventRecord) => {
+        const parts: string[] = [];
+        if (reqProps.includeEtag) {
+          parts.push(`        <d:getetag>${xmlEscape(ev.etag)}</d:getetag>`);
+        }
+        if (reqProps.includeContentType) {
+          parts.push("        <d:getcontenttype>text/calendar; charset=utf-8</d:getcontenttype>");
+        }
+        if (reqProps.includeData) {
+          const ics = eventRecordToCalDavIcs(ev, canWrite, actor.user.email);
+          parts.push(`        <c:calendar-data>${xmlEscape(ics)}</c:calendar-data>`);
+        }
+        return parts.join("\n");
+      };
 
       if (isSync) {
         const clientToken = extractXmlTagText(xml, "sync-token") ?? "";
-        if (clientToken === syncToken) {
+        const parsedToken = parseDavSyncToken(clientToken, "calendar", target.id, currentSyncSeq);
+        if (parsedToken.kind === "invalid") {
+          return davInvalidSyncTokenResponse(c);
+        }
+        if (parsedToken.kind === "up_to_date") {
           return c.body(buildMultiStatusXml([], syncToken), 207, {
             "Content-Type": "application/xml; charset=utf-8",
           });
         }
-        const events = await repos.cal.listEvents(target.ownerUserId, {
-          calendarId: target.id,
+        const events = await repos.cal.listEventsByCalendarId(target.id, {
           limit: DAV_MAX_RANGE_ROWS,
         });
+        const liveHrefSet = new Set<string>();
         const responses = events.map((ev) => {
-          const ics = generateIcalendar({
-            events: [eventRecordToIcalEvent(ev, !canWrite, actor.user.email)],
-          });
+          const hrefSeg = eventDavHrefSegment(ev);
+          const fullHref = `/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}`;
+          liveHrefSet.add(fullHref);
           return `  <d:response>
-    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(ev.uid)}.ics</d:href>
+    <d:href>${fullHref}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(ev.etag)}</d:getetag>
-        <c:calendar-data>${xmlEscape(ics)}</c:calendar-data>
+${renderEventPropXml(ev)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
   </d:response>`;
         });
+
+        if (parsedToken.kind === "delta") {
+          const tombstones = await repos.cal.listDavTombstonesSince(
+            "calendar",
+            target.id,
+            parsedToken.sinceSeq,
+          );
+          const emittedTombHrefs = new Set<string>();
+          for (const tomb of tombstones) {
+            const tombHref = tomb.resourceHref.startsWith("/")
+              ? tomb.resourceHref
+              : `/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(tomb.resourceHref)}`;
+            if (liveHrefSet.has(tombHref) || emittedTombHrefs.has(tombHref)) continue;
+            emittedTombHrefs.add(tombHref);
+            responses.push(`  <d:response>
+    <d:href>${xmlEscape(tombHref)}</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>`);
+          }
+        }
+
         return c.body(buildMultiStatusXml(responses, syncToken), 207, {
           "Content-Type": "application/xml; charset=utf-8",
         });
@@ -7933,17 +8379,25 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
           } catch {
             decoded = lastSeg;
           }
-          return { href, key: decoded.replace(/\.ics$/i, "") };
+          return { href, seg: decoded, key: decoded.replace(/\.ics$/i, "") };
         });
         const matchedEvents = await repos.cal.listEventsByUidsOrIds(
           target.id,
           hrefKeys.map((h) => h.key),
         );
+        const byDavHref = new Map<string, CalendarEventRecord>();
+        for (const e of matchedEvents) {
+          if (e.davHref) byDavHref.set(e.davHref, e);
+        }
         const byUid = new Map(matchedEvents.map((e) => [e.uid, e]));
         const byId = new Map(matchedEvents.map((e) => [e.id, e]));
         const responses: string[] = [];
-        for (const { href, key } of hrefKeys) {
-          const ev = byUid.get(key) ?? byId.get(key);
+        for (const { href, seg, key } of hrefKeys) {
+          const ev =
+            byDavHref.get(seg) ??
+            (await repos.cal.getEventByDavHref(target.id, seg)) ??
+            byUid.get(key) ??
+            byId.get(key);
           if (!ev) {
             responses.push(`  <d:response>
     <d:href>${xmlEscape(href)}</d:href>
@@ -7951,15 +8405,11 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
   </d:response>`);
             continue;
           }
-          const ics = generateIcalendar({
-            events: [eventRecordToIcalEvent(ev, !canWrite, actor.user.email)],
-          });
           responses.push(`  <d:response>
     <d:href>${xmlEscape(href)}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(ev.etag)}</d:getetag>
-        <c:calendar-data>${xmlEscape(ics)}</c:calendar-data>
+${renderEventPropXml(ev)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -7971,29 +8421,24 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       }
 
       // calendar-query (default REPORT)
-      const range = parseTimeRangeFromReport(xml);
-      const events =
-        range?.start && range?.end
-          ? await repos.cal.listEventsInRange(
-              [target.id],
-              range.start,
-              range.end,
-              DAV_MAX_RANGE_ROWS,
-            )
-          : await repos.cal.listEvents(target.ownerUserId, {
-              calendarId: target.id,
-              limit: DAV_MAX_RANGE_ROWS,
-            });
-      const responses = events.map((ev) => {
-        const ics = generateIcalendar({
-          events: [eventRecordToIcalEvent(ev, !canWrite, actor.user.email)],
+      if (!calendarQueryMatchesVevent(xml)) {
+        return c.body(buildMultiStatusXml([], syncToken), 207, {
+          "Content-Type": "application/xml; charset=utf-8",
         });
+      }
+      const range = parseTimeRangeFromReport(xml);
+      const events = await repos.cal.listEventsByCalendarId(target.id, {
+        ...(range?.start ? { start: range.start } : {}),
+        ...(range?.end ? { end: range.end } : {}),
+        limit: DAV_MAX_RANGE_ROWS,
+      });
+      const responses = events.map((ev) => {
+        const hrefSeg = eventDavHrefSegment(ev);
         return `  <d:response>
-    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(ev.uid)}.ics</d:href>
+    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(ev.etag)}</d:getetag>
-        <c:calendar-data>${xmlEscape(ics)}</c:calendar-data>
+${renderEventPropXml(ev)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -8008,12 +8453,12 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
   };
 
   app.on(
-    ["OPTIONS", "GET", "HEAD", "PROPFIND", "REPORT", "MKCALENDAR"],
+    ["OPTIONS", "GET", "HEAD", "PROPFIND", "PROPPATCH", "REPORT", "MKCALENDAR", "MKCOL", "DELETE"],
     "/dav/calendars/:id",
     handleCalendarCollection,
   );
   app.on(
-    ["OPTIONS", "GET", "HEAD", "PROPFIND", "REPORT", "MKCALENDAR"],
+    ["OPTIONS", "GET", "HEAD", "PROPFIND", "PROPPATCH", "REPORT", "MKCALENDAR", "MKCOL", "DELETE"],
     "/dav/calendars/:id/",
     handleCalendarCollection,
   );
@@ -8067,10 +8512,12 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         return c.json({ error: "Write permission required for this calendar" }, 403);
       }
 
-      const rawUid = decodeURIComponent(c.req.param("uid"));
-      const uid = rawUid.replace(/\.ics$/i, "");
+      const rawHref = decodeURIComponent(c.req.param("uid"));
+      const uid = rawHref.replace(/\.ics$/i, "");
 
       const findEvent = async () => {
+        const byHref = await repos.cal.getEventByDavHref(target.id, rawHref);
+        if (byHref) return byHref;
         const byUid = await repos.cal.getEventByUid(target.id, uid);
         if (byUid) return byUid;
         const byId = await repos.cal.getEventById(uid);
@@ -8080,9 +8527,11 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (c.req.method === "GET" || c.req.method === "HEAD") {
         const ev = await findEvent();
         if (!ev) return c.json({ error: "Event not found" }, 404);
-        const ics = generateIcalendar({
-          events: [eventRecordToIcalEvent(ev, !canWrite, actor.user.email)],
-        });
+        const ifNoneMatch = c.req.header("If-None-Match")?.trim();
+        if (ifNoneMatch && etagMatchesHeader(ev.etag, ifNoneMatch)) {
+          return c.body(null, 304, { ETag: ev.etag });
+        }
+        const ics = eventRecordToCalDavIcs(ev, canWrite, actor.user.email);
         if (c.req.method === "HEAD") {
           return c.body(null, 200, {
             "Content-Type": "text/calendar; charset=utf-8",
@@ -8098,9 +8547,10 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (c.req.method === "PROPFIND") {
         const ev = await findEvent();
         if (!ev) return c.json({ error: "Event not found" }, 404);
+        const hrefSeg = eventDavHrefSegment(ev);
         const xml = buildMultiStatusXml([
           `  <d:response>
-    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(ev.uid)}.ics</d:href>
+    <d:href>/dav/calendars/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
         <d:resourcetype/>
@@ -8130,25 +8580,62 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
 
         const effectiveUid = firstEvent.uid || uid;
         const existing =
-          (await repos.cal.getEventByUid(target.id, effectiveUid)) ?? (await findEvent());
+          (await repos.cal.getEventByDavHref(target.id, rawHref)) ??
+          (await repos.cal.getEventByUid(target.id, effectiveUid)) ??
+          (await findEvent());
 
         const ifNoneMatch = c.req.header("If-None-Match")?.trim();
         const ifMatch = c.req.header("If-Match")?.trim();
-
-        if (ifNoneMatch === "*" && existing) {
-          return c.json({ error: "Resource already exists" }, 412);
-        }
-        if (ifMatch) {
-          if (!existing || !etagMatchesHeader(existing.etag, ifMatch)) {
-            return c.json({ error: "Precondition failed: ETag mismatch" }, 412);
-          }
-        }
 
         const attendees: CalendarEventAttendee[] = (firstEvent.attendees ?? []).map((a) => ({
           email: a.email,
           status: mapPartStatToRsvp(a.partstat),
         }));
-        const rruleStr = formatRruleString(firstEvent.rrule);
+        const rruleStr = firstEvent.rrule ? formatRrule(firstEvent.rrule) : null;
+        const effectiveTimezone =
+          firstEvent.tzid ||
+          firstEvent.dtstartTzid ||
+          existing?.timezone ||
+          target.timezone ||
+          "UTC";
+
+        if (ifNoneMatch === "*") {
+          if (existing) {
+            return c.json({ error: "Resource already exists" }, 412);
+          }
+          try {
+            const created = await repos.cal.createEventStrict({
+              calendarId: target.id,
+              ownerUserId: target.ownerUserId,
+              uid: effectiveUid,
+              title: firstEvent.summary || "Untitled Event",
+              startsAt: firstEvent.dtstart,
+              endsAt: firstEvent.dtend,
+              allDay: Boolean(firstEvent.allDay),
+              timezone: effectiveTimezone,
+              rrule: rruleStr,
+              location: firstEvent.location ?? "",
+              description: firstEvent.description ?? "",
+              attendees,
+              exdates: firstEvent.exdates ?? [],
+              rawIcs: bodyRead.text,
+              davHref: rawHref,
+            });
+            await runtime.appendAudit(repos, actor, "dav.calendars.put", `event:${created.id}`);
+            return c.body(null, 201, { ETag: created.etag });
+          } catch (err) {
+            if (err instanceof CalendarEventConflictError) {
+              return c.json({ error: "Resource already exists" }, 412);
+            }
+            throw err;
+          }
+        }
+
+        if (ifMatch) {
+          if (!existing || !etagMatchesHeader(existing.etag, ifMatch)) {
+            return c.json({ error: "Precondition failed: ETag mismatch" }, 412);
+          }
+        }
 
         if (existing) {
           const updated = await repos.cal.updateEvent(
@@ -8158,13 +8645,16 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               startsAt: firstEvent.dtstart,
               endsAt: firstEvent.dtend,
               allDay: Boolean(firstEvent.allDay),
+              timezone: effectiveTimezone,
               rrule: rruleStr,
               location: firstEvent.location ?? "",
               description: firstEvent.description ?? "",
               attendees,
               exdates: firstEvent.exdates ?? [],
+              rawIcs: bodyRead.text,
+              davHref: rawHref,
             },
-            ifMatch && ifMatch !== "*" ? formatQuotedEtag(ifMatch) : undefined,
+            ifMatch && ifMatch !== "*" ? existing.etag : undefined,
           );
           if (!updated.ok) {
             return c.json({ error: "Precondition failed: ETag mismatch" }, 412);
@@ -8173,22 +8663,32 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
           return c.body(null, 204, { ETag: updated.event.etag });
         }
 
-        const created = await repos.cal.createEvent({
-          calendarId: target.id,
-          ownerUserId: target.ownerUserId,
-          uid: effectiveUid,
-          title: firstEvent.summary || "Untitled Event",
-          startsAt: firstEvent.dtstart,
-          endsAt: firstEvent.dtend,
-          allDay: Boolean(firstEvent.allDay),
-          rrule: rruleStr,
-          location: firstEvent.location ?? "",
-          description: firstEvent.description ?? "",
-          attendees,
-          exdates: firstEvent.exdates ?? [],
-        });
-        await runtime.appendAudit(repos, actor, "dav.calendars.put", `event:${created.id}`);
-        return c.body(null, 201, { ETag: created.etag });
+        try {
+          const created = await repos.cal.createEventStrict({
+            calendarId: target.id,
+            ownerUserId: target.ownerUserId,
+            uid: effectiveUid,
+            title: firstEvent.summary || "Untitled Event",
+            startsAt: firstEvent.dtstart,
+            endsAt: firstEvent.dtend,
+            allDay: Boolean(firstEvent.allDay),
+            timezone: effectiveTimezone,
+            rrule: rruleStr,
+            location: firstEvent.location ?? "",
+            description: firstEvent.description ?? "",
+            attendees,
+            exdates: firstEvent.exdates ?? [],
+            rawIcs: bodyRead.text,
+            davHref: rawHref,
+          });
+          await runtime.appendAudit(repos, actor, "dav.calendars.put", `event:${created.id}`);
+          return c.body(null, 201, { ETag: created.etag });
+        } catch (err) {
+          if (err instanceof CalendarEventConflictError) {
+            return c.json({ error: "Resource conflict" }, 412);
+          }
+          throw err;
+        }
       }
 
       if (c.req.method === "DELETE") {
@@ -8200,7 +8700,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         }
         const del = await repos.cal.deleteEvent(
           existing.id,
-          ifMatch && ifMatch !== "*" ? formatQuotedEtag(ifMatch) : undefined,
+          ifMatch && ifMatch !== "*" ? existing.etag : undefined,
         );
         if (!del.ok) {
           return c.json(
@@ -8235,6 +8735,8 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       <d:prop>
         <d:resourcetype><d:collection/></d:resourcetype>
         <d:displayname>Address Books</d:displayname>
+        <d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>
+        <card:addressbook-home-set><d:href>/dav/addressbooks/</d:href></card:addressbook-home-set>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -8243,15 +8745,19 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
 
     if (depth !== "0") {
       for (const b of books) {
+        const [syncSeq, dbPerm] = await Promise.all([
+          repos.cal.getDavSyncSeq("addressbook", b.id),
+          getAddressBookDbPermission(repos, actor.user.id, b),
+        ]);
+        const canWrite =
+          dbPerm === "write" &&
+          hasDavCollectionGrant(actor, [b.id, `addressbook:${b.id}`], "write");
+        const bookSyncToken = formatDavSyncToken("addressbook", b.id, syncSeq);
         responses.push(`  <d:response>
     <d:href>/dav/addressbooks/${encodeURIComponent(b.id)}/</d:href>
     <d:propstat>
       <d:prop>
-        <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
-        <d:displayname>${xmlEscape(b.name)}</d:displayname>
-        <cs:getctag>${xmlEscape(b.ctag)}</cs:getctag>
-        <d:sync-token>https://tower.local/sync/abk/${xmlEscape(b.ctag)}</d:sync-token>
-        <d:getetag>"${xmlEscape(b.ctag)}"</d:getetag>
+${buildAddressBookCollectionPropsXml(b, bookSyncToken, canWrite)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -8290,7 +8796,8 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         return c.json({ error: "Address book collection already exists" }, 405);
       }
       const xmlBody = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
-      const rawXml = xmlBody.ok ? xmlBody.text : "";
+      if (!xmlBody.ok) return c.json({ error: xmlBody.error }, xmlBody.status);
+      const rawXml = xmlBody.text;
       const displayName = extractXmlTagText(rawXml, "displayname") || bookId;
       const description = extractXmlTagText(rawXml, "addressbook-description") || "";
       const created = await repos.cal.createAddressBook({
@@ -8309,6 +8816,83 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         ETag: `"${created.ctag}"`,
         Location: `/dav/addressbooks/${encodeURIComponent(created.id)}/`,
       });
+    }
+
+    if (c.req.method === "PROPPATCH") {
+      const auth = await authenticateDav(c, "card", "write");
+      if (!auth.ok) return auth.response;
+      const { repos, actor } = auth;
+      const target = await resolveUserAddressBook(repos, actor, c.req.param("id") ?? "");
+      if (!target) return c.json({ error: "Address book not found" }, 404);
+      const dbPerm = await getAddressBookDbPermission(repos, actor.user.id, target);
+      if (
+        dbPerm !== "write" ||
+        !hasDavCollectionGrant(actor, [target.id, `addressbook:${target.id}`], "write")
+      ) {
+        return c.json({ error: "Write permission required for this address book" }, 403);
+      }
+      const xmlBody = await readRequestTextWithLimit(c.req.raw, DAV_MAX_BODY_BYTES);
+      if (!xmlBody.ok) return c.json({ error: xmlBody.error }, xmlBody.status);
+      const rawXml = xmlBody.text;
+
+      const nameProp = extractOptionalXmlTagText(rawXml, "displayname");
+      const descProp = extractOptionalXmlTagText(rawXml, "addressbook-description");
+      const patch: { name?: string; description?: string } = {};
+      const updatedTags: string[] = [];
+      if (nameProp.present && nameProp.value.trim()) {
+        patch.name = nameProp.value.trim();
+        updatedTags.push("<d:displayname/>");
+      }
+      if (descProp.present) {
+        patch.description = descProp.value;
+        updatedTags.push("<card:addressbook-description/>");
+      }
+      if (Object.keys(patch).length > 0) {
+        await repos.cal.updateAddressBook(target.id, patch);
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "dav.addressbooks.proppatch",
+          `addressbook:${target.id}`,
+        );
+      }
+      const propXml = updatedTags.length > 0 ? updatedTags.join("") : "<d:displayname/>";
+      return c.body(
+        buildMultiStatusXml([
+          `  <d:response>
+    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/</d:href>
+    <d:propstat>
+      <d:prop>${propXml}</d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>`,
+        ]),
+        207,
+        { "Content-Type": "application/xml; charset=utf-8" },
+      );
+    }
+
+    if (c.req.method === "DELETE") {
+      const auth = await authenticateDav(c, "card", "write");
+      if (!auth.ok) return auth.response;
+      const { repos, actor } = auth;
+      const target = await resolveUserAddressBook(repos, actor, c.req.param("id") ?? "");
+      if (!target) return c.json({ error: "Address book not found" }, 404);
+      if (
+        target.ownerUserId !== actor.user.id ||
+        !hasDavCollectionGrant(actor, [target.id, `addressbook:${target.id}`], "write")
+      ) {
+        return c.json({ error: "Only the owner can delete this address book collection" }, 403);
+      }
+      const deleted = await repos.cal.deleteAddressBook(target.id);
+      if (!deleted) return c.json({ error: "Address book not found" }, 404);
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "dav.addressbooks.delete_collection",
+        `addressbook:${target.id}`,
+      );
+      return c.body(null, 204);
     }
 
     const auth = await authenticateDav(c, "card", "read");
@@ -8337,20 +8921,32 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       );
     }
 
-    const syncToken = `https://tower.local/sync/abk/${target.ctag}`;
+    const [currentSyncSeq, dbPerm] = await Promise.all([
+      repos.cal.getDavSyncSeq("addressbook", target.id),
+      getAddressBookDbPermission(repos, actor.user.id, target),
+    ]);
+    const canWrite =
+      dbPerm === "write" &&
+      hasDavCollectionGrant(actor, [target.id, `addressbook:${target.id}`], "write");
+    const syncToken = formatDavSyncToken("addressbook", target.id, currentSyncSeq);
 
     if (c.req.method === "GET" || c.req.method === "HEAD") {
+      const colEtag = `"${target.ctag}"`;
+      const ifNoneMatch = c.req.header("If-None-Match")?.trim();
+      if (ifNoneMatch && etagMatchesHeader(colEtag, ifNoneMatch)) {
+        return c.body(null, 304, { ETag: colEtag });
+      }
       const cards = await repos.cal.listContactCards(target.id);
       const vcardsText = cards.map(cardToVcardText).join("");
       if (c.req.method === "HEAD") {
         return c.body(null, 200, {
           "Content-Type": "text/vcard; charset=utf-8",
-          ETag: `"${target.ctag}"`,
+          ETag: colEtag,
         });
       }
       return c.text(vcardsText, 200, {
         "Content-Type": "text/vcard; charset=utf-8",
-        ETag: `"${target.ctag}"`,
+        ETag: colEtag,
       });
     }
 
@@ -8361,11 +8957,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/</d:href>
     <d:propstat>
       <d:prop>
-        <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
-        <d:displayname>${xmlEscape(target.name)}</d:displayname>
-        <cs:getctag>${xmlEscape(target.ctag)}</cs:getctag>
-        <d:sync-token>${xmlEscape(syncToken)}</d:sync-token>
-        <d:getetag>"${xmlEscape(target.ctag)}"</d:getetag>
+${buildAddressBookCollectionPropsXml(target, syncToken, canWrite)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -8374,8 +8966,9 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (depth !== "0") {
         const cards = await repos.cal.listContactCards(target.id);
         for (const card of cards) {
+          const hrefSeg = cardDavHrefSegment(card);
           responses.push(`  <d:response>
-    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(card.uid)}.vcf</d:href>
+    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
         <d:resourcetype/>
@@ -8398,27 +8991,77 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       const xml = bodyRead.text;
       const isSync = /<(?:[a-zA-Z0-9_-]+:)?sync-collection\b/i.test(xml);
       const isMultiget = /<(?:[a-zA-Z0-9_-]+:)?addressbook-multiget\b/i.test(xml);
+      const reqProps = parseRequestedDavProps(xml, "address-data");
+
+      const renderCardPropXml = (card: ContactCardRecord) => {
+        const parts: string[] = [];
+        if (reqProps.includeEtag) {
+          parts.push(`        <d:getetag>${xmlEscape(card.etag)}</d:getetag>`);
+        }
+        if (reqProps.includeContentType) {
+          parts.push("        <d:getcontenttype>text/vcard; charset=utf-8</d:getcontenttype>");
+        }
+        if (reqProps.includeData) {
+          parts.push(
+            `        <card:address-data>${xmlEscape(cardToVcardText(card))}</card:address-data>`,
+          );
+        }
+        return parts.join("\n");
+      };
 
       if (isSync) {
         const clientToken = extractXmlTagText(xml, "sync-token") ?? "";
-        if (clientToken === syncToken) {
+        const parsedToken = parseDavSyncToken(
+          clientToken,
+          "addressbook",
+          target.id,
+          currentSyncSeq,
+        );
+        if (parsedToken.kind === "invalid") {
+          return davInvalidSyncTokenResponse(c);
+        }
+        if (parsedToken.kind === "up_to_date") {
           return c.body(buildMultiStatusXml([], syncToken), 207, {
             "Content-Type": "application/xml; charset=utf-8",
           });
         }
         const cards = await repos.cal.listContactCards(target.id);
-        const responses = cards.map(
-          (card) => `  <d:response>
-    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(card.uid)}.vcf</d:href>
+        const liveHrefSet = new Set<string>();
+        const responses = cards.map((card) => {
+          const hrefSeg = cardDavHrefSegment(card);
+          const fullHref = `/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}`;
+          liveHrefSet.add(fullHref);
+          return `  <d:response>
+    <d:href>${fullHref}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(card.etag)}</d:getetag>
-        <card:address-data>${xmlEscape(cardToVcardText(card))}</card:address-data>
+${renderCardPropXml(card)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
-  </d:response>`,
-        );
+  </d:response>`;
+        });
+
+        if (parsedToken.kind === "delta") {
+          const tombstones = await repos.cal.listDavTombstonesSince(
+            "addressbook",
+            target.id,
+            parsedToken.sinceSeq,
+          );
+          const emittedTombHrefs = new Set<string>();
+          for (const tomb of tombstones) {
+            const tombHref = tomb.resourceHref.startsWith("/")
+              ? tomb.resourceHref
+              : `/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(tomb.resourceHref)}`;
+            if (liveHrefSet.has(tombHref) || emittedTombHrefs.has(tombHref)) continue;
+            emittedTombHrefs.add(tombHref);
+            responses.push(`  <d:response>
+    <d:href>${xmlEscape(tombHref)}</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>`);
+          }
+        }
+
         return c.body(buildMultiStatusXml(responses, syncToken), 207, {
           "Content-Type": "application/xml; charset=utf-8",
         });
@@ -8446,17 +9089,25 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
           } catch {
             decoded = lastSeg;
           }
-          return { href, key: decoded.replace(/\.vcf$/i, "") };
+          return { href, seg: decoded, key: decoded.replace(/\.vcf$/i, "") };
         });
         const matchedCards = await repos.cal.listContactCardsByUidsOrIds(
           target.id,
           hrefKeys.map((h) => h.key),
         );
+        const byDavHref = new Map<string, ContactCardRecord>();
+        for (const card of matchedCards) {
+          if (card.davHref) byDavHref.set(card.davHref, card);
+        }
         const byUid = new Map(matchedCards.map((card) => [card.uid, card]));
         const byId = new Map(matchedCards.map((card) => [card.id, card]));
         const responses: string[] = [];
-        for (const { href, key } of hrefKeys) {
-          const card = byUid.get(key) ?? byId.get(key);
+        for (const { href, seg, key } of hrefKeys) {
+          const card =
+            byDavHref.get(seg) ??
+            (await repos.cal.getContactCardByDavHref(target.id, seg)) ??
+            byUid.get(key) ??
+            byId.get(key);
           if (!card) {
             responses.push(`  <d:response>
     <d:href>${xmlEscape(href)}</d:href>
@@ -8468,8 +9119,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     <d:href>${xmlEscape(href)}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(card.etag)}</d:getetag>
-        <card:address-data>${xmlEscape(cardToVcardText(card))}</card:address-data>
+${renderCardPropXml(card)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -8483,18 +9133,18 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       // addressbook-query (default REPORT)
       const textMatch = extractXmlTagText(xml, "text-match") ?? undefined;
       const cards = await repos.cal.listContactCards(target.id, textMatch, DAV_MAX_RANGE_ROWS);
-      const responses = cards.map(
-        (card) => `  <d:response>
-    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(card.uid)}.vcf</d:href>
+      const responses = cards.map((card) => {
+        const hrefSeg = cardDavHrefSegment(card);
+        return `  <d:response>
+    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
-        <d:getetag>${xmlEscape(card.etag)}</d:getetag>
-        <card:address-data>${xmlEscape(cardToVcardText(card))}</card:address-data>
+${renderCardPropXml(card)}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
-  </d:response>`,
-      );
+  </d:response>`;
+      });
       return c.body(buildMultiStatusXml(responses, syncToken), 207, {
         "Content-Type": "application/xml; charset=utf-8",
       });
@@ -8504,12 +9154,12 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
   };
 
   app.on(
-    ["OPTIONS", "GET", "HEAD", "PROPFIND", "REPORT", "MKCOL"],
+    ["OPTIONS", "GET", "HEAD", "PROPFIND", "PROPPATCH", "REPORT", "MKCOL", "DELETE"],
     "/dav/addressbooks/:id",
     handleAddressBookCollection,
   );
   app.on(
-    ["OPTIONS", "GET", "HEAD", "PROPFIND", "REPORT", "MKCOL"],
+    ["OPTIONS", "GET", "HEAD", "PROPFIND", "PROPPATCH", "REPORT", "MKCOL", "DELETE"],
     "/dav/addressbooks/:id/",
     handleAddressBookCollection,
   );
@@ -8554,10 +9204,12 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
         return c.json({ error: "Write permission required for this address book" }, 403);
       }
 
-      const rawUid = decodeURIComponent(c.req.param("uid"));
-      const uid = rawUid.replace(/\.vcf$/i, "");
+      const rawHref = decodeURIComponent(c.req.param("uid"));
+      const uid = rawHref.replace(/\.vcf$/i, "");
 
       const findCard = async (): Promise<ContactCardRecord | null> => {
+        const byHref = await repos.cal.getContactCardByDavHref(target.id, rawHref);
+        if (byHref) return byHref;
         const byUid = await repos.cal.getContactCardByUid(target.id, uid);
         if (byUid) return byUid;
         const all = await repos.cal.listContactCards(target.id);
@@ -8567,6 +9219,10 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (c.req.method === "GET" || c.req.method === "HEAD") {
         const card = await findCard();
         if (!card) return c.json({ error: "Contact card not found" }, 404);
+        const ifNoneMatch = c.req.header("If-None-Match")?.trim();
+        if (ifNoneMatch && etagMatchesHeader(card.etag, ifNoneMatch)) {
+          return c.body(null, 304, { ETag: card.etag });
+        }
         const vcf = cardToVcardText(card);
         if (c.req.method === "HEAD") {
           return c.body(null, 200, {
@@ -8583,9 +9239,10 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
       if (c.req.method === "PROPFIND") {
         const card = await findCard();
         if (!card) return c.json({ error: "Contact card not found" }, 404);
+        const hrefSeg = cardDavHrefSegment(card);
         const xml = buildMultiStatusXml([
           `  <d:response>
-    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(card.uid)}.vcf</d:href>
+    <d:href>/dav/addressbooks/${encodeURIComponent(target.id)}/${encodeURIComponent(hrefSeg)}</d:href>
     <d:propstat>
       <d:prop>
         <d:resourcetype/>
@@ -8611,7 +9268,9 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
 
         const effectiveUid = parsed.uid || uid;
         const existing =
-          (await repos.cal.getContactCardByUid(target.id, effectiveUid)) ?? (await findCard());
+          (await repos.cal.getContactCardByDavHref(target.id, rawHref)) ??
+          (await repos.cal.getContactCardByUid(target.id, effectiveUid)) ??
+          (await findCard());
 
         const ifNoneMatch = c.req.header("If-None-Match")?.trim();
         const ifMatch = c.req.header("If-Match")?.trim();
@@ -8628,6 +9287,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             phone: parsed.tels[0]?.value ?? "",
             organization: parsed.org ?? "",
             rawVcard: bodyRead.text,
+            davHref: rawHref,
           });
           if (!created.ok) {
             return c.json({ error: "Resource already exists" }, 412);
@@ -8658,6 +9318,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             phone: parsed.tels[0]?.value ?? "",
             organization: parsed.org ?? "",
             rawVcard: bodyRead.text,
+            davHref: rawHref,
             ...(ifMatch && ifMatch !== "*" && existing ? { expectedEtag: existing.etag } : {}),
           });
         } catch (err) {

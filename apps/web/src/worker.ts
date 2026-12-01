@@ -4386,6 +4386,20 @@ export default {
       }
     }
 
+    const methodUpper = request.method.toUpperCase();
+    if (
+      url.pathname === "/" &&
+      (methodUpper === "PROPFIND" ||
+        methodUpper === "OPTIONS" ||
+        methodUpper === "REPORT" ||
+        methodUpper === "MKCALENDAR" ||
+        methodUpper === "MKCOL" ||
+        methodUpper === "PROPPATCH")
+    ) {
+      const api = getSharedTowerApi(env);
+      return api.fetch(request, env, ctx);
+    }
+
     if (isReservedBackendPath(url.pathname)) {
       const api = getSharedTowerApi(env);
       return api.fetch(request, env, ctx);

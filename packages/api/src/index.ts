@@ -8,6 +8,7 @@ import {
   TowerHttpError,
   TowerRuntime,
 } from "./context.ts";
+import { createTowerOrpcHandlers } from "./orpc/handler.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerChatAgentRoutes } from "./routes/chat-agents.ts";
 import { registerIdpScimRoutes } from "./routes/idp-scim.ts";
@@ -39,6 +40,12 @@ export {
   ROUTE_POLICY_MANIFEST,
   type RoutePolicyMeta,
 } from "./manifest.ts";
+export { createTowerOrpcHandlers, generateOrpcOpenApiSpec } from "./orpc/handler.ts";
+export {
+  createTowerOrpcRouter,
+  type TowerOrpcContext,
+  type TowerOrpcRouter,
+} from "./orpc/router.ts";
 
 const CSRF_MUTATING_METHODS = new Set([
   "POST",
@@ -58,6 +65,8 @@ function isCsrfProtectedPath(pathname: string): boolean {
   return (
     pathname.startsWith("/api/") ||
     pathname === "/api" ||
+    pathname.startsWith("/rpc/") ||
+    pathname === "/rpc" ||
     pathname.startsWith("/jmap/") ||
     pathname === "/jmap" ||
     pathname.startsWith("/dav/") ||
@@ -262,6 +271,38 @@ export function createTowerApi(
   registerChatAgentRoutes(app, runtime);
   registerProtocolRoutes(app, runtime);
   registerOpsComplianceRoutes(app, runtime);
+
+  // Track 2: Contract-first oRPC (/rpc/*), OpenAPI 3.1.1 REST (/api/v2/*), & spec (/api/v1/rpc/openapi.json)
+  const orpcHandlers = createTowerOrpcHandlers(runtime);
+
+  app.get("/api/v1/rpc/openapi.json", async (c) => {
+    const spec = await orpcHandlers.getOpenApiSpec();
+    return c.json(spec, 200, {
+      "Cache-Control": "public, max-age=300",
+    });
+  });
+
+  app.all("/rpc/*", async (c, next) => {
+    const result = await orpcHandlers.rpcHandler.handle(c.req.raw, {
+      prefix: "/rpc",
+      context: { request: c.req.raw, honoContext: c },
+    });
+    if (result.matched) {
+      return result.response;
+    }
+    await next();
+  });
+
+  app.all("/api/v2/*", async (c, next) => {
+    const result = await orpcHandlers.openApiHandler.handle(c.req.raw, {
+      prefix: "/api/v2",
+      context: { request: c.req.raw, honoContext: c },
+    });
+    if (result.matched) {
+      return result.response;
+    }
+    await next();
+  });
 
   return app;
 }

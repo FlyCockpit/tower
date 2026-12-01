@@ -61,6 +61,7 @@ import {
   type WorkspaceSectionId,
 } from "../lib/workspace-routes.ts";
 import { type RealtimeEvent, useRealtimeSocket } from "./hooks/useRealtimeSocket.ts";
+import { isOrpcUnauthorizedError, towerRpc } from "./lib/orpc-client.ts";
 import { type ComposePrefill, MailView, type PendingSendJob } from "./views/MailView.tsx";
 import type { MailboxOption } from "./views/SettingsConnectionsView.tsx";
 
@@ -507,23 +508,96 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     }
   }, []);
 
-  const refreshWorkspace = useCallback(async () => {
-    const wsRes = await fetch("/api/v1/workspace");
+  const redirectToLogin = useCallback(() => {
+    if (typeof window !== "undefined") {
+      const currentPath = `${window.location.pathname}${window.location.search}`;
+      window.location.assign(`/login?next=${encodeURIComponent(currentPath || "/")}`);
+    }
+  }, []);
 
-    if (wsRes.status === 401) {
-      if (typeof window !== "undefined") {
-        const currentPath = `${window.location.pathname}${window.location.search}`;
-        window.location.assign(`/login?next=${encodeURIComponent(currentPath || "/")}`);
+  const refreshWorkspace = useCallback(async () => {
+    const [overviewResult, wsRes] = await Promise.all([
+      towerRpc.workspace.overview().then(
+        (data) => ({ ok: true as const, data }),
+        (err: unknown) => ({ ok: false as const, err }),
+      ),
+      fetch("/api/v1/workspace").catch(() => null),
+    ]);
+
+    if (!overviewResult.ok && isOrpcUnauthorizedError(overviewResult.err)) {
+      if (!wsRes || wsRes.status === 401) {
+        redirectToLogin();
+        return;
       }
+    }
+
+    if (wsRes?.status === 401) {
+      redirectToLogin();
       return;
     }
 
-    if (wsRes.ok) {
-      setWorkspace((await wsRes.json()) as WorkspacePayload);
+    const overview = overviewResult.ok ? overviewResult.data : null;
+    const overviewFolders: MailFolderSummary[] | null =
+      overview && overview.folders.length > 0
+        ? overview.folders.map((folder) => ({
+            id: folder.id,
+            name: folder.name,
+            kind: folder.kind === "custom" ? "custom" : "system",
+            ...(typeof folder.color === "string" ? { color: folder.color } : {}),
+            unreadCount: typeof folder.unreadCount === "number" ? folder.unreadCount : 0,
+            totalCount: typeof folder.totalCount === "number" ? folder.totalCount : 0,
+          }))
+        : null;
+
+    if (wsRes?.ok) {
+      const wsData = (await wsRes.json()) as WorkspacePayload;
+      setWorkspace(
+        overview
+          ? {
+              ...wsData,
+              appName: overview.appName || wsData.appName,
+              primaryDomain: overview.primaryDomain || wsData.primaryDomain,
+              user: {
+                ...wsData.user,
+                ...overview.user,
+              },
+              mail: {
+                ...wsData.mail,
+                folders: overviewFolders ?? wsData.mail.folders,
+              },
+              capabilities: {
+                ...wsData.capabilities,
+                ...overview.capabilities,
+              },
+            }
+          : wsData,
+      );
       void refreshMailboxes();
       void refreshBranding();
+    } else if (overview) {
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              appName: overview.appName || prev.appName,
+              primaryDomain: overview.primaryDomain || prev.primaryDomain,
+              user: {
+                ...prev.user,
+                ...overview.user,
+              },
+              mail: {
+                ...prev.mail,
+                folders: overviewFolders ?? prev.mail.folders,
+              },
+              capabilities: {
+                ...prev.capabilities,
+                ...overview.capabilities,
+              },
+            }
+          : prev,
+      );
     }
-  }, [refreshBranding, refreshMailboxes]);
+  }, [redirectToLogin, refreshBranding, refreshMailboxes]);
 
   const refreshAdminOverview = useCallback(async () => {
     const adminRes = await fetch("/api/v1/admin/overview");

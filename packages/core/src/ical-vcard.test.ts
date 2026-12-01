@@ -6,10 +6,13 @@ import {
   createItipReply,
   expandRruleOccurrences,
   extractVcardSearchKeys,
+  formatRrule,
   generateIcalendar,
+  generateVfreebusyIcalendar,
   type IcalEvent,
   mergeVcardFields,
   parseIcalendar,
+  parseRrule,
   parseVcard,
   parseVcards,
 } from "./index.ts";
@@ -294,8 +297,9 @@ describe("@tower/core iCalendar (RFC 5545) & vCard 3.0/4.0", () => {
     const parsed = parseIcalendar(tzIcs);
     expect(parsed.events).toHaveLength(1);
     const ev = parsed.events[0];
-    expect(ev?.dtstart).toBe("2026-12-01T09:30:00.000Z");
-    expect(ev?.dtend).toBe("2026-12-01T08:00:00.000Z");
+    // 09:30 EST (UTC-5) -> 14:30Z; 08:00 PST (UTC-8) -> 16:00Z
+    expect(ev?.dtstart).toBe("2026-12-01T14:30:00.000Z");
+    expect(ev?.dtend).toBe("2026-12-01T16:00:00.000Z");
     expect(ev?.dtstartTzid).toBe("America/New_York");
     expect(ev?.dtendTzid).toBe("America/Los_Angeles");
     expect(ev?.tzid).toBe("America/New_York");
@@ -305,6 +309,8 @@ describe("@tower/core iCalendar (RFC 5545) & vCard 3.0/4.0", () => {
     expect(regenerated).toContain("DTEND;TZID=America/Los_Angeles:20261201T080000");
 
     const reparsed = parseIcalendar(regenerated);
+    expect(reparsed.events[0]?.dtstart).toBe("2026-12-01T14:30:00.000Z");
+    expect(reparsed.events[0]?.dtend).toBe("2026-12-01T16:00:00.000Z");
     expect(reparsed.events[0]?.dtstartTzid).toBe("America/New_York");
     expect(reparsed.events[0]?.dtendTzid).toBe("America/Los_Angeles");
   });
@@ -365,5 +371,305 @@ describe("@tower/core iCalendar (RFC 5545) & vCard 3.0/4.0", () => {
     expect(mergedRaw).toContain("BDAY:18151210");
     expect(mergedRaw).toContain("URL:https://analytical.example/ada");
     expect(mergedRaw).toContain("X-CUSTOM-BADGE:gold-tier");
+  });
+
+  it("guards VEVENT properties from nested VALARM blocks and captures alarms cleanly", () => {
+    const icsWithAlarms = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Test//Calendar//EN",
+      "BEGIN:VEVENT",
+      "UID:valarm-guard-1@tower.example",
+      "DTSTART:20261201T150000Z",
+      "DTEND:20261201T160000Z",
+      "SUMMARY:Real Meeting Title",
+      "DESCRIPTION:Real meeting agenda",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-PT15M",
+      "DURATION:PT5M",
+      "REPEAT:2",
+      "SUMMARY:Alarm Popup Title (MUST NOT OVERWRITE)",
+      "DESCRIPTION:Reminder: 15 minutes before (MUST NOT OVERWRITE)",
+      "END:VALARM",
+      "BEGIN:VALARM",
+      "ACTION:EMAIL",
+      "TRIGGER:-PT1H",
+      "SUMMARY:Email Alarm Subject",
+      "DESCRIPTION:Email Alarm Body",
+      "END:VALARM",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const parsed = parseIcalendar(icsWithAlarms);
+    expect(parsed.events).toHaveLength(1);
+    const ev = parsed.events[0];
+    expect(ev?.summary).toBe("Real Meeting Title");
+    expect(ev?.description).toBe("Real meeting agenda");
+    expect(ev?.dtstart).toBe("2026-12-01T15:00:00.000Z");
+    expect(ev?.dtend).toBe("2026-12-01T16:00:00.000Z");
+    expect(ev?.alarms).toHaveLength(2);
+    expect(ev?.alarms?.[0]).toEqual({
+      ACTION: "DISPLAY",
+      TRIGGER: "-PT15M",
+      DURATION: "PT5M",
+      REPEAT: "2",
+      SUMMARY: "Alarm Popup Title (MUST NOT OVERWRITE)",
+      DESCRIPTION: "Reminder: 15 minutes before (MUST NOT OVERWRITE)",
+    });
+    expect(ev?.alarms?.[1]?.ACTION).toBe("EMAIL");
+  });
+
+  it("converts TZID wall-clock times accurately across DST/offsets, falls back safely on invalid TZID, and computes DURATION when DTEND is omitted", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Test//Calendar//EN",
+      // Winter EST (UTC-5) with DURATION PT1H30M
+      "BEGIN:VEVENT",
+      "UID:dur-ny-winter@tower.example",
+      "DTSTART;TZID=America/New_York:20261201T090000",
+      "DURATION:PT1H30M",
+      "SUMMARY:Winter Standup",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-PT10M",
+      "DURATION:PT2M",
+      "END:VALARM",
+      "END:VEVENT",
+      // Summer EDT (UTC-4) with DURATION PT30M
+      "BEGIN:VEVENT",
+      "UID:dur-ny-summer@tower.example",
+      "DTSTART;TZID=America/New_York:20260715T090000",
+      "DURATION:PT30M",
+      "SUMMARY:Summer Standup",
+      "END:VEVENT",
+      // Multi-day duration P1DT2H30M in Asia/Tokyo (UTC+9)
+      "BEGIN:VEVENT",
+      "UID:dur-tokyo@tower.example",
+      "DTSTART;TZID=Asia/Tokyo:20261201T090000",
+      "DURATION:P1DT2H30M",
+      "SUMMARY:Tokyo Workshop",
+      "END:VEVENT",
+      // P1D duration
+      "BEGIN:VEVENT",
+      "UID:dur-p1d@tower.example",
+      "DTSTART:20261205T120000Z",
+      "DURATION:P1D",
+      "SUMMARY:24h Maintenance",
+      "END:VEVENT",
+      // Unknown/invalid TZID safe fallback (does not throw)
+      "BEGIN:VEVENT",
+      "UID:invalid-tz@tower.example",
+      "DTSTART;TZID=Mars/Olympus_Mons:20261201T090000",
+      "DURATION:PT1H",
+      "SUMMARY:Martian Sync",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const parsed = parseIcalendar(ics);
+    expect(parsed.events).toHaveLength(5);
+
+    const winter = parsed.events[0];
+    expect(winter?.tzid).toBe("America/New_York");
+    expect(winter?.dtstart).toBe("2026-12-01T14:00:00.000Z");
+    expect(winter?.dtend).toBe("2026-12-01T15:30:00.000Z");
+
+    const summer = parsed.events[1];
+    expect(summer?.tzid).toBe("America/New_York");
+    expect(summer?.dtstart).toBe("2026-07-15T13:00:00.000Z");
+    expect(summer?.dtend).toBe("2026-07-15T13:30:00.000Z");
+
+    const tokyo = parsed.events[2];
+    expect(tokyo?.dtstart).toBe("2026-12-01T00:00:00.000Z");
+    expect(tokyo?.dtend).toBe("2026-12-02T02:30:00.000Z");
+
+    const p1d = parsed.events[3];
+    expect(p1d?.dtstart).toBe("2026-12-05T12:00:00.000Z");
+    expect(p1d?.dtend).toBe("2026-12-06T12:00:00.000Z");
+
+    const invalidTz = parsed.events[4];
+    expect(invalidTz?.tzid).toBe("Mars/Olympus_Mons");
+    expect(invalidTz?.dtstart).toBe("2026-12-01T09:00:00.000Z");
+    expect(invalidTz?.dtend).toBe("2026-12-01T10:00:00.000Z");
+
+    // UTC tzid emits clean Z timestamps (no TZID=UTC), while invalid tzid falls back to UTC Z
+    const utcGenerated = generateIcalendar({
+      events: [
+        {
+          uid: "utc-ev",
+          summary: "UTC Event",
+          dtstart: "2026-12-01T15:00:00.000Z",
+          dtend: "2026-12-01T16:00:00.000Z",
+          tzid: "UTC",
+        },
+        ...(invalidTz ? [invalidTz] : []),
+      ],
+    });
+    expect(utcGenerated).toContain("DTSTART:20261201T150000Z");
+    expect(utcGenerated).toContain("DTEND:20261201T160000Z");
+    expect(utcGenerated).not.toContain("TZID=UTC");
+    expect(utcGenerated).not.toContain("TZID=Mars/Olympus_Mons");
+  });
+
+  it("exports canonical parseRrule and formatRrule supporting positional BYDAY, BYMONTH, negative BYMONTHDAY, and WKST", () => {
+    const parsed = parseRrule(
+      "RRULE:FREQ=MONTHLY;INTERVAL=2;COUNT=5;BYMONTH=1,6,12;BYDAY=2MO,-1FR;BYMONTHDAY=-1;WKST=SU",
+    );
+    expect(parsed).toEqual({
+      freq: "MONTHLY",
+      interval: 2,
+      count: 5,
+      bymonth: [1, 6, 12],
+      byday: ["2MO", "-1FR"],
+      bymonthday: [-1],
+      wkst: "SU",
+    });
+
+    if (!parsed) throw new Error("expected parsed RRULE");
+    const formatted = formatRrule(parsed);
+    expect(formatted).toBe(
+      "FREQ=MONTHLY;INTERVAL=2;COUNT=5;BYMONTH=1,6,12;BYDAY=2MO,-1FR;BYMONTHDAY=-1;WKST=SU",
+    );
+    expect(parseRrule(formatted)).toEqual(parsed);
+
+    const untilRule = parseRrule("FREQ=YEARLY;UNTIL=20301231;BYMONTH=11;BYDAY=4TH");
+    expect(untilRule).toEqual({
+      freq: "YEARLY",
+      until: "2030-12-31T23:59:59.000Z",
+      bymonth: [11],
+      byday: ["4TH"],
+    });
+
+    expect(parseRrule(null)).toBeUndefined();
+    expect(parseRrule("FREQ=HOURLY")).toBeUndefined();
+
+    // WKST affects INTERVAL=2 weekly expansion when dtstart is Sunday
+    const baseEvent: Omit<IcalEvent, "rrule"> = {
+      uid: "wkst-test",
+      summary: "Biweekly Sync",
+      dtstart: "2026-12-06T10:00:00.000Z", // Sunday
+      dtend: "2026-12-06T11:00:00.000Z",
+    };
+    const wkstMo = expandRruleOccurrences(
+      { ...baseEvent, rrule: { freq: "WEEKLY", interval: 2, byday: ["SU", "MO"], wkst: "MO" } },
+      "2026-12-01T00:00:00.000Z",
+      "2026-12-25T00:00:00.000Z",
+    );
+    const wkstSu = expandRruleOccurrences(
+      { ...baseEvent, rrule: { freq: "WEEKLY", interval: 2, byday: ["SU", "MO"], wkst: "SU" } },
+      "2026-12-01T00:00:00.000Z",
+      "2026-12-25T00:00:00.000Z",
+    );
+    expect(wkstMo.map((o) => o.start)).toEqual([
+      "2026-12-06T10:00:00.000Z",
+      "2026-12-14T10:00:00.000Z",
+      "2026-12-20T10:00:00.000Z",
+    ]);
+    expect(wkstSu.map((o) => o.start)).toEqual([
+      "2026-12-06T10:00:00.000Z",
+      "2026-12-07T10:00:00.000Z",
+      "2026-12-20T10:00:00.000Z",
+      "2026-12-21T10:00:00.000Z",
+    ]);
+  });
+
+  it("generates RFC 4791 / RFC 5545 VFREEBUSY iCalendar responses", () => {
+    const vfb = generateVfreebusyIcalendar({
+      dtstart: "2026-12-01T00:00:00.000Z",
+      dtend: "2026-12-02T00:00:00.000Z",
+      dtstamp: "2026-12-01T00:00:00.000Z",
+      organizer: { email: "alice@tower.example", name: "Alice" },
+      busySlots: [
+        { start: "2026-12-01T14:00:00.000Z", end: "2026-12-01T15:00:00.000Z" },
+        { start: "2026-12-01T09:00:00.000Z", end: "2026-12-01T10:30:00.000Z" },
+        // Invalid / zero-length slot must be omitted
+        { start: "2026-12-01T12:00:00.000Z", end: "2026-12-01T12:00:00.000Z" },
+      ],
+    });
+
+    expect(vfb).toContain("BEGIN:VCALENDAR\r\n");
+    expect(vfb).toContain("BEGIN:VFREEBUSY\r\n");
+    expect(vfb).toContain("DTSTART:20261201T000000Z\r\n");
+    expect(vfb).toContain("DTEND:20261202T000000Z\r\n");
+    expect(vfb).toContain("ORGANIZER;CN=Alice:mailto:alice@tower.example\r\n");
+    const firstBusyIdx = vfb.indexOf("FREEBUSY;FBTYPE=BUSY:20261201T090000Z/20261201T103000Z");
+    const secondBusyIdx = vfb.indexOf("FREEBUSY;FBTYPE=BUSY:20261201T140000Z/20261201T150000Z");
+    expect(firstBusyIdx).toBeGreaterThan(-1);
+    expect(secondBusyIdx).toBeGreaterThan(firstBusyIdx);
+    expect(vfb).not.toContain("20261201T120000Z/20261201T120000Z");
+    expect(vfb).toContain("END:VFREEBUSY\r\nEND:VCALENDAR\r\n");
+  });
+
+  it("preserves valueless vCard 3.0 parameters, unescaped structured ORG semicolons, and folds strictly by 75 UTF-8 octets without splitting surrogate pairs", () => {
+    const v3Raw = [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "UID:v3-card-1",
+      "FN:Alice Example 🚀✨🎉",
+      "EMAIL;INTERNET;WORK:alice@example.com",
+      "TEL;CELL;VOICE;PREF:+15551234567",
+      "ORG:Acme Corp;Engineering;Platform",
+      `NOTE:${"日本語テスト🚀".repeat(15)}`,
+      "END:VCARD",
+    ].join("\r\n");
+
+    const parsed = parseVcard(v3Raw);
+    expect(parsed.emails).toEqual([{ value: "alice@example.com", types: ["internet", "work"] }]);
+    expect(parsed.tels).toEqual([{ value: "+15551234567", types: ["cell", "voice", "pref"] }]);
+    expect(parsed.org).toBe("Acme Corp;Engineering;Platform");
+
+    const rebuilt = buildVcard(parsed);
+    // Structured ORG keeps raw `;` separators unescaped
+    expect(rebuilt).toContain("ORG:Acme Corp;Engineering;Platform\r\n");
+    expect(rebuilt).not.toContain("ORG:Acme Corp\\;Engineering");
+
+    // Verify EVERY physical line is <= 75 UTF-8 octets and has ZERO unpaired UTF-16 surrogates
+    const encoder = new TextEncoder();
+    const physicalLines = rebuilt.split("\r\n").filter((l) => l.length > 0);
+    for (const line of physicalLines) {
+      expect(encoder.encode(line).byteLength).toBeLessThanOrEqual(75);
+      // Ensure no lone high or low UTF-16 surrogate
+      for (let i = 0; i < line.length; i++) {
+        const code = line.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = line.charCodeAt(i + 1);
+          expect(next).toBeGreaterThanOrEqual(0xdc00);
+          expect(next).toBeLessThanOrEqual(0xdfff);
+          i += 1;
+        } else {
+          expect(code < 0xdc00 || code > 0xdfff).toBe(true);
+        }
+      }
+    }
+
+    // Round-trip unfolds losslessly with exact emojis & CJK intact
+    const reparsed = parseVcard(rebuilt);
+    expect(reparsed.fn).toBe("Alice Example 🚀✨🎉");
+    expect(reparsed.note).toBe("日本語テスト🚀".repeat(15));
+    expect(reparsed.org).toBe("Acme Corp;Engineering;Platform");
+    expect(reparsed.emails).toEqual(parsed.emails);
+    expect(reparsed.tels).toEqual(parsed.tels);
+
+    // Also verify iCalendar UTF-8 octet folding with emojis and CJK
+    const icsEmoji = generateIcalendar({
+      events: [
+        {
+          uid: "fold-emoji-1",
+          summary: `${"🚀".repeat(25)} Launch Plan 日本語`,
+          description: `${"🎉".repeat(30)} Celebration`,
+          dtstart: "2026-12-01T10:00:00.000Z",
+          dtend: "2026-12-01T11:00:00.000Z",
+        },
+      ],
+    });
+    for (const line of icsEmoji.split("\r\n").filter((l) => l.length > 0)) {
+      expect(encoder.encode(line).byteLength).toBeLessThanOrEqual(75);
+    }
+    const reparsedEmoji = parseIcalendar(icsEmoji);
+    expect(reparsedEmoji.events[0]?.summary).toBe(`${"🚀".repeat(25)} Launch Plan 日本語`);
+    expect(reparsedEmoji.events[0]?.description).toBe(`${"🎉".repeat(30)} Celebration`);
   });
 });

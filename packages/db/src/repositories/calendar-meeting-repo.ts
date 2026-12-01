@@ -2,11 +2,21 @@ import { createId, fromBool, nowIso, parseJson, toBool } from "../utils.ts";
 
 export type EffectiveCalendarPermission = "owner" | "write" | "read" | "freebusy";
 
+export type DavCollectionType = "calendar" | "addressbook";
+
+export interface DavSyncTombstoneRecord {
+  resourceUid: string;
+  resourceHref: string;
+  syncSeq: number;
+  deletedAt: string;
+}
+
 export interface CalendarRecord {
   id: string;
   mailboxId: string | null;
   ownerUserId: string;
   name: string;
+  description?: string;
   color: string;
   timezone: string;
   defaultPrivacy: "default" | "public" | "private";
@@ -17,6 +27,18 @@ export interface CalendarRecord {
 
 export interface UserCalendarRecord extends CalendarRecord {
   permission: EffectiveCalendarPermission;
+}
+
+export class CalendarEventConflictError extends Error {
+  readonly status = 412 as const;
+  readonly code = "CALENDAR_EVENT_CONFLICT" as const;
+  readonly existingEventId?: string;
+
+  constructor(message = "Calendar event UID or href already exists.", existingEventId?: string) {
+    super(message);
+    this.name = "CalendarEventConflictError";
+    this.existingEventId = existingEventId;
+  }
 }
 
 export class ContactCardEtagConflictError extends Error {
@@ -64,6 +86,8 @@ export interface CalendarEventRecord {
   hideGuestList: boolean;
   exdates: string[];
   meetingId: string | null;
+  rawIcs?: string | null;
+  davHref?: string | null;
   etag: string;
   createdAt: string;
   updatedAt: string;
@@ -116,6 +140,7 @@ export interface ContactCardRecord {
   phone: string;
   organization: string;
   rawVcard: string;
+  davHref?: string | null;
   etag: string;
   createdAt: string;
   updatedAt: string;
@@ -163,6 +188,7 @@ interface RawCalendarRow {
   mailbox_id: string | null;
   owner_user_id: string;
   name: string;
+  description?: string;
   color: string;
   timezone: string;
   default_privacy: "default" | "public" | "private";
@@ -199,6 +225,8 @@ interface RawEventRow {
   hide_guest_list?: number;
   exdates_json?: string;
   meeting_id: string | null;
+  raw_ics?: string | null;
+  dav_href?: string | null;
   etag: string;
   created_at: string;
   updated_at: string;
@@ -246,9 +274,17 @@ interface RawCardRow {
   phone: string;
   organization: string;
   raw_vcard: string;
+  dav_href?: string | null;
   etag: string;
   created_at: string;
   updated_at: string;
+}
+
+interface RawDavSyncTombstoneRow {
+  resource_uid: string;
+  resource_href: string;
+  sync_seq: number;
+  deleted_at: string;
 }
 
 interface RawMeetingRow {
@@ -290,6 +326,7 @@ function mapCalendar(row: RawCalendarRow): CalendarRecord {
     mailboxId: row.mailbox_id,
     ownerUserId: row.owner_user_id,
     name: row.name,
+    description: row.description ?? "",
     color: row.color,
     timezone: row.timezone,
     defaultPrivacy: row.default_privacy,
@@ -330,6 +367,8 @@ function mapEvent(row: RawEventRow): CalendarEventRecord {
     hideGuestList: toBool(row.hide_guest_list ?? 0),
     exdates: parseJson<string[]>(row.exdates_json, []),
     meetingId: row.meeting_id,
+    rawIcs: row.raw_ics ?? null,
+    davHref: row.dav_href ?? null,
     etag: row.etag,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -385,6 +424,7 @@ function mapCard(row: RawCardRow): ContactCardRecord {
     phone: row.phone,
     organization: row.organization,
     rawVcard: row.raw_vcard,
+    davHref: row.dav_href ?? null,
     etag: row.etag,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -449,6 +489,80 @@ export class CalendarMeetingRepository {
     this.#db = db;
   }
 
+  // ---- RFC 6578 DAV Sync Counters & Tombstones ----
+
+  async bumpDavSyncSeq(collectionType: DavCollectionType, collectionId: string): Promise<number> {
+    const now = nowIso();
+    const res = await this.#db
+      .prepare(
+        `INSERT INTO dav_sync_counters (collection_type, collection_id, sync_seq, updated_at)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(collection_type, collection_id) DO UPDATE SET
+           sync_seq = dav_sync_counters.sync_seq + 1,
+           updated_at = excluded.updated_at
+         RETURNING sync_seq`,
+      )
+      .bind(collectionType, collectionId, now)
+      .run<{ sync_seq: number }>();
+    const nextSeq = res.results?.[0]?.sync_seq;
+    if (nextSeq !== undefined) {
+      return Number(nextSeq);
+    }
+    return this.getDavSyncSeq(collectionType, collectionId);
+  }
+
+  async getDavSyncSeq(collectionType: DavCollectionType, collectionId: string): Promise<number> {
+    const row = await this.#db
+      .prepare(
+        "SELECT sync_seq FROM dav_sync_counters WHERE collection_type = ? AND collection_id = ?",
+      )
+      .bind(collectionType, collectionId)
+      .first<{ sync_seq: number }>();
+    return Number(row?.sync_seq ?? 0);
+  }
+
+  async recordDavTombstone(
+    collectionType: DavCollectionType,
+    collectionId: string,
+    resourceUid: string,
+    resourceHref: string,
+  ): Promise<number> {
+    const syncSeq = await this.bumpDavSyncSeq(collectionType, collectionId);
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO dav_sync_tombstones (
+          id, collection_type, collection_id, resource_uid, resource_href, sync_seq, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(createId("dtmb"), collectionType, collectionId, resourceUid, resourceHref, syncSeq, now)
+      .run();
+    return syncSeq;
+  }
+
+  async listDavTombstonesSince(
+    collectionType: DavCollectionType,
+    collectionId: string,
+    sinceSeq: number,
+  ): Promise<DavSyncTombstoneRecord[]> {
+    const safeSince = Number.isFinite(sinceSeq) ? Math.trunc(sinceSeq) : 0;
+    const { results } = await this.#db
+      .prepare(
+        `SELECT resource_uid, resource_href, sync_seq, deleted_at
+         FROM dav_sync_tombstones
+         WHERE collection_type = ? AND collection_id = ? AND sync_seq > ?
+         ORDER BY sync_seq ASC, rowid ASC`,
+      )
+      .bind(collectionType, collectionId, safeSince)
+      .all<RawDavSyncTombstoneRow>();
+    return results.map((row) => ({
+      resourceUid: row.resource_uid,
+      resourceHref: row.resource_href,
+      syncSeq: Number(row.sync_seq),
+      deletedAt: row.deleted_at,
+    }));
+  }
+
   // ---- Calendars & Events ----
 
   async createCalendar(input: {
@@ -456,6 +570,7 @@ export class CalendarMeetingRepository {
     mailboxId?: string | null;
     ownerUserId: string;
     name: string;
+    description?: string;
     color?: string;
     timezone?: string;
     defaultPrivacy?: "default" | "public" | "private";
@@ -466,14 +581,15 @@ export class CalendarMeetingRepository {
     await this.#db
       .prepare(
         `INSERT INTO calendars (
-          id, mailbox_id, owner_user_id, name, color, timezone, default_privacy, ctag, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, mailbox_id, owner_user_id, name, description, color, timezone, default_privacy, ctag, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         id,
         input.mailboxId ?? null,
         input.ownerUserId,
         input.name.trim(),
+        input.description ?? "",
         input.color ?? "#4f46e5",
         input.timezone ?? "UTC",
         input.defaultPrivacy ?? "default",
@@ -578,6 +694,7 @@ export class CalendarMeetingRepository {
     id: string,
     patch: {
       name?: string;
+      description?: string;
       color?: string;
       timezone?: string;
       defaultPrivacy?: "default" | "public" | "private";
@@ -590,6 +707,7 @@ export class CalendarMeetingRepository {
       .prepare(
         `UPDATE calendars SET
           name = ?,
+          description = ?,
           color = ?,
           timezone = ?,
           default_privacy = ?,
@@ -599,6 +717,7 @@ export class CalendarMeetingRepository {
       )
       .bind(
         patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.description !== undefined ? patch.description : (existing.description ?? ""),
         patch.color ?? existing.color,
         patch.timezone ?? existing.timezone,
         patch.defaultPrivacy ?? existing.defaultPrivacy,
@@ -607,12 +726,28 @@ export class CalendarMeetingRepository {
         id,
       )
       .run();
+    await this.bumpDavSyncSeq("calendar", id);
     return this.getCalendarById(id);
   }
 
   async deleteCalendar(id: string): Promise<boolean> {
     const res = await this.#db.prepare("DELETE FROM calendars WHERE id = ?").bind(id).run();
-    return (res.meta.changes ?? 0) > 0;
+    const deleted = (res.meta.changes ?? 0) > 0;
+    if (deleted) {
+      await this.#db
+        .prepare(
+          "DELETE FROM dav_sync_tombstones WHERE collection_type = 'calendar' AND collection_id = ?",
+        )
+        .bind(id)
+        .run();
+      await this.#db
+        .prepare(
+          "DELETE FROM dav_sync_counters WHERE collection_type = 'calendar' AND collection_id = ?",
+        )
+        .bind(id)
+        .run();
+    }
+    return deleted;
   }
 
   async listCalendarGrants(calendarId: string): Promise<CalendarGrantRecord[]> {
@@ -689,6 +824,8 @@ export class CalendarMeetingRepository {
     hideGuestList?: boolean;
     exdates?: string[];
     meetingId?: string | null;
+    rawIcs?: string | null;
+    davHref?: string | null;
   }): Promise<CalendarEventRecord> {
     const id = input.id ?? createId("evt");
     const uid = input.uid ?? `${id}@tower.local`;
@@ -699,8 +836,8 @@ export class CalendarMeetingRepository {
         `INSERT INTO calendar_events (
           id, calendar_id, owner_user_id, uid, title, starts_at, ends_at, all_day, timezone,
           rrule, location, description, privacy, attendees_json, hide_guest_list, exdates_json,
-          meeting_id, etag, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          meeting_id, raw_ics, dav_href, etag, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         id,
@@ -720,6 +857,8 @@ export class CalendarMeetingRepository {
         fromBool(Boolean(input.hideGuestList)),
         JSON.stringify(input.exdates ?? []),
         input.meetingId ?? null,
+        input.rawIcs ?? null,
+        input.davHref ?? null,
         etag,
         now,
         now,
@@ -730,6 +869,94 @@ export class CalendarMeetingRepository {
       .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
       .bind(createId("ctag"), now, input.calendarId)
       .run();
+    await this.bumpDavSyncSeq("calendar", input.calendarId);
+
+    const event = await this.getEventById(id);
+    if (!event) throw new Error("Failed to load created calendar event.");
+    return event;
+  }
+
+  /**
+   * Insert-only event creation for CalDAV `PUT` with `If-None-Match: *`.
+   * Throws `CalendarEventConflictError` atomically on `(calendar_id, uid)` or `(calendar_id, dav_href)` conflict.
+   */
+  async createEventStrict(input: {
+    id?: string;
+    calendarId: string;
+    ownerUserId: string;
+    uid?: string;
+    title: string;
+    startsAt: string;
+    endsAt: string;
+    allDay?: boolean;
+    timezone?: string;
+    rrule?: string | null;
+    location?: string;
+    description?: string;
+    privacy?: "default" | "public" | "private";
+    attendees?: CalendarEventAttendee[];
+    hideGuestList?: boolean;
+    exdates?: string[];
+    meetingId?: string | null;
+    rawIcs?: string | null;
+    davHref?: string | null;
+  }): Promise<CalendarEventRecord> {
+    const id = input.id ?? createId("evt");
+    const uid = input.uid ?? `${id}@tower.local`;
+    const etag = `"${createId("etag")}"`;
+    const now = nowIso();
+    try {
+      await this.#db
+        .prepare(
+          `INSERT INTO calendar_events (
+            id, calendar_id, owner_user_id, uid, title, starts_at, ends_at, all_day, timezone,
+            rrule, location, description, privacy, attendees_json, hide_guest_list, exdates_json,
+            meeting_id, raw_ics, dav_href, etag, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id,
+          input.calendarId,
+          input.ownerUserId,
+          uid,
+          input.title.trim(),
+          input.startsAt,
+          input.endsAt,
+          fromBool(Boolean(input.allDay)),
+          input.timezone ?? "UTC",
+          input.rrule ?? null,
+          input.location ?? "",
+          input.description ?? "",
+          input.privacy ?? "default",
+          JSON.stringify(input.attendees ?? []),
+          fromBool(Boolean(input.hideGuestList)),
+          JSON.stringify(input.exdates ?? []),
+          input.meetingId ?? null,
+          input.rawIcs ?? null,
+          input.davHref ?? null,
+          etag,
+          now,
+          now,
+        )
+        .run();
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const existing =
+          (await this.getEventByUid(input.calendarId, uid)) ??
+          (input.davHref ? await this.getEventByDavHref(input.calendarId, input.davHref) : null);
+        throw new CalendarEventConflictError(
+          "Precondition failed: calendar event UID or href already exists.",
+          existing?.id,
+        );
+      }
+      throw err;
+    }
+
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, input.calendarId)
+      .run();
+    await this.bumpDavSyncSeq("calendar", input.calendarId);
 
     const event = await this.getEventById(id);
     if (!event) throw new Error("Failed to load created calendar event.");
@@ -750,6 +977,55 @@ export class CalendarMeetingRepository {
       .bind(calendarId, uid)
       .first<RawEventRow>();
     return row ? mapEvent(row) : null;
+  }
+
+  async getEventByDavHref(
+    calendarId: string,
+    davHref: string,
+  ): Promise<CalendarEventRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_events WHERE calendar_id = ? AND dav_href = ?")
+      .bind(calendarId, davHref)
+      .first<RawEventRow>();
+    return row ? mapEvent(row) : null;
+  }
+
+  /**
+   * Lists all events belonging to `calendarId` regardless of which collaborator created them
+   * (no `owner_user_id` filter), so shared-calendar events are visible over CalDAV.
+   */
+  async listEventsByCalendarId(
+    calendarId: string,
+    options: {
+      start?: string;
+      end?: string;
+      limit?: number;
+    } = {},
+  ): Promise<CalendarEventRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.trunc(options.limit ?? 500), 1), 5000);
+    const clauses = ["calendar_id = ?"];
+    const params: unknown[] = [calendarId];
+    if (options.start && options.end) {
+      clauses.push("((ends_at >= ? AND starts_at <= ?) OR (rrule IS NOT NULL AND starts_at <= ?))");
+      params.push(options.start, options.end, options.end);
+    } else if (options.start) {
+      clauses.push("(ends_at >= ? OR rrule IS NOT NULL)");
+      params.push(options.start);
+    } else if (options.end) {
+      clauses.push("starts_at <= ?");
+      params.push(options.end);
+    }
+    params.push(safeLimit);
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM calendar_events
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY starts_at ASC, id ASC
+         LIMIT ?`,
+      )
+      .bind(...params)
+      .all<RawEventRow>();
+    return results.map(mapEvent);
   }
 
   async listEventsInRange(
@@ -910,6 +1186,8 @@ export class CalendarMeetingRepository {
       hideGuestList?: boolean;
       exdates?: string[];
       meetingId?: string | null;
+      rawIcs?: string | null;
+      davHref?: string | null;
     },
     expectedEtag?: string,
   ): Promise<
@@ -939,6 +1217,8 @@ export class CalendarMeetingRepository {
       fromBool(patch.hideGuestList ?? existing.hideGuestList),
       JSON.stringify(patch.exdates ?? existing.exdates),
       patch.meetingId !== undefined ? patch.meetingId : existing.meetingId,
+      patch.rawIcs !== undefined ? patch.rawIcs : (existing.rawIcs ?? null),
+      patch.davHref !== undefined ? patch.davHref : (existing.davHref ?? null),
       nextEtag,
       now,
       id,
@@ -963,6 +1243,8 @@ export class CalendarMeetingRepository {
           hide_guest_list = ?,
           exdates_json = ?,
           meeting_id = ?,
+          raw_ics = ?,
+          dav_href = ?,
           etag = ?,
           updated_at = ?
          ${whereClause}`,
@@ -981,6 +1263,7 @@ export class CalendarMeetingRepository {
       .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
       .bind(createId("ctag"), now, existing.calendarId)
       .run();
+    await this.bumpDavSyncSeq("calendar", existing.calendarId);
 
     const updated = await this.getEventById(id);
     if (!updated) return { ok: false, reason: "not_found" };
@@ -1004,6 +1287,8 @@ export class CalendarMeetingRepository {
       hideGuestList?: boolean;
       exdates?: string[];
       meetingId?: string | null;
+      rawIcs?: string | null;
+      davHref?: string | null;
     },
   ): Promise<
     | { ok: true; event: CalendarEventRecord }
@@ -1034,6 +1319,12 @@ export class CalendarMeetingRepository {
       .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
       .bind(createId("ctag"), nowIso(), existing.calendarId)
       .run();
+    await this.recordDavTombstone(
+      "calendar",
+      existing.calendarId,
+      existing.uid,
+      existing.davHref ?? `${existing.uid}.ics`,
+    );
     return { ok: true };
   }
 
@@ -1337,18 +1628,45 @@ export class CalendarMeetingRepository {
         id,
       )
       .run();
+    await this.bumpDavSyncSeq("addressbook", id);
     return this.getAddressBookById(id);
   }
 
   async deleteAddressBook(id: string): Promise<boolean> {
     const res = await this.#db.prepare("DELETE FROM address_books WHERE id = ?").bind(id).run();
-    return (res.meta.changes ?? 0) > 0;
+    const deleted = (res.meta.changes ?? 0) > 0;
+    if (deleted) {
+      await this.#db
+        .prepare(
+          "DELETE FROM dav_sync_tombstones WHERE collection_type = 'addressbook' AND collection_id = ?",
+        )
+        .bind(id)
+        .run();
+      await this.#db
+        .prepare(
+          "DELETE FROM dav_sync_counters WHERE collection_type = 'addressbook' AND collection_id = ?",
+        )
+        .bind(id)
+        .run();
+    }
+    return deleted;
   }
 
   async getContactCardByUid(addressBookId: string, uid: string): Promise<ContactCardRecord | null> {
     const row = await this.#db
       .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND uid = ?")
       .bind(addressBookId, uid)
+      .first<RawCardRow>();
+    return row ? mapCard(row) : null;
+  }
+
+  async getContactCardByDavHref(
+    addressBookId: string,
+    davHref: string,
+  ): Promise<ContactCardRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND dav_href = ?")
+      .bind(addressBookId, davHref)
       .first<RawCardRow>();
     return row ? mapCard(row) : null;
   }
@@ -1381,7 +1699,7 @@ export class CalendarMeetingRepository {
   }
 
   /**
-   * Insert-only contact card creation. Rejects UID collisions atomically without overwriting
+   * Insert-only contact card creation. Rejects UID or `dav_href` collisions atomically without overwriting
    * existing cards, returning `{ ok: false, reason: "uid_conflict", existingCardId }`.
    */
   async createContactCardStrict(input: {
@@ -1393,6 +1711,7 @@ export class CalendarMeetingRepository {
     phone?: string;
     organization?: string;
     rawVcard: string;
+    davHref?: string | null;
   }): Promise<
     | { ok: true; card: ContactCardRecord }
     | { ok: false; reason: "uid_conflict"; existingCardId: string | null }
@@ -1405,8 +1724,8 @@ export class CalendarMeetingRepository {
       await this.#db
         .prepare(
           `INSERT INTO contact_cards (
-            id, address_book_id, uid, full_name, email, phone, organization, raw_vcard, etag, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, address_book_id, uid, full_name, email, phone, organization, raw_vcard, dav_href, etag, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           id,
@@ -1417,6 +1736,7 @@ export class CalendarMeetingRepository {
           input.phone ?? "",
           input.organization ?? "",
           input.rawVcard,
+          input.davHref ?? null,
           etag,
           now,
           now,
@@ -1424,7 +1744,11 @@ export class CalendarMeetingRepository {
         .run();
     } catch (err) {
       if (isUniqueConstraintError(err)) {
-        const existing = await this.getContactCardByUid(input.addressBookId, uid);
+        const existing =
+          (await this.getContactCardByUid(input.addressBookId, uid)) ??
+          (input.davHref
+            ? await this.getContactCardByDavHref(input.addressBookId, input.davHref)
+            : null);
         return { ok: false, reason: "uid_conflict", existingCardId: existing?.id ?? null };
       }
       throw err;
@@ -1434,6 +1758,7 @@ export class CalendarMeetingRepository {
       .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
       .bind(createId("ctag"), now, input.addressBookId)
       .run();
+    await this.bumpDavSyncSeq("addressbook", input.addressBookId);
 
     const row = await this.#db
       .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND id = ?")
@@ -1441,6 +1766,55 @@ export class CalendarMeetingRepository {
       .first<RawCardRow>();
     if (!row) throw new Error("Failed to load created contact card.");
     return { ok: true, card: mapCard(row) };
+  }
+
+  async createContactCard(input: {
+    id?: string;
+    addressBookId: string;
+    uid?: string;
+    fullName: string;
+    email?: string;
+    phone?: string;
+    organization?: string;
+    rawVcard: string;
+    davHref?: string | null;
+  }): Promise<ContactCardRecord> {
+    return this.upsertContactCard(input);
+  }
+
+  async updateContactCard(
+    addressBookId: string,
+    idOrUid: string,
+    patch: {
+      fullName?: string;
+      email?: string;
+      phone?: string;
+      organization?: string;
+      rawVcard?: string;
+      davHref?: string | null;
+    },
+    expectedEtag?: string,
+  ): Promise<ContactCardRecord | null> {
+    const existingRow = await this.#db
+      .prepare(
+        "SELECT * FROM contact_cards WHERE address_book_id = ? AND (id = ? OR uid = ?) LIMIT 1",
+      )
+      .bind(addressBookId, idOrUid, idOrUid)
+      .first<RawCardRow>();
+    if (!existingRow) return null;
+    const existing = mapCard(existingRow);
+    return this.upsertContactCard({
+      id: existing.id,
+      addressBookId,
+      uid: existing.uid,
+      fullName: patch.fullName !== undefined ? patch.fullName : existing.fullName,
+      email: patch.email !== undefined ? patch.email : existing.email,
+      phone: patch.phone !== undefined ? patch.phone : existing.phone,
+      organization: patch.organization !== undefined ? patch.organization : existing.organization,
+      rawVcard: patch.rawVcard !== undefined ? patch.rawVcard : existing.rawVcard,
+      davHref: patch.davHref !== undefined ? patch.davHref : (existing.davHref ?? null),
+      expectedEtag,
+    });
   }
 
   async upsertContactCard(input: {
@@ -1452,12 +1826,14 @@ export class CalendarMeetingRepository {
     phone?: string;
     organization?: string;
     rawVcard: string;
+    davHref?: string | null;
     expectedEtag?: string;
   }): Promise<ContactCardRecord> {
     const id = input.id ?? createId("crd");
     const uid = input.uid ?? `${id}@tower.local`;
     const now = nowIso();
     const etag = `"${createId("etag")}"`;
+    const hasDavHref = input.davHref !== undefined;
 
     if (input.expectedEtag !== undefined) {
       const res = input.id
@@ -1469,6 +1845,7 @@ export class CalendarMeetingRepository {
                 phone = ?,
                 organization = ?,
                 raw_vcard = ?,
+                dav_href = CASE WHEN ? = 1 THEN ? ELSE dav_href END,
                 etag = ?,
                 updated_at = ?
                WHERE address_book_id = ? AND id = ? AND etag = ?`,
@@ -1479,6 +1856,8 @@ export class CalendarMeetingRepository {
               input.phone ?? "",
               input.organization ?? "",
               input.rawVcard,
+              fromBool(hasDavHref),
+              input.davHref ?? null,
               etag,
               now,
               input.addressBookId,
@@ -1494,6 +1873,7 @@ export class CalendarMeetingRepository {
                 phone = ?,
                 organization = ?,
                 raw_vcard = ?,
+                dav_href = CASE WHEN ? = 1 THEN ? ELSE dav_href END,
                 etag = ?,
                 updated_at = ?
                WHERE address_book_id = ? AND uid = ? AND etag = ?`,
@@ -1504,6 +1884,8 @@ export class CalendarMeetingRepository {
               input.phone ?? "",
               input.organization ?? "",
               input.rawVcard,
+              fromBool(hasDavHref),
+              input.davHref ?? null,
               etag,
               now,
               input.addressBookId,
@@ -1532,6 +1914,7 @@ export class CalendarMeetingRepository {
         .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
         .bind(createId("ctag"), now, input.addressBookId)
         .run();
+      await this.bumpDavSyncSeq("addressbook", input.addressBookId);
 
       const updatedRow = input.id
         ? await this.#db
@@ -1549,14 +1932,15 @@ export class CalendarMeetingRepository {
     await this.#db
       .prepare(
         `INSERT INTO contact_cards (
-          id, address_book_id, uid, full_name, email, phone, organization, raw_vcard, etag, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, address_book_id, uid, full_name, email, phone, organization, raw_vcard, dav_href, etag, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(address_book_id, uid) DO UPDATE SET
           full_name = excluded.full_name,
           email = excluded.email,
           phone = excluded.phone,
           organization = excluded.organization,
           raw_vcard = excluded.raw_vcard,
+          dav_href = CASE WHEN ? = 1 THEN excluded.dav_href ELSE contact_cards.dav_href END,
           etag = excluded.etag,
           updated_at = excluded.updated_at`,
       )
@@ -1569,9 +1953,11 @@ export class CalendarMeetingRepository {
         input.phone ?? "",
         input.organization ?? "",
         input.rawVcard,
+        input.davHref ?? null,
         etag,
         now,
         now,
+        fromBool(hasDavHref),
       )
       .run();
 
@@ -1579,6 +1965,7 @@ export class CalendarMeetingRepository {
       .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
       .bind(createId("ctag"), now, input.addressBookId)
       .run();
+    await this.bumpDavSyncSeq("addressbook", input.addressBookId);
 
     const row = await this.#db
       .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND uid = ?")
@@ -1629,6 +2016,12 @@ export class CalendarMeetingRepository {
     uidOrId: string,
     expectedEtag?: string,
   ): Promise<boolean> {
+    const existing = await this.#db
+      .prepare(
+        "SELECT uid, dav_href FROM contact_cards WHERE address_book_id = ? AND (id = ? OR uid = ?) LIMIT 1",
+      )
+      .bind(addressBookId, uidOrId, uidOrId)
+      .first<{ uid: string; dav_href?: string | null }>();
     const res =
       expectedEtag !== undefined
         ? await this.#db
@@ -1647,6 +2040,14 @@ export class CalendarMeetingRepository {
         .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
         .bind(createId("ctag"), nowIso(), addressBookId)
         .run();
+      if (existing) {
+        await this.recordDavTombstone(
+          "addressbook",
+          addressBookId,
+          existing.uid,
+          existing.dav_href ?? `${existing.uid}.vcf`,
+        );
+      }
     }
     return deleted;
   }

@@ -11,6 +11,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@orpc/openapi": "^1.16.5",
+    "@orpc/server": "^1.16.5",
+    "@orpc/zod": "^1.16.5",
     "@tower/contracts": "workspace:*",
     "@tower/core": "workspace:*",
     "@tower/db": "workspace:*",

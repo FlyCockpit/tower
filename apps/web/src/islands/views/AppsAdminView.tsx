@@ -64,6 +64,7 @@ import {
 } from "lucide-react";
 import { type ChangeEvent, type SyntheticEvent, useCallback, useEffect, useState } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 
 export type AdminTab = "overview" | "users" | "domains" | "security" | "compliance";
 
@@ -3956,27 +3957,25 @@ function DomainsDeliverabilityAdminTab({
 
   async function handleVerifyDns(dom: ManagedDomainItem) {
     setVerifyingDomainId(dom.id);
-    const res = await apiJson<
-      DomainDnsStatusView & { dns?: DomainDnsStatusView; domainRecord?: ManagedDomainItem | null }
-    >(`/api/v1/mail/domains/${encodeURIComponent(dom.id)}/verify-dns`, {
-      method: "POST",
-    });
-    if (res.ok && res.data) {
-      const dnsView = res.data.dns ?? res.data;
+    try {
+      const data = await towerRpc.mail.domains.verifyDns({ id: dom.id });
+      const dnsView = data.dns as unknown as DomainDnsStatusView;
       setDnsByDomainId((prev) => ({ ...prev, [dom.id]: dnsView }));
-      if (res.data.domainRecord) {
-        const updated = res.data.domainRecord;
-        setDomains((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      const updated = data.domain as unknown as Partial<ManagedDomainItem> | undefined;
+      if (updated && typeof updated.id === "string" && updated.id.length > 0) {
+        const mergedUpdated = updated as ManagedDomainItem;
+        setDomains((prev) => prev.map((d) => (d.id === mergedUpdated.id ? mergedUpdated : d)));
       }
       onNotify(
         `DNS verified for ${dom.hostname}: MX=${dnsView.mx}, SPF=${dnsView.spf}, DKIM=${dnsView.dkim}, DMARC=${dnsView.dmarc}.`,
         dnsView.mx === "verified" && dnsView.spf === "verified" ? "success" : "warning",
       );
       void onRefreshAdmin?.();
-    } else {
-      onNotify(res.error ?? `DNS verification failed for ${dom.hostname}.`, "error");
+    } catch (err) {
+      onNotify(getOrpcErrorMessage(err, `DNS verification failed for ${dom.hostname}.`), "error");
+    } finally {
+      setVerifyingDomainId(null);
     }
-    setVerifyingDomainId(null);
   }
 
   function openCloudflareWizard(dom: ManagedDomainItem) {
