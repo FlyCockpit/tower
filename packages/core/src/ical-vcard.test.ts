@@ -8,6 +8,7 @@ import {
   extractVcardSearchKeys,
   generateIcalendar,
   type IcalEvent,
+  mergeVcardFields,
   parseIcalendar,
   parseVcard,
   parseVcards,
@@ -201,5 +202,168 @@ describe("@tower/core iCalendar (RFC 5545) & vCard 3.0/4.0", () => {
     expect(keys).toContain("engine.example");
     expect(keys).toContain("15552345678");
     expect(keys).toContain("urn:uuid:contact-42");
+  });
+
+  it("expands FREQ=YEARLY and positional BYDAY (2MO, -1FR, 1SU) accurately", () => {
+    // MONTHLY positional 2MO (2nd Monday) and -1FR (last Friday) in Jan-Mar 2027
+    const monthlyPositional: IcalEvent = {
+      uid: "pos-m1",
+      summary: "Ops Review",
+      dtstart: "2027-01-01T14:00:00.000Z",
+      dtend: "2027-01-01T15:00:00.000Z",
+      rrule: { freq: "MONTHLY", byday: ["2MO", "-1FR"] },
+    };
+    const monthlyPosOcc = expandRruleOccurrences(
+      monthlyPositional,
+      "2027-01-01T00:00:00.000Z",
+      "2027-03-31T23:59:59.000Z",
+    );
+    expect(monthlyPosOcc.map((o) => o.start)).toEqual([
+      "2027-01-11T14:00:00.000Z", // 2nd Mon Jan 2027
+      "2027-01-29T14:00:00.000Z", // last Fri Jan 2027
+      "2027-02-08T14:00:00.000Z", // 2nd Mon Feb 2027
+      "2027-02-26T14:00:00.000Z", // last Fri Feb 2027
+      "2027-03-08T14:00:00.000Z", // 2nd Mon Mar 2027
+      "2027-03-26T14:00:00.000Z", // last Fri Mar 2027
+    ]);
+
+    // YEARLY with BYMONTH=11;BYDAY=1SU (1st Sunday of November)
+    const yearlyByMonthPos: IcalEvent = {
+      uid: "y-nov-1su",
+      summary: "Clocks Fall Back",
+      dtstart: "2026-11-01T02:00:00.000Z",
+      dtend: "2026-11-01T03:00:00.000Z",
+      rrule: { freq: "YEARLY", bymonth: [11], byday: ["1SU"], count: 3 },
+    };
+    const yearlyPosOcc = expandRruleOccurrences(
+      yearlyByMonthPos,
+      "2026-01-01T00:00:00.000Z",
+      "2030-12-31T23:59:59.000Z",
+    );
+    expect(yearlyPosOcc.map((o) => o.start)).toEqual([
+      "2026-11-01T02:00:00.000Z",
+      "2027-11-07T02:00:00.000Z",
+      "2028-11-05T02:00:00.000Z",
+    ]);
+
+    // Plain YEARLY on leap day Feb 29 skips non-leap years cleanly
+    const leapYearly: IcalEvent = {
+      uid: "y-leap",
+      summary: "Leap Day",
+      dtstart: "2024-02-29T12:00:00.000Z",
+      dtend: "2024-02-29T13:00:00.000Z",
+      rrule: { freq: "YEARLY" },
+    };
+    const leapOcc = expandRruleOccurrences(
+      leapYearly,
+      "2024-01-01T00:00:00.000Z",
+      "2033-01-01T00:00:00.000Z",
+    );
+    expect(leapOcc.map((o) => o.start)).toEqual([
+      "2024-02-29T12:00:00.000Z",
+      "2028-02-29T12:00:00.000Z",
+      "2032-02-29T12:00:00.000Z",
+    ]);
+
+    // Round-trip parsing of FREQ=YEARLY + positional BYDAY + BYMONTH in iCalendar
+    const ics = generateIcalendar({ events: [yearlyByMonthPos] });
+    expect(ics).toContain("RRULE:FREQ=YEARLY;COUNT=3;BYMONTH=11;BYDAY=1SU");
+    const reparsed = parseIcalendar(ics);
+    expect(reparsed.events[0]?.rrule).toEqual({
+      freq: "YEARLY",
+      count: 3,
+      bymonth: [11],
+      byday: ["1SU"],
+    });
+  });
+
+  it("preserves TZID parameter on DTSTART and DTEND during parseIcalendar and generateIcalendar", () => {
+    const tzIcs = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Test//Calendar//EN",
+      "BEGIN:VEVENT",
+      "UID:tz-evt-1@tower.example",
+      "DTSTART;TZID=America/New_York:20261201T093000",
+      "DTEND;TZID=America/Los_Angeles:20261201T080000",
+      "SUMMARY:Cross-Coast Briefing",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const parsed = parseIcalendar(tzIcs);
+    expect(parsed.events).toHaveLength(1);
+    const ev = parsed.events[0];
+    expect(ev?.dtstart).toBe("2026-12-01T09:30:00.000Z");
+    expect(ev?.dtend).toBe("2026-12-01T08:00:00.000Z");
+    expect(ev?.dtstartTzid).toBe("America/New_York");
+    expect(ev?.dtendTzid).toBe("America/Los_Angeles");
+    expect(ev?.tzid).toBe("America/New_York");
+
+    const regenerated = generateIcalendar({ events: parsed.events });
+    expect(regenerated).toContain("DTSTART;TZID=America/New_York:20261201T093000");
+    expect(regenerated).toContain("DTEND;TZID=America/Los_Angeles:20261201T080000");
+
+    const reparsed = parseIcalendar(regenerated);
+    expect(reparsed.events[0]?.dtstartTzid).toBe("America/New_York");
+    expect(reparsed.events[0]?.dtendTzid).toBe("America/Los_Angeles");
+  });
+
+  it("merges patched vCard fields cleanly without wiping VERSION, UID, N, ADR, PHOTO, BDAY, URL, or extraProperties", () => {
+    const existingVcf = [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "UID:urn:uuid:ada-1815",
+      "FN:Ada Lovelace",
+      "N:Lovelace;Ada;Augusta;Countess;",
+      "item1.EMAIL;TYPE=work;PREF=1:ada@engine.example",
+      "TEL;TYPE=cell:+44-20-7946-0001",
+      "ORG:Analytical Engines",
+      "TITLE:Mathematician",
+      "NOTE:Original note",
+      "ADR;TYPE=work:;;12 St James Sq;London;;SW1Y;UK",
+      "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD",
+      "BDAY:18151210",
+      "URL:https://analytical.example/ada",
+      "X-CUSTOM-BADGE:gold-tier",
+      "END:VCARD",
+    ].join("\r\n");
+
+    const mergedRaw = mergeVcardFields(existingVcf, {
+      fullName: "Ada King, Countess of Lovelace",
+      emails: ["ada@engine.example", "ada.king@royal.example"],
+      title: "Chief Analytical Architect",
+      note: "Updated bio note",
+    });
+
+    const reparsed = parseVcard(mergedRaw);
+    // Original identity, version, structured name, untouched fields & extra properties preserved!
+    expect(reparsed.version).toBe("3.0");
+    expect(reparsed.uid).toBe("urn:uuid:ada-1815");
+    expect(reparsed.n).toEqual({
+      family: "Lovelace",
+      given: "Ada",
+      additional: "Augusta",
+      prefix: "Countess",
+      suffix: "",
+    });
+    expect(reparsed.org).toBe("Analytical Engines");
+    expect(reparsed.tels).toEqual([{ value: "+44-20-7946-0001", types: ["cell"] }]);
+
+    // Patched fields updated cleanly (and existing email metadata preserved)
+    expect(reparsed.fn).toBe("Ada King, Countess of Lovelace");
+    expect(reparsed.title).toBe("Chief Analytical Architect");
+    expect(reparsed.note).toBe("Updated bio note");
+    expect(reparsed.emails).toEqual([
+      { value: "ada@engine.example", types: ["work"], pref: 1, group: "item1" },
+      { value: "ada.king@royal.example", types: [] },
+    ]);
+
+    // All unmodeled properties preserved verbatim
+    expect(mergedRaw).toContain("ADR;TYPE=work:;;12 St James Sq;London;;SW1Y;UK");
+    expect(mergedRaw).toContain("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD");
+    expect(mergedRaw).toContain("BDAY:18151210");
+    expect(mergedRaw).toContain("URL:https://analytical.example/ada");
+    expect(mergedRaw).toContain("X-CUSTOM-BADGE:gold-tier");
   });
 });

@@ -56,102 +56,18 @@ export {
   WormDeleteForbiddenError,
   WormOverwriteForbiddenError,
 } from "./r2-storage.ts";
-export {
-  type AccountInviteRecord,
-  type ActivatePendingTotpResult,
-  type ApiKeyRecord,
-  AuthRepository,
-  DEFAULT_TELEMETRY_TOUCH_INTERVAL_MS,
-  type EmailOtpChallengeRecord,
-  type LoginTicketRecord,
-  type PasskeyChallengeRecord,
-  type PasskeyRecord,
-  type SamlPendingRequestRecord,
-  type SessionRecord,
-  type TotpRecord,
-  type TouchOptions,
-  type UserRecord,
-  type VerifyEmailOtpOptions,
-} from "./repositories/auth-repo.ts";
-export {
-  type AddressBookRecord,
-  type CalendarEventAttendee,
-  type CalendarEventRecord,
-  CalendarMeetingRepository,
-  type CalendarRecord,
-  type CalendarRsvpRecord,
-  type ContactCardRecord,
-  type MeetingParticipantRecord,
-  type MeetingRoomRecord,
-  type MeetingRoomWithParticipants,
-} from "./repositories/calendar-meeting-repo.ts";
-export {
-  type AgentChannelMembershipRecord,
-  type AgentCredentialRecord,
-  type AgentIdentityRecord,
-  type AgentIdentityWithChannels,
-  ChatAgentRepository,
-  type ChatChannelAgentSummary,
-  type ChatChannelRecord,
-  type ChatChannelWithAgents,
-  type ChatMessageRecord,
-  type ChatMessageWithMeta,
-} from "./repositories/chat-agent-repo.ts";
-export {
-  type AuditLogRecord,
-  type AuditVerificationCheckpointRecord,
-  type CreateIdpTokenInput,
-  type DecideDlpReviewAndUpdateLinkedInput,
-  type DecideDlpReviewAtomicResult,
-  type DlpPolicyRecord,
-  type DlpReviewRecord,
-  DlpSelfApprovalError,
-  type IdpApplicationRecord,
-  type IdpAuthCodeRecord,
-  type IdpConsentRecord,
-  IdpOpsRepository,
-  type IdpTokenRecord,
-  type LegalHoldRecord,
-  type MailSoftBounceRecord,
-  type OutboundTransportRecord,
-  PushEndpointOwnershipError,
-  type PushSubscriptionRecord,
-  type RecordFeedbackAndUpsertSuppressionInput,
-  type RecordFeedbackAndUpsertSuppressionResult,
-  type RecordFeedbackSoftBounceAndMaybeSuppressInput,
-  type RecordFeedbackSoftBounceAndMaybeSuppressResult,
-  type RetentionPolicyRecord,
-  type SuppressionRecord,
-  type WebhookSubscriptionRecord,
-} from "./repositories/idp-ops-repo.ts";
-export {
-  type CreateHeldDlpSendAtomicInput,
-  type CreateHeldDlpSendAtomicResult,
-  type CreateQueuedSendAtomicInput,
-  type CreateQueuedSendAtomicResult,
-  type DomainRecord,
-  IdempotencyConflictError,
-  type MailAttachmentRecord,
-  type MailboxAliasRecord,
-  type MailboxDelegationRecord,
-  type MailboxRecord,
-  type MailFolderRecord,
-  type MailLabelRecord,
-  type MailMessageRecord,
-  type MailMessageStatus,
-  MailRepository,
-  type MailRuleRecord,
-  type MailSendJobRecord,
-  type MailTemplateRecord,
-  type MailThreadStub,
-  type PersonalContactRecord,
-  type UpdateOutboundOutcomeAtomicInput,
-} from "./repositories/mail-repo.ts";
+export * from "./repositories/auth-repo.ts";
+export * from "./repositories/calendar-meeting-repo.ts";
+export * from "./repositories/chat-agent-repo.ts";
+export * from "./repositories/idp-ops-repo.ts";
+export * from "./repositories/mail-repo.ts";
 export { type DemoWorkspaceSeedResult, seedDemoWorkspace } from "./repositories/seed.ts";
 export {
   applyInitialMigration,
+  CORE_MIGRATIONS,
   INITIAL_MIGRATION_SQL,
   INITIAL_SCHEMA_SQL,
+  WORKSPACE_SUITE_MIGRATION_SQL,
 } from "./schema-sql.ts";
 export { createId, normalizeCollisionKey, nowIso, sha256Hex } from "./utils.ts";
 
@@ -162,6 +78,13 @@ export const TOWER_MIGRATIONS = [
     filename: "0001_init.sql",
     description:
       "Initial clean-room D1 schema (two-track migration ledger, auth/MFA, OIDC/SAML IdP + SCIM, API keys, mail+FTS5+spam, team chat, agent identities, calendar/contacts/meetings, deliverability/push/compliance, immutable audit chain)",
+  },
+  {
+    id: "core:0002_workspace_suite.sql",
+    track: "core",
+    filename: "0002_workspace_suite.sql",
+    description:
+      "Additive workspace suite schema (drafts, staged attachments, OOO log, send rates, password reset, step-up, upstream SSO state, branding/settings, calendar/address-book sharing, WORM journal, KEK rotation, eDiscovery, GDPR/DSAR, SIEM, anomaly alerts, backups, DLQ, FTS rebuild, JMAP state)",
   },
 ] as const;
 

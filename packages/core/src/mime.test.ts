@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildOutboundMimeWithAttachments,
   buildReferencesChain,
   composeMimeMessage,
   decodeBase64Strict,
   decodeRfc2047,
   encodeRfc2047,
+  extractDmarcXmlFromAttachment,
   extractSnippet,
   MimeError,
   parseAddressList,
@@ -253,5 +255,198 @@ describe("@tower/core MIME parser & composer", () => {
     ).toThrow();
 
     expect(extractSnippet("> quoted line\nActual reply text here")).toBe("Actual reply text here");
+  });
+
+  it("builds outbound MIME with attachments, calendar invite alternative, and blocks header injection", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "METHOD:REQUEST",
+      "BEGIN:VEVENT",
+      "UID:evt-1@tower.test",
+      "SUMMARY:Architecture Review",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const raw = buildOutboundMimeWithAttachments({
+      from: "Alice <alice@tower.test>",
+      to: ["bob@tower.test"],
+      cc: ["carol@tower.test"],
+      subject: "Invite: Review Café",
+      text: "Please join our review.",
+      html: "<p>Please join our <b>review</b>.</p>",
+      calendarIcs: ics,
+      inReplyTo: "<prev-1@tower.test>",
+      references: ["<root@tower.test>"],
+      messageId: "<invite-2@tower.test>",
+      date: "Mon, 30 Nov 2026 12:00:00 GMT",
+      attachments: [
+        {
+          filename: "deck.pdf",
+          mimeType: "application/pdf",
+          contentBase64: toB64("%PDF-1.7 deck"),
+        },
+        {
+          filename: "logo.png",
+          mimeType: "image/png",
+          contentBase64: toB64("PNGDATA"),
+          contentId: "logo-cid-1",
+          isInline: true,
+        },
+      ],
+    });
+
+    expect(raw).toContain("MIME-Version: 1.0");
+    expect(raw).toContain("In-Reply-To: <prev-1@tower.test>");
+    expect(raw).toContain("References: <root@tower.test> <prev-1@tower.test>");
+    expect(raw).toContain("multipart/mixed");
+    expect(raw).toContain("multipart/alternative");
+    expect(raw).toContain('Content-Type: text/calendar; charset="utf-8"; method=REQUEST');
+    expect(raw).toContain("Content-ID: <logo-cid-1>");
+    expect(raw).toContain('Content-Disposition: inline; filename="logo.png"');
+
+    const parsed = parseMimeMessage(raw);
+    expect(parsed.subject).toBe("Invite: Review Café");
+    expect(parsed.text).toBe("Please join our review.");
+    expect(parsed.html).toBe("<p>Please join our <b>review</b>.</p>");
+    expect(parsed.inReplyTo).toBe("<prev-1@tower.test>");
+    expect(parsed.references).toEqual(["<root@tower.test>", "<prev-1@tower.test>"]);
+    expect(parsed.attachments.some((a) => a.filename === "deck.pdf")).toBe(true);
+    expect(
+      parsed.attachments.some((a) => a.filename === "logo.png" && a.disposition === "inline"),
+    ).toBe(true);
+
+    // Header injection blocked
+    expect(() =>
+      buildOutboundMimeWithAttachments({
+        from: "alice@tower.test",
+        to: ["bob@tower.test"],
+        subject: "Bad\r\nBcc: spy@evil.test",
+        text: "hi",
+      }),
+    ).toThrow(/control characters/i);
+
+    expect(() =>
+      buildOutboundMimeWithAttachments({
+        from: "alice@tower.test",
+        to: ["bob@tower.test"],
+        subject: "Ok",
+        text: "hi",
+        attachments: [
+          {
+            filename: "bad\r\nX-Injected: 1.pdf",
+            mimeType: "application/pdf",
+            contentBase64: toB64("data"),
+          },
+        ],
+      }),
+    ).toThrow(/control characters/i);
+  });
+
+  it("extracts DMARC XML from plain .xml, .gz, and .zip (Store & Deflate) and enforces 4 MiB zip-bomb cap", async () => {
+    const sampleXml =
+      '<?xml version="1.0" encoding="UTF-8"?><feedback><report_metadata><org_name>TestOrg</org_name></report_metadata></feedback>';
+    const sampleBytes = enc.encode(sampleXml);
+
+    async function compressStream(
+      input: Uint8Array,
+      format: "gzip" | "deflate-raw",
+    ): Promise<Uint8Array> {
+      const cs = new CompressionStream(format);
+      const writer = cs.writable.getWriter();
+      const reader = cs.readable.getReader();
+      const copy = new Uint8Array(new ArrayBuffer(input.byteLength));
+      copy.set(input);
+      const writePromise = (async () => {
+        await writer.write(copy);
+        await writer.close();
+      })();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await writePromise;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      return out;
+    }
+
+    function buildSingleFileZip(
+      entryName: string,
+      method: 0 | 8,
+      compressedData: Uint8Array,
+      uncompressedSize: number,
+    ): Uint8Array {
+      const nameBytes = enc.encode(entryName);
+      const header = new Uint8Array(30 + nameBytes.byteLength);
+      const view = new DataView(header.buffer);
+      view.setUint32(0, 0x04034b50, true); // Local file header signature
+      view.setUint16(4, 20, true); // version needed
+      view.setUint16(6, 0, true); // flags
+      view.setUint16(8, method, true); // compression method
+      view.setUint32(18, compressedData.byteLength, true);
+      view.setUint32(22, uncompressedSize, true);
+      view.setUint16(26, nameBytes.byteLength, true);
+      view.setUint16(28, 0, true);
+      header.set(nameBytes, 30);
+
+      const out = new Uint8Array(header.byteLength + compressedData.byteLength);
+      out.set(header, 0);
+      out.set(compressedData, header.byteLength);
+      return out;
+    }
+
+    // 1. Plain XML
+    expect(await extractDmarcXmlFromAttachment("report.xml", "application/xml", sampleBytes)).toBe(
+      sampleXml,
+    );
+
+    // 2. Gzip (.xml.gz)
+    const gzBytes = await compressStream(sampleBytes, "gzip");
+    expect(
+      await extractDmarcXmlFromAttachment("example.com!report.xml.gz", "application/gzip", gzBytes),
+    ).toBe(sampleXml);
+
+    // 3. ZIP Store (method 0)
+    const zipStored = buildSingleFileZip("report.xml", 0, sampleBytes, sampleBytes.byteLength);
+    expect(await extractDmarcXmlFromAttachment("report.zip", "application/zip", zipStored)).toBe(
+      sampleXml,
+    );
+
+    // 4. ZIP Deflate (method 8)
+    const deflated = await compressStream(sampleBytes, "deflate-raw");
+    const zipDeflated = buildSingleFileZip("report.xml", 8, deflated, sampleBytes.byteLength);
+    expect(await extractDmarcXmlFromAttachment("report.zip", "application/zip", zipDeflated)).toBe(
+      sampleXml,
+    );
+
+    // 5. Non-DMARC binary returns null
+    expect(
+      await extractDmarcXmlFromAttachment("invoice.pdf", "application/pdf", enc.encode("%PDF-1.7")),
+    ).toBeNull();
+
+    // 6. 4 MiB zip-bomb cap enforced even if uncompressedSize header lies (set to 100)
+    const fiveMiB = new Uint8Array(5 * 1024 * 1024);
+    fiveMiB.fill(0x41); // highly compressible
+    const bombDeflated = await compressStream(fiveMiB, "deflate-raw");
+    const bombZip = buildSingleFileZip("bomb.xml", 8, bombDeflated, 100);
+    await expect(
+      extractDmarcXmlFromAttachment("bomb.zip", "application/zip", bombZip),
+    ).rejects.toThrow(/exceeds/i);
+
+    const bombGzip = await compressStream(fiveMiB, "gzip");
+    await expect(
+      extractDmarcXmlFromAttachment("bomb.xml.gz", "application/gzip", bombGzip),
+    ).rejects.toThrow(/exceeds/i);
   });
 });

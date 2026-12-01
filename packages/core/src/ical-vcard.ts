@@ -1,7 +1,7 @@
 /**
  * Clean-room RFC 5545 iCalendar (VEVENT + iTIP REQUEST/REPLY/CANCEL +
- * bounded DAILY/WEEKLY/MONTHLY RRULE expansion) and lossless vCard 3.0/4.0
- * parser, builder, and lowercased prefix search-key extractor.
+ * bounded DAILY/WEEKLY/MONTHLY/YEARLY RRULE expansion with positional BYDAY & TZID)
+ * and lossless vCard 3.0/4.0 parser, builder, patch-merger, and prefix search-key extractor.
  */
 
 // ============================================================================
@@ -142,14 +142,16 @@ export interface IcalAttendee {
 }
 
 export type IcalWeekday = "SU" | "MO" | "TU" | "WE" | "TH" | "FR" | "SA";
+export type IcalByDaySpec = IcalWeekday | `${"" | "+" | "-"}${number}${IcalWeekday}`;
 
 export interface IcalRrule {
-  freq: "DAILY" | "WEEKLY" | "MONTHLY";
+  freq: "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY";
   interval?: number;
   count?: number;
   until?: string;
-  byday?: IcalWeekday[];
+  byday?: IcalByDaySpec[];
   bymonthday?: number[];
+  bymonth?: number[];
 }
 
 export interface IcalEvent {
@@ -159,6 +161,9 @@ export interface IcalEvent {
   location?: string;
   dtstart: string;
   dtend: string;
+  dtstartTzid?: string;
+  dtendTzid?: string;
+  tzid?: string;
   dtstamp?: string;
   allDay?: boolean;
   sequence?: number;
@@ -200,7 +205,7 @@ function parseIcalDateTime(raw: string): { iso: string; allDay: boolean } {
   return { iso: parsed.toISOString(), allDay: false };
 }
 
-function formatIcalDateTime(iso: string, allDay = false): string {
+function formatIcalDateTime(iso: string, allDay = false, floating = false): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) {
     throw new Error(`Invalid ISO date for iCalendar formatting: "${iso}"`);
@@ -208,7 +213,8 @@ function formatIcalDateTime(iso: string, allDay = false): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const datePart = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
   if (allDay) return datePart;
-  return `${datePart}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+  const suffix = floating ? "" : "Z";
+  return `${datePart}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}${suffix}`;
 }
 
 function stripMailto(value: string): string {
@@ -218,7 +224,28 @@ function stripMailto(value: string): string {
     .toLowerCase();
 }
 
-const VALID_WEEKDAYS = new Set<IcalWeekday>(["SU", "MO", "TU", "WE", "TH", "FR", "SA"]);
+interface ParsedByDaySpec {
+  ord: number | null;
+  weekday: IcalWeekday;
+  canonical: IcalByDaySpec;
+}
+
+const BYDAY_REGEX = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/;
+
+function parseByDaySpec(raw: string): ParsedByDaySpec | null {
+  const match = BYDAY_REGEX.exec(raw.trim().toUpperCase());
+  if (!match?.[2]) return null;
+  const weekday = match[2] as IcalWeekday;
+  if (!match[1]) {
+    return { ord: null, weekday, canonical: weekday };
+  }
+  const ord = Number.parseInt(match[1], 10);
+  if (!Number.isInteger(ord) || ord === 0 || ord < -53 || ord > 53) {
+    return null;
+  }
+  const canonical = `${ord}${weekday}` as IcalByDaySpec;
+  return { ord, weekday, canonical };
+}
 
 function parseRrule(value: string): IcalRrule | undefined {
   const map: Record<string, string> = {};
@@ -231,7 +258,7 @@ function parseRrule(value: string): IcalRrule | undefined {
       .toUpperCase();
   }
   const freq = map.FREQ;
-  if (freq !== "DAILY" && freq !== "WEEKLY" && freq !== "MONTHLY") {
+  if (freq !== "DAILY" && freq !== "WEEKLY" && freq !== "MONTHLY" && freq !== "YEARLY") {
     return undefined;
   }
   const rrule: IcalRrule = { freq };
@@ -252,15 +279,21 @@ function parseRrule(value: string): IcalRrule | undefined {
   }
   if (map.BYDAY) {
     const days = map.BYDAY.split(",")
-      .map((d) => d.trim() as IcalWeekday)
-      .filter((d) => VALID_WEEKDAYS.has(d));
+      .map((d) => parseByDaySpec(d)?.canonical)
+      .filter((d): d is IcalByDaySpec => d !== undefined);
     if (days.length > 0) rrule.byday = days;
   }
   if (map.BYMONTHDAY) {
     const nums = map.BYMONTHDAY.split(",")
       .map((n) => Number.parseInt(n.trim(), 10))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 31);
+      .filter((n) => Number.isInteger(n) && n !== 0 && n >= -31 && n <= 31);
     if (nums.length > 0) rrule.bymonthday = nums;
+  }
+  if (map.BYMONTH) {
+    const months = map.BYMONTH.split(",")
+      .map((n) => Number.parseInt(n.trim(), 10))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 12);
+    if (months.length > 0) rrule.bymonth = months;
   }
   return rrule;
 }
@@ -270,6 +303,9 @@ function formatRrule(rrule: IcalRrule): string {
   if (rrule.interval && rrule.interval > 1) parts.push(`INTERVAL=${rrule.interval}`);
   if (rrule.count !== undefined) parts.push(`COUNT=${rrule.count}`);
   if (rrule.until) parts.push(`UNTIL=${formatIcalDateTime(rrule.until, false)}`);
+  if (rrule.bymonth && rrule.bymonth.length > 0) {
+    parts.push(`BYMONTH=${rrule.bymonth.join(",")}`);
+  }
   if (rrule.byday && rrule.byday.length > 0) parts.push(`BYDAY=${rrule.byday.join(",")}`);
   if (rrule.bymonthday && rrule.bymonthday.length > 0) {
     parts.push(`BYMONTHDAY=${rrule.bymonthday.join(",")}`);
@@ -312,6 +348,9 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
           ...(current.location !== undefined ? { location: current.location } : {}),
           dtstart: current.dtstart,
           dtend: current.dtend ?? current.dtstart,
+          ...(current.dtstartTzid ? { dtstartTzid: current.dtstartTzid } : {}),
+          ...(current.dtendTzid ? { dtendTzid: current.dtendTzid } : {}),
+          ...(current.tzid ? { tzid: current.tzid } : {}),
           ...(current.dtstamp ? { dtstamp: current.dtstamp } : {}),
           ...(current.allDay ? { allDay: true } : {}),
           ...(current.sequence !== undefined ? { sequence: current.sequence } : {}),
@@ -355,6 +394,11 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
       case "DTSTART": {
         const dt = parseIcalDateTime(parsed.value);
         current.dtstart = dt.iso;
+        const tzid = parsed.params.TZID?.[0]?.trim();
+        if (tzid) {
+          current.dtstartTzid = tzid;
+          current.tzid = tzid;
+        }
         if (dt.allDay || parsed.params.VALUE?.[0]?.toUpperCase() === "DATE") {
           current.allDay = true;
         }
@@ -363,6 +407,11 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
       case "DTEND": {
         const dt = parseIcalDateTime(parsed.value);
         current.dtend = dt.iso;
+        const tzid = parsed.params.TZID?.[0]?.trim();
+        if (tzid) {
+          current.dtendTzid = tzid;
+          if (!current.tzid) current.tzid = tzid;
+        }
         break;
       }
       case "DTSTAMP":
@@ -455,8 +504,22 @@ export function generateIcalendar(input: GenerateIcalendarInput): string {
       lines.push(`DTSTART;VALUE=DATE:${formatIcalDateTime(ev.dtstart, true)}`);
       lines.push(`DTEND;VALUE=DATE:${formatIcalDateTime(ev.dtend, true)}`);
     } else {
-      lines.push(`DTSTART:${formatIcalDateTime(ev.dtstart, false)}`);
-      lines.push(`DTEND:${formatIcalDateTime(ev.dtend, false)}`);
+      const startTzid = ev.dtstartTzid ?? ev.tzid;
+      const endTzid = ev.dtendTzid ?? ev.tzid;
+      if (startTzid) {
+        lines.push(
+          `DTSTART;TZID=${quoteParam(startTzid)}:${formatIcalDateTime(ev.dtstart, false, true)}`,
+        );
+      } else {
+        lines.push(`DTSTART:${formatIcalDateTime(ev.dtstart, false)}`);
+      }
+      if (endTzid) {
+        lines.push(
+          `DTEND;TZID=${quoteParam(endTzid)}:${formatIcalDateTime(ev.dtend, false, true)}`,
+        );
+      } else {
+        lines.push(`DTEND:${formatIcalDateTime(ev.dtend, false)}`);
+      }
     }
     lines.push(`SUMMARY:${escapeIcalText(ev.summary)}`);
     if (ev.description !== undefined) {
@@ -571,8 +634,83 @@ function daysInUtcMonth(year: number, monthIndex: number): number {
   return new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
 }
 
+function resolveMonthDays(rawMonthDays: number[], maxDayInMonth: number): number[] {
+  const days = new Set<number>();
+  for (const n of rawMonthDays) {
+    const resolved = n > 0 ? n : maxDayInMonth + 1 + n;
+    if (resolved >= 1 && resolved <= maxDayInMonth) {
+      days.add(resolved);
+    }
+  }
+  return Array.from(days).sort((a, b) => a - b);
+}
+
+function resolveByDayInMonth(year: number, monthIndex: number, specs: ParsedByDaySpec[]): number[] {
+  const maxDay = daysInUtcMonth(year, monthIndex);
+  const firstDow = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
+  const days = new Set<number>();
+
+  for (const spec of specs) {
+    const targetDow = WEEKDAY_INDEX[spec.weekday];
+    const firstOffset = (targetDow - firstDow + 7) % 7;
+    const matchingDays: number[] = [];
+    for (let d = 1 + firstOffset; d <= maxDay; d += 7) {
+      matchingDays.push(d);
+    }
+
+    if (spec.ord === null) {
+      for (const d of matchingDays) days.add(d);
+    } else if (spec.ord > 0) {
+      const chosen = matchingDays[spec.ord - 1];
+      if (chosen !== undefined) days.add(chosen);
+    } else {
+      const chosen = matchingDays[matchingDays.length + spec.ord];
+      if (chosen !== undefined) days.add(chosen);
+    }
+  }
+
+  return Array.from(days).sort((a, b) => a - b);
+}
+
+function resolveByDayInYear(
+  year: number,
+  specs: ParsedByDaySpec[],
+): Array<{ month: number; day: number }> {
+  const isLeap = daysInUtcMonth(year, 1) === 29;
+  const totalDays = isLeap ? 366 : 365;
+  const jan1Dow = new Date(Date.UTC(year, 0, 1)).getUTCDay();
+  const chosenDoy = new Set<number>();
+
+  for (const spec of specs) {
+    const targetDow = WEEKDAY_INDEX[spec.weekday];
+    const firstOffset = (targetDow - jan1Dow + 7) % 7;
+    const matchingDoy: number[] = [];
+    for (let doy = 1 + firstOffset; doy <= totalDays; doy += 7) {
+      matchingDoy.push(doy);
+    }
+
+    if (spec.ord === null) {
+      for (const doy of matchingDoy) chosenDoy.add(doy);
+    } else if (spec.ord > 0) {
+      const chosen = matchingDoy[spec.ord - 1];
+      if (chosen !== undefined) chosenDoy.add(chosen);
+    } else {
+      const chosen = matchingDoy[matchingDoy.length + spec.ord];
+      if (chosen !== undefined) chosenDoy.add(chosen);
+    }
+  }
+
+  return Array.from(chosenDoy)
+    .sort((a, b) => a - b)
+    .map((doy) => {
+      const d = new Date(Date.UTC(year, 0, doy));
+      return { month: d.getUTCMonth(), day: d.getUTCDate() };
+    });
+}
+
 /**
- * Expands `DAILY`, `WEEKLY`, and `MONTHLY` RRULE occurrences within `[windowStart, windowEnd]`
+ * Expands `DAILY`, `WEEKLY`, `MONTHLY`, and `YEARLY` RRULE occurrences (including
+ * positional `BYDAY` such as `2MO`, `-1FR`, `1SU` and `BYMONTH`) within `[windowStart, windowEnd]`
  * with a strict cap (`maxOccurrences`, default 500) to guarantee bounded execution.
  */
 export function expandRruleOccurrences(
@@ -630,6 +768,10 @@ export function expandRruleOccurrences(
   const baseSeconds = baseDate.getUTCSeconds();
   const baseMsPart = baseDate.getUTCMilliseconds();
 
+  const parsedByDay: ParsedByDaySpec[] = (rule.byday ?? [])
+    .map((d) => parseByDaySpec(d))
+    .filter((d): d is ParsedByDaySpec => d !== null);
+
   let generatedCount = 0;
   let safetyIterations = 0;
   const maxIterations = Math.max(2000, maxOccurrences * 20);
@@ -653,8 +795,10 @@ export function expandRruleOccurrences(
 
   if (rule.freq === "WEEKLY") {
     const targetDays =
-      rule.byday && rule.byday.length > 0
-        ? Array.from(new Set(rule.byday.map((d) => WEEKDAY_INDEX[d]))).sort((a, b) => a - b)
+      parsedByDay.length > 0
+        ? Array.from(new Set(parsedByDay.map((d) => WEEKDAY_INDEX[d.weekday]))).sort(
+            (a, b) => a - b,
+          )
         : [baseDate.getUTCDay()];
 
     // Start of week (Sunday 00:00 UTC) containing dtstart
@@ -691,32 +835,135 @@ export function expandRruleOccurrences(
     return results;
   }
 
-  // MONTHLY
-  const targetMonthDays =
-    rule.bymonthday && rule.bymonthday.length > 0
-      ? Array.from(new Set(rule.bymonthday)).sort((a, b) => a - b)
-      : [baseDate.getUTCDate()];
-
   const baseYear = baseDate.getUTCFullYear();
   const baseMonth = baseDate.getUTCMonth();
-  let monthOffset = 0;
+  const baseDay = baseDate.getUTCDate();
 
+  if (rule.freq === "MONTHLY") {
+    let monthOffset = 0;
+
+    while (
+      results.length < maxOccurrences &&
+      generatedCount < maxCount &&
+      safetyIterations < maxIterations
+    ) {
+      const totalMonths = baseYear * 12 + baseMonth + monthOffset * interval;
+      const year = Math.floor(totalMonths / 12);
+      const month = totalMonths % 12;
+      const maxDayInMonth = daysInUtcMonth(year, month);
+
+      const monthStartMs = Date.UTC(
+        year,
+        month,
+        1,
+        baseHours,
+        baseMinutes,
+        baseSeconds,
+        baseMsPart,
+      );
+      if (monthStartMs > hardStopMs) break;
+
+      let candidateDays: number[];
+      if (parsedByDay.length > 0) {
+        candidateDays = resolveByDayInMonth(year, month, parsedByDay);
+        if (rule.bymonthday && rule.bymonthday.length > 0) {
+          const allowed = new Set(resolveMonthDays(rule.bymonthday, maxDayInMonth));
+          candidateDays = candidateDays.filter((d) => allowed.has(d));
+        }
+      } else if (rule.bymonthday && rule.bymonthday.length > 0) {
+        candidateDays = resolveMonthDays(rule.bymonthday, maxDayInMonth);
+      } else {
+        candidateDays = baseDay <= maxDayInMonth ? [baseDay] : [];
+      }
+
+      if (candidateDays.length === 0) {
+        safetyIterations += 1;
+      }
+
+      for (const day of candidateDays) {
+        safetyIterations += 1;
+        const occMs = Date.UTC(year, month, day, baseHours, baseMinutes, baseSeconds, baseMsPart);
+        if (occMs < startMs) continue;
+        if (occMs > hardStopMs || generatedCount >= maxCount || results.length >= maxOccurrences) {
+          return results;
+        }
+        generatedCount += 1;
+        pushIfInWindow(occMs);
+      }
+      monthOffset += 1;
+    }
+
+    return results;
+  }
+
+  // YEARLY
+  const targetMonths =
+    rule.bymonth && rule.bymonth.length > 0
+      ? Array.from(new Set(rule.bymonth.filter((m) => m >= 1 && m <= 12).map((m) => m - 1))).sort(
+          (a, b) => a - b,
+        )
+      : null;
+
+  let yearOffset = 0;
   while (
     results.length < maxOccurrences &&
     generatedCount < maxCount &&
     safetyIterations < maxIterations
   ) {
-    const totalMonths = baseYear * 12 + baseMonth + monthOffset * interval;
-    const year = Math.floor(totalMonths / 12);
-    const month = totalMonths % 12;
-    const maxDayInMonth = daysInUtcMonth(year, month);
+    const year = baseYear + yearOffset * interval;
+    const yearStartMs = Date.UTC(year, 0, 1, baseHours, baseMinutes, baseSeconds, baseMsPart);
+    if (yearStartMs > hardStopMs) break;
 
-    const monthStartMs = Date.UTC(year, month, 1, baseHours, baseMinutes, baseSeconds, baseMsPart);
-    if (monthStartMs > hardStopMs) break;
+    const candidates: Array<{ month: number; day: number }> = [];
 
-    for (const day of targetMonthDays) {
+    if (targetMonths !== null) {
+      for (const month of targetMonths) {
+        const maxDayInMonth = daysInUtcMonth(year, month);
+        let monthDays: number[];
+        if (parsedByDay.length > 0) {
+          monthDays = resolveByDayInMonth(year, month, parsedByDay);
+          if (rule.bymonthday && rule.bymonthday.length > 0) {
+            const allowed = new Set(resolveMonthDays(rule.bymonthday, maxDayInMonth));
+            monthDays = monthDays.filter((d) => allowed.has(d));
+          }
+        } else if (rule.bymonthday && rule.bymonthday.length > 0) {
+          monthDays = resolveMonthDays(rule.bymonthday, maxDayInMonth);
+        } else {
+          monthDays = baseDay <= maxDayInMonth ? [baseDay] : [];
+        }
+        for (const day of monthDays) {
+          candidates.push({ month, day });
+        }
+      }
+    } else if (parsedByDay.length > 0) {
+      const yearMatches = resolveByDayInYear(year, parsedByDay);
+      for (const item of yearMatches) {
+        if (rule.bymonthday && rule.bymonthday.length > 0) {
+          const allowed = new Set(
+            resolveMonthDays(rule.bymonthday, daysInUtcMonth(year, item.month)),
+          );
+          if (!allowed.has(item.day)) continue;
+        }
+        candidates.push(item);
+      }
+    } else if (rule.bymonthday && rule.bymonthday.length > 0) {
+      const monthDays = resolveMonthDays(rule.bymonthday, daysInUtcMonth(year, baseMonth));
+      for (const day of monthDays) {
+        candidates.push({ month: baseMonth, day });
+      }
+    } else {
+      const maxDayInMonth = daysInUtcMonth(year, baseMonth);
+      if (baseDay <= maxDayInMonth) {
+        candidates.push({ month: baseMonth, day: baseDay });
+      }
+    }
+
+    if (candidates.length === 0) {
       safetyIterations += 1;
-      if (day > maxDayInMonth) continue;
+    }
+
+    for (const { month, day } of candidates) {
+      safetyIterations += 1;
       const occMs = Date.UTC(year, month, day, baseHours, baseMinutes, baseSeconds, baseMsPart);
       if (occMs < startMs) continue;
       if (occMs > hardStopMs || generatedCount >= maxCount || results.length >= maxOccurrences) {
@@ -725,7 +972,8 @@ export function expandRruleOccurrences(
       generatedCount += 1;
       pushIfInWindow(occMs);
     }
-    monthOffset += 1;
+
+    yearOffset += 1;
   }
 
   return results;
@@ -953,6 +1201,76 @@ export function buildVcard(card: ParsedVcard): string {
 
   lines.push("END:VCARD");
   return `${lines.map((l) => foldContentLine(l)).join("\r\n")}\r\n`;
+}
+
+export interface VcardMergePatch {
+  fullName?: string;
+  emails?: string[];
+  phones?: string[];
+  organization?: string;
+  title?: string;
+  note?: string;
+}
+
+/**
+ * Losslessly merges a partial contact patch into an existing raw vCard 3.0/4.0 string.
+ * Preserves the original `VERSION`, `UID`, `N`, `ADR`, `PHOTO`, `BDAY`, `URL`, and ALL
+ * unmodeled `extraProperties`, updating only the fields provided in `patch`.
+ */
+export function mergeVcardFields(existingRawVcard: string, patch: VcardMergePatch): string {
+  const existing = parseVcard(existingRawVcard);
+  const merged: ParsedVcard = {
+    ...existing,
+    emails: existing.emails.map((e) => ({ ...e, types: [...e.types] })),
+    tels: existing.tels.map((t) => ({ ...t, types: [...t.types] })),
+    extraProperties: existing.extraProperties.map((p) => ({ ...p })),
+  };
+
+  if (patch.fullName !== undefined) {
+    merged.fn = patch.fullName;
+  }
+
+  if (patch.emails !== undefined) {
+    const existingByLower = new Map(existing.emails.map((e) => [e.value.trim().toLowerCase(), e]));
+    merged.emails = patch.emails
+      .map((raw) => raw.trim())
+      .filter((val) => val.length > 0)
+      .map((val) => {
+        const prior = existingByLower.get(val.toLowerCase());
+        if (prior) {
+          return { ...prior, types: [...prior.types], value: val };
+        }
+        return { value: val, types: [] };
+      });
+  }
+
+  if (patch.phones !== undefined) {
+    const existingByPhone = new Map(existing.tels.map((t) => [t.value.trim(), t]));
+    merged.tels = patch.phones
+      .map((raw) => raw.trim())
+      .filter((val) => val.length > 0)
+      .map((val) => {
+        const prior = existingByPhone.get(val);
+        if (prior) {
+          return { ...prior, types: [...prior.types], value: val };
+        }
+        return { value: val, types: [] };
+      });
+  }
+
+  if (patch.organization !== undefined) {
+    merged.org = patch.organization;
+  }
+
+  if (patch.title !== undefined) {
+    merged.title = patch.title;
+  }
+
+  if (patch.note !== undefined) {
+    merged.note = patch.note;
+  }
+
+  return buildVcard(merged);
 }
 
 /**

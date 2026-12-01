@@ -133,6 +133,8 @@ export const addSuppressionSchema = z.object({
   reason: suppressionReasonSchema.default("manual_admin"),
   notes: z.string().max(500).optional(),
   expiresAt: isoDateTimeSchema.optional(),
+  scopeType: z.enum(["org", "transactional_account"]).optional(),
+  scopeId: z.string().max(64).optional(),
 });
 
 export type AddSuppressionInput = z.infer<typeof addSuppressionSchema>;
@@ -417,6 +419,155 @@ export interface BackupStatusView {
   includesAgentCollectionGrants: false;
   errorMessage: string | null;
 }
+
+export const updateWorkspaceSettingsSchema = z.object({
+  appName: z.string().trim().min(1).max(120).optional(),
+  primaryDomain: z.string().trim().max(253).optional(),
+  wormJournalingEnabled: z.boolean().optional(),
+  sendingLimitPerMinute: z.number().int().min(1).max(10_000).optional(),
+  sendingLimitPerHour: z.number().int().min(1).max(100_000).optional(),
+  sendingLimitPerDay: z.number().int().min(1).max(1_000_000).optional(),
+  defaultStorageQuotaBytes: z
+    .number()
+    .int()
+    .min(MAIL_LIMITS.minQuotaBytes)
+    .max(MAIL_LIMITS.maxQuotaBytes)
+    .optional(),
+  gdprDsarEnabled: z.boolean().optional(),
+});
+
+export type UpdateWorkspaceSettingsInput = z.infer<typeof updateWorkspaceSettingsSchema>;
+
+export const resolveUnknownSendSchema = z.object({
+  resolution: z.enum(["sent", "failed"]),
+  evidenceNote: z.string().trim().min(3).max(500),
+});
+
+export type ResolveUnknownSendInput = z.infer<typeof resolveUnknownSendSchema>;
+
+export const createEdiscoveryCaseSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  description: z.string().max(1000).default(""),
+  custodianMailboxIds: z.array(idSchema).min(1).max(20),
+  investigatorUserIds: z.array(idSchema).max(20).default([]),
+});
+
+export const createEdiscoverySnapshotSchema = z.object({
+  queryText: z.string().max(1000).default(""),
+  createHold: z.boolean().default(true),
+});
+
+export const createEdiscoveryExportSchema = z.object({
+  snapshotId: idSchema,
+  format: z.enum(["ndjson", "mbox", "eml"]).default("ndjson"),
+  omitContent: z.boolean().default(false),
+});
+
+export const createDsarRequestSchema = z.object({
+  kind: z.enum(["access", "erasure"]),
+  subjectEmail: z.string().email().max(254),
+});
+
+export const createSiemDestinationSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  url: z
+    .string()
+    .url()
+    .max(2048)
+    .refine(isSafeWebhookUrl, "SIEM URL must be a publicly routable HTTPS port 443 endpoint"),
+  enabled: z.boolean().default(true),
+});
+
+export const createAnomalyRuleSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  metric: z.enum([
+    "failed_logins_ip",
+    "failed_logins_global",
+    "send_volume_spike",
+    "off_hours_api_key",
+    "bulk_export",
+  ]),
+  threshold: z.number().int().min(1).max(100_000),
+  windowMinutes: z.number().int().min(1).max(1440).default(15),
+  severity: z.enum(["low", "medium", "high", "critical"]).default("high"),
+  enabled: z.boolean().default(true),
+  notifyWebhookId: idSchema.optional(),
+});
+
+export const updateBackupScheduleSchema = z.object({
+  enabled: z.boolean(),
+  cadence: z.enum(["daily", "weekly", "monthly"]).default("daily"),
+  hourUtc: z.number().int().min(0).max(23).default(3),
+  retentionCount: z.number().int().min(1).max(365).default(14),
+});
+
+export const updateOutboundTransportSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+  weight: z.number().int().min(1).max(10_000).optional(),
+  priority: z.number().int().min(0).max(10_000).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  secretRef: z.string().max(128).nullable().optional(),
+  dataResidencyAccepted: z.boolean().optional(),
+});
+
+export type UpdateOutboundTransportInput = z.infer<typeof updateOutboundTransportSchema>;
+
+export const createTransactionalCredentialSchema = z.object({
+  label: z.string().trim().min(1).max(120),
+  kind: z.enum(["http", "smtp"]).default("http"),
+  allowSendLogs: z.boolean().default(false),
+  expiresInDays: z.number().int().min(1).max(MAIL_LIMITS.maxTransactionalTokenDays).default(90),
+});
+
+export type CreateTransactionalCredentialInput = z.infer<
+  typeof createTransactionalCredentialSchema
+>;
+
+export const transactionalSendSchema = z
+  .object({
+    accountId: idSchema.optional(),
+    from: z.string().email().max(254),
+    fromName: z.string().trim().max(120).optional(),
+    to: z.union([z.string().email().max(254), z.array(z.string().email().max(254)).min(1).max(50)]),
+    cc: z.array(z.string().email().max(254)).max(50).optional(),
+    bcc: z.array(z.string().email().max(254)).max(50).optional(),
+    replyTo: z.string().email().max(254).optional(),
+    subject: z.string().trim().min(1).max(998),
+    text: z.string().max(500_000).optional(),
+    html: z.string().max(500_000).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .refine(
+    (data) =>
+      (typeof data.text === "string" && data.text.length > 0) ||
+      (typeof data.html === "string" && data.html.length > 0),
+    { message: "Either text or html body must be provided" },
+  );
+
+export type TransactionalSendInput = z.infer<typeof transactionalSendSchema>;
+
+export const resolveFeedbackQuarantineSchema = z.object({
+  action: z.enum(["approve_suppress", "dismiss"]),
+  reason: z.string().trim().max(500).optional(),
+});
+
+export type ResolveFeedbackQuarantineInput = z.infer<typeof resolveFeedbackQuarantineSchema>;
+
+export const createBackupDownloadTicketSchema = z.object({
+  stepUpProofId: idSchema.optional(),
+  stepUpChallengeId: idSchema.optional(),
+});
+
+export type CreateBackupDownloadTicketInput = z.infer<typeof createBackupDownloadTicketSchema>;
+
+export const pruneCalendarRevisionsSchema = z.object({
+  keepLast: z.number().int().min(0).max(500).optional(),
+  olderThanDays: z.number().int().min(0).max(3650).optional(),
+});
+
+export type PruneCalendarRevisionsInput = z.infer<typeof pruneCalendarRevisionsSchema>;
 
 // OpenAPI 3.1 Document Builder
 

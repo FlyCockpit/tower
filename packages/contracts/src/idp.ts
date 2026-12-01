@@ -19,6 +19,7 @@ export interface IdpAppView {
   id: string;
   name: string;
   protocol: "oidc" | "saml2";
+  clientType?: "confidential" | "public";
   launchUrl: string;
   description: string;
   mfaPolicy: MfaPolicy;
@@ -377,6 +378,34 @@ export interface UpstreamSsoProviderView {
   allowSignIn: boolean;
   status: "active" | "disabled";
   updatedAt: string;
+}
+
+export const upstreamSsoBindingTargetTypeSchema = z.enum([
+  "role",
+  "mailbox",
+  "calendar",
+  "address_book",
+]);
+
+export type UpstreamSsoBindingTargetType = z.infer<typeof upstreamSsoBindingTargetTypeSchema>;
+
+export const createUpstreamSsoBindingSchema = z.object({
+  externalGroup: z.string().trim().min(1).max(256),
+  targetType: upstreamSsoBindingTargetTypeSchema,
+  targetId: z.string().trim().min(1).max(128),
+  accessLevel: z.string().trim().min(1).max(64).default("read"),
+});
+
+export type CreateUpstreamSsoBindingInput = z.infer<typeof createUpstreamSsoBindingSchema>;
+
+export interface UpstreamSsoGroupBindingView {
+  id: string;
+  providerId: string;
+  externalGroup: string;
+  targetType: UpstreamSsoBindingTargetType;
+  targetId: string;
+  accessLevel: string;
+  createdAt: string;
 }
 
 // SCIM 2.0 Provisioning Schemas (RFC 7643 / 7644)

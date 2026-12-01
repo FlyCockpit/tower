@@ -1,15 +1,28 @@
-import { MAIL_LIMITS, type TowerScope } from "@tower/contracts";
+import {
+  acceptAccountInviteSchema,
+  adminUpdateUserSchema,
+  breakGlassIpResetSchema,
+  cidrSchema,
+  createAccountInviteSchema,
+  emergencyRevokeAllSchema,
+  forgotPasswordSchema,
+  MAIL_LIMITS,
+  resetPasswordSchema,
+  selfProfileUpdateSchema,
+  stepUpChallengeRequestSchema,
+  stepUpProofVerifySchema,
+  type TowerScope,
+} from "@tower/contracts";
 import {
   buildAuthenticationOptions,
   buildRegistrationOptions,
+  computeAddressHmac,
   constantTimeEqual,
   fromBase64Url,
   generateEmailOtp,
   hashPassword,
-  openAesGcmText,
   parseAuthenticatorData,
   randomBytes,
-  type SealedEnvelope,
   sealAesGcm,
   sha256Hex,
   toBase64Url,
@@ -35,8 +48,12 @@ import {
   extractTrustedClientIp,
   generateOpaqueToken,
   generateRecoveryCodes,
+  getRoleRank,
+  getScopesForRole,
   hasScope,
+  isClientIpAllowed,
   notifySessionRevoked,
+  requireInteractiveAdmin,
   requireInteractiveSession,
   resolveAuthorizedMailbox,
   SESSION_TTL_SECONDS,
@@ -165,6 +182,38 @@ async function mintFreshBrowserSession(
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
+/**
+ * Constant precomputed PBKDF2-SHA256 hash (100,000 iterations, 16-byte salt, 32-byte digest)
+ * executed on unknown, disabled, or passwordless login attempts to equalize response timing.
+ */
+const DUMMY_PASSWORD_HASH =
+  "pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+async function isEmailErasedReserved(
+  runtime: TowerRuntime,
+  repos: TowerRepositories,
+  email: string,
+): Promise<boolean> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  const shaHash = await sha256Hex(normalized);
+  if (await repos.ops.isAddressErasedReserved(shaHash)) {
+    return true;
+  }
+  try {
+    const ring = await runtime.getEncryptionKeyRing();
+    for (const key of ring.keys) {
+      const mac = await computeAddressHmac(normalized, key);
+      if (await repos.ops.isAddressErasedReserved(mac)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore if KEK unavailable; sha256 check above already ran
+  }
+  return false;
+}
+
 const MAX_CBOR_INPUT_BYTES = 32_768;
 const MAX_CBOR_DEPTH = 16;
 const MAX_CBOR_COLLECTION_ITEMS = 512;
@@ -195,6 +244,12 @@ const createConnectionKeySchema = z.object({
   collectionGrants: z.record(z.string(), z.enum(["read", "write"])).default({}),
   ipAllowlist: z.array(z.string().min(1).max(64)).max(64).default([]),
   expiresInDays: z.number().int().min(1).max(MAIL_LIMITS.maxAgentApiKeyLifetimeDays).default(90),
+});
+
+const breakGlassIpResetRouteSchema = breakGlassIpResetSchema.extend({
+  bootstrapSecret: z.string().max(256).optional(),
+  password: z.string().max(256).optional(),
+  totp: z.string().trim().min(6).max(16).optional(),
 });
 
 const changePasswordSchema = z.object({
@@ -613,6 +668,77 @@ function maskEmail(email: string): string {
   return `${email.slice(0, 2)}***${email.slice(at)}`;
 }
 
+function toSafeUserView(user: UserRecord) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    avatarUrl: user.avatarUrl,
+    recoveryEmail: user.recoveryEmail,
+    recoveryEmailVerified: user.recoveryEmailVerified,
+    role: user.role,
+    disabled: user.disabled,
+    idpManaged: user.idpManaged,
+    isBootstrapAdmin: user.isBootstrapAdmin,
+    mfaRequired: user.mfaRequired,
+    directoryOptIn: user.directoryOptIn,
+    directoryFields: user.directoryFields,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+}
+
+const createIpAllowlistEntrySchema = z
+  .object({
+    scopeType: z.enum(["org", "admin", "credential"]).optional(),
+    scope: z.enum(["org", "admin", "credential"]).optional(),
+    scopeId: z.string().trim().max(64).default(""),
+    targetId: z.string().trim().max(64).optional(),
+    cidr: cidrSchema.optional(),
+    cidrs: z.array(cidrSchema).min(1).max(128).optional(),
+    description: z.string().trim().max(240).default(""),
+    enabled: z.boolean().default(true),
+    requireCurrentIpIncluded: z.boolean().default(true),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.scopeType && !data.scope) {
+      ctx.addIssue({
+        code: "custom",
+        message: "scopeType (or scope) is required",
+        path: ["scopeType"],
+      });
+    }
+    if (!data.cidr && (!data.cidrs || data.cidrs.length === 0)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "cidr (or cidrs) is required",
+        path: ["cidr"],
+      });
+    }
+  });
+
+const updateOauthConsentSchema = z.object({
+  scopes: z.array(z.string().trim().min(1).max(64)).min(1).max(32).optional(),
+  mailboxAllowlist: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+  mailboxIds: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+  collectionGrants: z.record(z.string(), z.enum(["read", "write"])).optional(),
+});
+
+const totpDisableRequestSchema = z.object({
+  currentPassword: z.string().min(1).max(256).optional(),
+  code: z.string().trim().min(6).max(6).optional(),
+  recoveryCode: z.string().trim().min(4).max(32).optional(),
+});
+
+const regenerateRecoveryRequestSchema = z.object({
+  currentPassword: z.string().min(1).max(256).optional(),
+  code: z.string().trim().min(6).max(6).optional(),
+});
+
+const rotateKeyBodySchema = z.object({
+  overlapHours: z.number().int().min(0).max(MAIL_LIMITS.maxRotationOverlapHours).default(24),
+});
+
 export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
   // GET /api/v1/auth/status
   app.get("/api/v1/auth/status", async (c) => {
@@ -697,9 +823,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
           `INSERT INTO users (
              id, email, display_name, password_hash, avatar_url,
              recovery_email, recovery_email_verified, role, disabled, idp_managed,
+             is_bootstrap_admin, mfa_required,
              auth_generation, directory_opt_in, directory_fields_json, created_at, updated_at
            )
-           SELECT ?, ?, ?, ?, NULL, ?, ?, 'super_admin', 0, 0, 1, 0, '{}', ?, ?
+           SELECT ?, ?, ?, ?, NULL, ?, ?, 'super_admin', 0, 0, 1, 0, 1, 0, '{}', ?, ?
            WHERE NOT EXISTS (SELECT 1 FROM users)`,
         )
         .bind(
@@ -804,6 +931,8 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
           email: user.email,
           displayName: user.displayName,
           role: user.role,
+          isBootstrapAdmin: user.isBootstrapAdmin,
+          mfaRequired: user.mfaRequired,
           recoveryEmail: user.recoveryEmail,
           recoveryEmailVerified: user.recoveryEmailVerified,
         },
@@ -855,10 +984,14 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     }
 
     const user = await repos.auth.getUserByEmail(normalizedEmail);
-    const valid =
-      user && !user.disabled && user.passwordHash
-        ? await verifyPassword(parsed.data.password, user.passwordHash)
-        : false;
+    let valid = false;
+    if (user && !user.disabled && user.passwordHash) {
+      valid = await verifyPassword(parsed.data.password, user.passwordHash);
+    } else {
+      // Equalize PBKDF2 execution timing against user enumeration
+      await verifyPassword(parsed.data.password, DUMMY_PASSWORD_HASH);
+      valid = false;
+    }
 
     if (!user || !valid) {
       await runtime.appendAudit(repos, null, "auth.login", normalizedEmail, "denied");
@@ -869,9 +1002,9 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     runtime.releaseLoginAttempt(ipRateKey, ipReservation.token);
 
     const totp = await repos.auth.getTotp(user.id);
+    const userPasskeys = await repos.auth.listPasskeys(user.id);
     if (totp?.enabled) {
       const availableMethods = ["totp", "recovery_code"];
-      const userPasskeys = await repos.auth.listPasskeys(user.id);
       if (userPasskeys.length > 0) {
         availableMethods.push("passkey");
       }
@@ -892,6 +1025,7 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
       });
     }
 
+    const needsMfaEnrollment = user.mfaRequired && userPasskeys.length === 0;
     const priorActor = await runtime.resolveActor(c, repos);
     const session = await mintFreshBrowserSession(c, runtime, repos, {
       user,
@@ -915,12 +1049,15 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     );
 
     return c.json({
-      mfaRequired: false,
+      mfaRequired: needsMfaEnrollment,
+      ...(needsMfaEnrollment ? { nextStep: "mfa_enroll" as const } : {}),
       user: {
         id: user.id,
         email: user.email,
         displayName: user.displayName,
         role: user.role,
+        isBootstrapAdmin: user.isBootstrapAdmin,
+        mfaRequired: user.mfaRequired,
       },
       session: { id: session.id, expiresAt: session.expiresAt, mfaMethods: session.mfaMethods },
     });
@@ -951,12 +1088,18 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
 
     const totp = await repos.auth.getTotp(actor.user.id);
     const passkeys = await repos.auth.listPasskeys(actor.user.id);
+    const needsMfaEnrollment = actor.user.mfaRequired && !totp?.enabled && passkeys.length === 0;
     return c.json({
       user: {
         id: actor.user.id,
         email: actor.user.email,
         displayName: actor.user.displayName,
         role: actor.user.role,
+        isBootstrapAdmin: actor.user.isBootstrapAdmin,
+        mfaRequired: actor.user.mfaRequired,
+        idpManaged: actor.user.idpManaged,
+        directoryOptIn: actor.user.directoryOptIn,
+        directoryFields: actor.user.directoryFields,
         recoveryEmail: actor.user.recoveryEmail,
         recoveryEmailVerified: actor.user.recoveryEmailVerified,
       },
@@ -965,6 +1108,84 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
       totpEnabled: Boolean(totp?.enabled),
       passkeyCount: passkeys.length,
       sessionId: actor.session?.id ?? null,
+      ...(needsMfaEnrollment ? { nextStep: "mfa_enroll" as const } : {}),
+    });
+  });
+
+  // PATCH /api/v1/auth/profile (self-service profile update for interactive sessions)
+  app.patch("/api/v1/auth/profile", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to update profile" }, 403);
+    }
+
+    const parsed = selfProfileUpdateSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid profile update payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    if (
+      parsed.data.displayName !== undefined &&
+      parsed.data.displayName.trim() !== actor.user.displayName &&
+      actor.user.idpManaged
+    ) {
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "auth.profile.update",
+        `user:${actor.user.id}`,
+        "denied",
+        {
+          reason: "idp_managed_display_name",
+        },
+      );
+      return c.json(
+        {
+          error: "Display name is managed by your external identity provider",
+          code: "IDP_MANAGED_PROFILE_LOCKED",
+        },
+        403,
+      );
+    }
+
+    const mergedDirectoryFields = { ...actor.user.directoryFields };
+    if (parsed.data.department !== undefined) {
+      mergedDirectoryFields.department = parsed.data.department;
+    }
+    if (parsed.data.title !== undefined) {
+      mergedDirectoryFields.title = parsed.data.title;
+    }
+
+    const nextDirectoryOptIn =
+      parsed.data.directoryVisible !== undefined
+        ? parsed.data.directoryVisible
+        : parsed.data.directoryOptIn;
+
+    const updated = await repos.auth.updateUser(actor.user.id, {
+      displayName: parsed.data.displayName,
+      directoryOptIn: nextDirectoryOptIn,
+      directoryFields: mergedDirectoryFields,
+    });
+    if (!updated) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "auth.profile.update", `user:${actor.user.id}`, "ok", {
+      directoryVisible: updated.directoryOptIn,
+    });
+
+    return c.json({
+      user: {
+        ...toSafeUserView(updated),
+        directoryVisible: updated.directoryOptIn,
+      },
     });
   });
 
@@ -1018,6 +1239,23 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     if (!actor) return unauthorizedResponse(c);
     if (!requireInteractiveSession(actor)) {
       return c.json({ error: "Interactive session required to change password" }, 403);
+    }
+    if (actor.user.idpManaged) {
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "auth.password.change",
+        `user:${actor.user.id}`,
+        "denied",
+        { reason: "idp_managed_user" },
+      );
+      return c.json(
+        {
+          error: "Password changes are managed by your external identity provider",
+          code: "IDP_MANAGED_PASSWORD_FORBIDDEN",
+        },
+        403,
+      );
     }
 
     const parsed = changePasswordSchema.safeParse(await c.req.json().catch(() => null));
@@ -2047,9 +2285,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
       return c.json({ error: "No pending TOTP enrollment found" }, 404);
     }
 
-    const encKey = await runtime.getEncryptionKey();
-    const envelope = JSON.parse(candidateEnvelopeJson) as SealedEnvelope;
-    const secretBase32 = await openAesGcmText(encKey, envelope, `totp:${actor.user.id}`);
+    const secretBase32 = await runtime.openWithKekRing(
+      candidateEnvelopeJson,
+      `totp:${actor.user.id}`,
+    );
 
     const nowMs = Date.now();
     const verification = await verifyTotpCodeDetailed(secretBase32, code, { nowMs });
@@ -2079,6 +2318,203 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     await runtime.appendAudit(repos, actor, "auth.mfa.totp.confirm", `user:${actor.user.id}`);
 
     return c.json({ enabled: true });
+  });
+
+  // POST /api/v1/auth/mfa/totp/disable
+  app.post("/api/v1/auth/mfa/totp/disable", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos);
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to disable TOTP" }, 403);
+    }
+
+    const parsed = totpDisableRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid TOTP disable payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const totp = await repos.auth.getTotp(actor.user.id);
+    if (!totp?.enabled) {
+      return c.json({ error: "TOTP is not enabled for this account" }, 400);
+    }
+
+    // Require current password if user has one
+    if (actor.user.passwordHash && actor.user.passwordHash.trim().length > 0) {
+      if (!parsed.data.currentPassword) {
+        return c.json({ error: "Current password is required to disable TOTP" }, 400);
+      }
+      const validPwd = await verifyPassword(parsed.data.currentPassword, actor.user.passwordHash);
+      if (!validPwd) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.mfa.totp.disable",
+          `user:${actor.user.id}`,
+          "denied",
+          { reason: "invalid_current_password" },
+        );
+        return c.json({ error: "Current password is incorrect" }, 401);
+      }
+    }
+
+    // Require either valid TOTP code OR valid recovery code
+    const code = parsed.data.code?.trim() ?? "";
+    const recoveryCode = parsed.data.recoveryCode?.trim() ?? "";
+    if (!code && !recoveryCode) {
+      return c.json(
+        { error: "A current TOTP code or recoveryCode is required to disable TOTP" },
+        400,
+      );
+    }
+
+    if (code) {
+      const secretBase32 = await runtime.openWithKekRing(
+        totp.secretEnvelopeJson,
+        `totp:${actor.user.id}`,
+      );
+      const verification = await verifyTotpCodeDetailed(secretBase32, code, {
+        nowMs: Date.now(),
+        lastUsedStep: totp.lastUsedStep,
+      });
+      if (!verification.valid || verification.matchedStep === null) {
+        return c.json({ error: "Invalid or already used TOTP code" }, 401);
+      }
+      const advanced = await repos.auth.consumeTotpStepAtomic(
+        actor.user.id,
+        verification.matchedStep,
+      );
+      if (!advanced) {
+        return c.json({ error: "TOTP code already used (replay protection)" }, 401);
+      }
+    } else {
+      const hashed = await sha256Hex(recoveryCode);
+      const consumed = await repos.auth.consumeRecoveryCode(actor.user.id, hashed);
+      if (!consumed) {
+        return c.json({ error: "Invalid recovery code" }, 401);
+      }
+    }
+
+    // Enforce mfaRequired policy: cannot disable TOTP if no passkeys remain
+    if (actor.user.mfaRequired) {
+      const passkeys = await repos.auth.listPasskeys(actor.user.id);
+      if (passkeys.length === 0) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.mfa.totp.disable",
+          `user:${actor.user.id}`,
+          "denied",
+          { reason: "mfa_required_last_factor" },
+        );
+        return c.json(
+          {
+            error: "Cannot disable TOTP while MFA is required and no passkeys remain enrolled",
+            code: "MFA_REQUIRED_LAST_FACTOR",
+          },
+          403,
+        );
+      }
+    }
+
+    await repos.auth.disableTotp(actor.user.id);
+    await runtime.appendAudit(repos, actor, "auth.mfa.totp.disable", `user:${actor.user.id}`);
+    return c.json({ ok: true, enabled: false });
+  });
+
+  // POST /api/v1/auth/mfa/totp/recovery-codes/regenerate
+  app.post("/api/v1/auth/mfa/totp/recovery-codes/regenerate", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos);
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to regenerate recovery codes" }, 403);
+    }
+
+    const parsed = regenerateRecoveryRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid recovery code regeneration payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const totp = await repos.auth.getTotp(actor.user.id);
+    if (!totp?.enabled) {
+      return c.json({ error: "TOTP is not enabled for this account" }, 400);
+    }
+
+    const hasPwdInput = Boolean(parsed.data.currentPassword);
+    const hasTotpInput = Boolean(parsed.data.code);
+    if (!hasPwdInput && !hasTotpInput) {
+      return c.json(
+        { error: "Current password or a valid TOTP code is required to regenerate recovery codes" },
+        400,
+      );
+    }
+
+    let verified = false;
+    if (parsed.data.currentPassword) {
+      if (!actor.user.passwordHash) {
+        return c.json({ error: "Password verification is not available for this account" }, 400);
+      }
+      const validPwd = await verifyPassword(parsed.data.currentPassword, actor.user.passwordHash);
+      if (!validPwd) {
+        return c.json({ error: "Current password is incorrect" }, 401);
+      }
+      verified = true;
+    }
+
+    if (!verified && parsed.data.code) {
+      const secretBase32 = await runtime.openWithKekRing(
+        totp.secretEnvelopeJson,
+        `totp:${actor.user.id}`,
+      );
+      const check = await verifyTotpCodeDetailed(secretBase32, parsed.data.code.trim(), {
+        nowMs: Date.now(),
+        lastUsedStep: totp.lastUsedStep,
+      });
+      if (!check.valid || check.matchedStep === null) {
+        return c.json({ error: "Invalid or already used TOTP code" }, 401);
+      }
+      const advanced = await repos.auth.consumeTotpStepAtomic(actor.user.id, check.matchedStep);
+      if (!advanced) {
+        return c.json({ error: "TOTP code already used (replay protection)" }, 401);
+      }
+      verified = true;
+    }
+
+    if (!verified) {
+      return c.json({ error: "Verification failed" }, 401);
+    }
+
+    const freshCodes = generateRecoveryCodes(8);
+    const hashedCodes = await Promise.all(freshCodes.map((rc) => sha256Hex(rc)));
+    const replaced = await repos.auth.replaceTotpRecoveryCodes(actor.user.id, hashedCodes);
+    if (!replaced) {
+      return c.json({ error: "Failed to replace recovery codes" }, 409);
+    }
+
+    await runtime.appendAudit(
+      repos,
+      actor,
+      "auth.mfa.totp.recovery_codes.regenerate",
+      `user:${actor.user.id}`,
+    );
+
+    return c.json({
+      codes: freshCodes,
+      recoveryCodes: freshCodes,
+      remainingCount: freshCodes.length,
+      generatedAt: nowIso(),
+    });
   });
 
   // POST /api/v1/auth/mfa/email-otp/send
@@ -2231,9 +2667,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     if (method === "totp") {
       const totp = await repos.auth.getTotp(user.id);
       if (!totp?.enabled) return c.json({ error: "TOTP is not enabled for this account" }, 400);
-      const encKey = await runtime.getEncryptionKey();
-      const envelope = JSON.parse(totp.secretEnvelopeJson) as SealedEnvelope;
-      const secretBase32 = await openAesGcmText(encKey, envelope, `totp:${user.id}`);
+      const secretBase32 = await runtime.openWithKekRing(
+        totp.secretEnvelopeJson,
+        `totp:${user.id}`,
+      );
       const nowMs = Date.now();
       const verification = await verifyTotpCodeDetailed(secretBase32, code, {
         nowMs,
@@ -2503,5 +2940,1858 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
 
     await runtime.appendAudit(repos, actor, "connections.keys.revoke", `key:${keyId}`);
     return c.json({ ok: true, revokedId: keyId });
+  });
+
+  // POST /api/v1/connections/keys/:id/rotate
+  app.post("/api/v1/connections/keys/:id/rotate", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to rotate credentials" }, 403);
+    }
+
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsed = rotateKeyBodySchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid key rotation payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const keyId = c.req.param("id");
+    const keys = await repos.auth.listApiKeys(actor.user.id);
+    const existing = keys.find((k) => k.id === keyId);
+    const now = nowIso();
+    if (!existing || existing.revokedAt || (existing.expiresAt && existing.expiresAt <= now)) {
+      return c.json({ error: "Key not found" }, 404);
+    }
+
+    const prefixTag = existing.kind === "device_password" ? "twr_dev" : "twr_key";
+    const rawSecret = generateOpaqueToken(prefixTag, 24);
+    const newSecretHash = await sha256Hex(rawSecret);
+    const newPrefix = rawSecret.slice(0, 14);
+    const overlapHours = parsed.data.overlapHours;
+    const overlapExpiresAt =
+      overlapHours > 0 ? new Date(Date.now() + overlapHours * 3600_000).toISOString() : null;
+    const previousSecretHash = overlapHours > 0 ? existing.secretHash : null;
+
+    const updateRes = await repos.db
+      .prepare(
+        `UPDATE api_keys
+         SET previous_secret_hash = ?,
+             secret_hash = ?,
+             prefix = ?,
+             overlap_expires_at = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(previousSecretHash, newSecretHash, newPrefix, overlapExpiresAt, keyId, actor.user.id)
+      .run();
+    if ((updateRes.meta.changes ?? 0) !== 1) {
+      return c.json({ error: "Key not found" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "connections.keys.rotate", `key:${keyId}`, "ok", {
+      overlapHours,
+      overlapExpiresAt,
+    });
+
+    return c.json({
+      key: {
+        id: existing.id,
+        name: existing.name,
+        kind: existing.kind,
+        prefix: newPrefix,
+        scopes: existing.scopes,
+        mailboxAllowlist: existing.mailboxAllowlist,
+        collectionGrants: existing.collectionGrants,
+        ipAllowlist: existing.ipAllowlist,
+        expiresAt: existing.expiresAt,
+        overlapExpiresAt,
+        lastUsedAt: existing.lastUsedAt,
+        createdAt: existing.createdAt,
+      },
+      secret: rawSecret,
+      token: rawSecret,
+      overlapExpiresAt,
+    });
+  });
+
+  // ============================================================================
+  // Admin Users & Organization Directory
+  // ============================================================================
+
+  // GET /api/v1/admin/users
+  app.get("/api/v1/admin/users", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const limitParam = c.req.query("limit");
+    const parsedLimit = limitParam ? Number.parseInt(limitParam, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : undefined;
+
+    const users = await repos.auth.listUsers(limit);
+    return c.json({ users: users.map(toSafeUserView) });
+  });
+
+  // PATCH /api/v1/admin/users/:id
+  app.patch("/api/v1/admin/users/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    const actorRank = getRoleRank(actor.user.role);
+    if (!requireInteractiveSession(actor) || actorRank < 40) {
+      return c.json({ error: "Interactive administrative session required" }, 403);
+    }
+
+    const parsed = adminUpdateUserSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: "Invalid user update payload", details: parsed.error.flatten() }, 400);
+    }
+
+    const targetId = c.req.param("id");
+    if (parsed.data.disabled === true && targetId === actor.user.id) {
+      await runtime.appendAudit(repos, actor, "admin.users.update", `user:${targetId}`, "denied", {
+        reason: "self_disable_forbidden",
+      });
+      return c.json(
+        {
+          error: "Administrators cannot disable their own account",
+          code: "SELF_DISABLE_FORBIDDEN",
+        },
+        400,
+      );
+    }
+
+    const existing = await repos.auth.getUserById(targetId);
+    if (!existing) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    const targetRank = getRoleRank(existing.role);
+    const requestedRoleRank = parsed.data.role !== undefined ? getRoleRank(parsed.data.role) : null;
+
+    // Rank-based RBAC ladder: non-super_admin cannot modify equal/higher-rank users or assign roles >= own rank
+    if (actorRank < 100) {
+      if (targetRank >= actorRank) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "admin.users.update",
+          `user:${targetId}`,
+          "denied",
+          { reason: "rbac_target_rank_insufficient", actorRank, targetRank },
+        );
+        return c.json(
+          {
+            error: "Insufficient role rank to modify a user of equal or higher privilege",
+            code: "RBAC_RANK_INSUFFICIENT",
+          },
+          403,
+        );
+      }
+      if (requestedRoleRank !== null && requestedRoleRank >= actorRank) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "admin.users.update",
+          `user:${targetId}`,
+          "denied",
+          { reason: "rbac_assigned_role_too_high", actorRank, requestedRoleRank },
+        );
+        return c.json(
+          {
+            error: "Insufficient role rank to assign a role equal to or above your own rank",
+            code: "RBAC_RANK_INSUFFICIENT",
+          },
+          403,
+        );
+      }
+    }
+
+    const isDemotingSuperAdmin =
+      existing.role === "super_admin" &&
+      parsed.data.role !== undefined &&
+      parsed.data.role !== "super_admin";
+    const isDisabling = parsed.data.disabled === true;
+
+    // Bootstrap admin protection: nobody (not even another super_admin) can demote or disable bootstrap admin
+    if (existing.isBootstrapAdmin && (isDemotingSuperAdmin || isDisabling)) {
+      await runtime.appendAudit(repos, actor, "admin.users.update", `user:${targetId}`, "denied", {
+        reason: "bootstrap_admin_protected",
+      });
+      return c.json(
+        {
+          error: "The bootstrap administrator account cannot be demoted or disabled",
+          code: "BOOTSTRAP_ADMIN_PROTECTED",
+        },
+        403,
+      );
+    }
+
+    // Last active super_admin protection
+    if (
+      existing.role === "super_admin" &&
+      !existing.disabled &&
+      (isDemotingSuperAdmin || isDisabling)
+    ) {
+      const activeSuperAdmins = await repos.auth.countActiveSuperAdmins();
+      if (activeSuperAdmins <= 1) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "admin.users.update",
+          `user:${targetId}`,
+          "denied",
+          { reason: "last_super_admin_protected" },
+        );
+        return c.json(
+          {
+            error: "Cannot demote or disable the last active super_admin",
+            code: "LAST_SUPER_ADMIN_PROTECTED",
+          },
+          403,
+        );
+      }
+    }
+
+    // Protect idpManaged users' email/displayName from conflicting local edits unless localOverride=true
+    const changingEmail =
+      parsed.data.email !== undefined &&
+      parsed.data.email.trim().toLowerCase() !== existing.email.trim().toLowerCase();
+    const changingDisplayName =
+      parsed.data.displayName !== undefined &&
+      parsed.data.displayName.trim() !== existing.displayName;
+    if (
+      existing.idpManaged &&
+      (changingEmail || changingDisplayName) &&
+      !parsed.data.localOverride
+    ) {
+      await runtime.appendAudit(repos, actor, "admin.users.update", `user:${targetId}`, "denied", {
+        reason: "idp_managed_fields_protected",
+      });
+      return c.json(
+        {
+          error:
+            "email and displayName are managed by an external identity provider; set localOverride=true to force local edit",
+          code: "IDP_MANAGED_FIELD_PROTECTED",
+        },
+        403,
+      );
+    }
+
+    const mergedDirectoryFields = { ...existing.directoryFields };
+    if (parsed.data.directoryDepartment !== undefined) {
+      mergedDirectoryFields.department = parsed.data.directoryDepartment;
+    }
+    if (parsed.data.directoryTitle !== undefined) {
+      mergedDirectoryFields.title = parsed.data.directoryTitle;
+    }
+
+    const updated = await repos.auth.updateUserAdmin(targetId, {
+      email: parsed.data.email,
+      displayName: parsed.data.displayName,
+      role: parsed.data.role,
+      disabled: parsed.data.disabled,
+      mfaRequired: parsed.data.mfaRequired,
+      directoryOptIn: parsed.data.directoryOptIn,
+      directoryFields: mergedDirectoryFields,
+    });
+    if (!updated) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    if (parsed.data.disabled === true && !existing.disabled) {
+      const activeSessions = await repos.auth.listActiveSessions(targetId);
+      await repos.auth.disableUserAndRevokeAllCredentials(targetId);
+      const env = runtime.getEnv();
+      await Promise.all(activeSessions.map((s) => notifySessionRevoked(env, targetId, s.id)));
+    }
+
+    const latest = (await repos.auth.getUserById(targetId)) ?? updated;
+    await runtime.appendAudit(repos, actor, "admin.users.update", `user:${targetId}`, "ok", {
+      role: latest.role,
+      disabled: latest.disabled,
+      mfaRequired: latest.mfaRequired,
+      directoryOptIn: latest.directoryOptIn,
+    });
+
+    return c.json({ user: toSafeUserView(latest) });
+  });
+
+  // GET /api/v1/admin/users/:id/effective-capabilities
+  app.get("/api/v1/admin/users/:id/effective-capabilities", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    const actorRank = getRoleRank(actor.user.role);
+    if (!requireInteractiveSession(actor) || actorRank < 40) {
+      return c.json({ error: "Interactive administrative session required" }, 403);
+    }
+
+    const targetId = c.req.param("id");
+    const targetUser = await repos.auth.getUserById(targetId);
+    if (!targetUser) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    const rank = getRoleRank(targetUser.role);
+    const scopes = Array.from(getScopesForRole(targetUser.role));
+    const [mailboxes, allDomains, totp, passkeys] = await Promise.all([
+      repos.mail.listMailboxesForUser(targetUser.id),
+      repos.mail.listDomains(),
+      repos.auth.getTotp(targetUser.id),
+      repos.auth.listPasskeys(targetUser.id),
+    ]);
+
+    const ownedDomainIds = new Set(
+      mailboxes.filter((m) => m.ownerUserId === targetUser.id).map((m) => m.domainId),
+    );
+    const managedDomains =
+      rank >= 80 ? allDomains : allDomains.filter((d) => ownedDomainIds.has(d.id));
+
+    return c.json({
+      userId: targetUser.id,
+      email: targetUser.email,
+      role: targetUser.role,
+      rank,
+      isBootstrapAdmin: targetUser.isBootstrapAdmin,
+      disabled: targetUser.disabled,
+      idpManaged: targetUser.idpManaged,
+      scopes,
+      managedDomains: managedDomains.map((d) => ({
+        id: d.id,
+        hostname: d.hostname,
+        status: d.status,
+      })),
+      managedMailboxes: mailboxes.map((m) => ({
+        id: m.id,
+        localPart: m.localPart,
+        domainId: m.domainId,
+        ownerUserId: m.ownerUserId,
+        disabled: m.disabled,
+      })),
+      mfa: {
+        required: targetUser.mfaRequired,
+        totpEnabled: Boolean(totp?.enabled),
+        passkeyCount: passkeys.length,
+        enrolled: Boolean(totp?.enabled) || passkeys.length > 0,
+      },
+    });
+  });
+
+  // POST /api/v1/admin/emergency/revoke-all (Interactive super_admin ONLY)
+  app.post("/api/v1/admin/emergency/revoke-all", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos);
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor) || actor.user.role !== "super_admin") {
+      await runtime.appendAudit(repos, actor, "admin.emergency.revoke_all", "org:all", "denied", {
+        reason: "super_admin_interactive_required",
+      });
+      return c.json(
+        { error: "Interactive super_admin session required for emergency revoke-all" },
+        403,
+      );
+    }
+
+    const parsed = emergencyRevokeAllSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid emergency revoke-all payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const [totp, passkeys] = await Promise.all([
+      repos.auth.getTotp(actor.user.id),
+      repos.auth.listPasskeys(actor.user.id),
+    ]);
+    const hasMfa = Boolean(totp?.enabled) || passkeys.length > 0;
+    const suppliedProofId = (
+      parsed.data.stepUpProof ??
+      parsed.data.stepUpProofId ??
+      c.req.header("X-Tower-Step-Up-Proof") ??
+      ""
+    ).trim();
+
+    if (suppliedProofId) {
+      const consumed = actor.session
+        ? await repos.auth.consumeStepUpProof(
+            suppliedProofId,
+            actor.user.id,
+            "emergency_revoke_all",
+            {
+              sessionId: actor.session.id,
+              ...(hasMfa ? { allowedMethods: ["passkey", "totp"] } : {}),
+            },
+          )
+        : false;
+      if (!consumed) {
+        await runtime.appendAudit(repos, actor, "admin.emergency.revoke_all", "org:all", "denied", {
+          reason: "invalid_step_up_proof",
+        });
+        return c.json(
+          {
+            error: "Valid step-up proof for emergency_revoke_all is required",
+            code: "INVALID_STEP_UP_PROOF",
+          },
+          403,
+        );
+      }
+    } else if (hasMfa) {
+      await runtime.appendAudit(repos, actor, "admin.emergency.revoke_all", "org:all", "denied", {
+        reason: "step_up_required",
+      });
+      return c.json(
+        {
+          error: "Step-up verification proof is required for accounts with MFA enrolled",
+          code: "STEP_UP_REQUIRED",
+        },
+        403,
+      );
+    } else {
+      if (parsed.data.confirmPhrase !== "REVOKE ALL") {
+        return c.json(
+          {
+            error: 'confirmPhrase must equal "REVOKE ALL" when no step-up proof is supplied',
+            code: "CONFIRMATION_REQUIRED",
+          },
+          400,
+        );
+      }
+      if (!parsed.data.password || !actor.user.passwordHash) {
+        return c.json(
+          { error: "Password re-verification is required", code: "REAUTH_REQUIRED" },
+          401,
+        );
+      }
+      const validPwd = await verifyPassword(parsed.data.password, actor.user.passwordHash);
+      if (!validPwd) {
+        await runtime.appendAudit(repos, actor, "admin.emergency.revoke_all", "org:all", "denied", {
+          reason: "invalid_password",
+        });
+        return c.json({ error: "Invalid password" }, 401);
+      }
+    }
+
+    const keepSessionId = parsed.data.keepCurrentSession ? (actor.session?.id ?? null) : null;
+    const { results: activeSessionRows } = await repos.db
+      .prepare("SELECT id, user_id FROM sessions WHERE revoked_at IS NULL")
+      .all<{ id: string; user_id: string }>();
+
+    const counts = await repos.auth.emergencyRevokeAll({
+      keepSessionId,
+      callerUserId: actor.user.id,
+    });
+
+    const env = runtime.getEnv();
+    await Promise.all(
+      activeSessionRows
+        .filter((s) => s.id !== keepSessionId)
+        .map((s) => notifySessionRevoked(env, s.user_id, s.id)),
+    );
+
+    if (!keepSessionId) {
+      clearSessionCookie(c, env);
+    }
+
+    await runtime.appendAudit(repos, actor, "admin.emergency.revoke_all", "org:all", "ok", {
+      keepCurrentSession: Boolean(keepSessionId),
+      ...counts,
+    });
+
+    return c.json({
+      ok: true,
+      keptCurrentSession: Boolean(keepSessionId),
+      ...counts,
+    });
+  });
+
+  // POST /api/v1/admin/break-glass/ip-reset (Unauthenticated emergency IP allowlist recovery)
+  app.post("/api/v1/admin/break-glass/ip-reset", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const env = runtime.getEnv();
+    const envRec = env as Record<string, unknown>;
+    const configuredBootstrapSecret =
+      typeof envRec.TOWER_BOOTSTRAP_SECRET === "string" ? envRec.TOWER_BOOTSTRAP_SECRET.trim() : "";
+    if (!configuredBootstrapSecret) {
+      return c.json(
+        {
+          error: "TOWER_BOOTSTRAP_SECRET is not configured",
+          code: "BOOTSTRAP_SECRET_UNCONFIGURED",
+        },
+        503,
+      );
+    }
+
+    const parsed = breakGlassIpResetRouteSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid break-glass IP reset payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const clientIp = extractTrustedClientIp(c, env) ?? "unknown";
+    const ipLimit = await repos.auth.consumeAuthRateLimit(
+      `break_glass:ip:${await sha256Hex(clientIp)}`,
+      5,
+      15 * 60_000,
+    );
+    if (!ipLimit.allowed) {
+      await runtime.appendAudit(
+        repos,
+        null,
+        "admin.break_glass.ip_reset",
+        normalizedEmail,
+        "denied",
+        { reason: "rate_limited_ip" },
+      );
+      c.header("Retry-After", String(ipLimit.retryAfterSeconds));
+      return c.json(
+        {
+          error: "Too many break-glass recovery attempts. Please try again later.",
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const emailLimit = await repos.auth.consumeAuthRateLimit(
+      `break_glass:email:${await sha256Hex(normalizedEmail)}`,
+      5,
+      15 * 60_000,
+    );
+    if (!emailLimit.allowed) {
+      await runtime.appendAudit(
+        repos,
+        null,
+        "admin.break_glass.ip_reset",
+        normalizedEmail,
+        "denied",
+        { reason: "rate_limited_email" },
+      );
+      c.header("Retry-After", String(emailLimit.retryAfterSeconds));
+      return c.json(
+        {
+          error: "Too many break-glass recovery attempts. Please try again later.",
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    // JSON bootstrapSecret is primary; X-Tower-Bootstrap-Secret header is ONLY a fallback when JSON field is absent
+    const jsonSecret = parsed.data.bootstrapSecret;
+    const providedSecret = (
+      jsonSecret !== undefined ? jsonSecret : (c.req.header("X-Tower-Bootstrap-Secret") ?? "")
+    ).trim();
+    if (!providedSecret) {
+      return c.json(
+        {
+          error: "bootstrapSecret is required in JSON body or X-Tower-Bootstrap-Secret header",
+          code: "BOOTSTRAP_SECRET_REQUIRED",
+        },
+        400,
+      );
+    }
+    if (
+      !constantTimeEqual(
+        utf8Encoder.encode(providedSecret),
+        utf8Encoder.encode(configuredBootstrapSecret),
+      )
+    ) {
+      await runtime.appendAudit(
+        repos,
+        null,
+        "admin.break_glass.ip_reset",
+        "invalid_bootstrap_secret",
+        "denied",
+      );
+      return c.json({ error: "Invalid bootstrap secret" }, 403);
+    }
+
+    const user = await repos.auth.getUserByEmail(normalizedEmail);
+    const suppliedPassword = parsed.data.password ?? "";
+    if (user && !user.disabled && user.isBootstrapAdmin && !user.passwordHash) {
+      await verifyPassword(suppliedPassword || "break-glass-dummy", DUMMY_PASSWORD_HASH);
+      await runtime.appendAudit(
+        repos,
+        null,
+        "admin.break_glass.ip_reset",
+        `user:${user.id}`,
+        "denied",
+        { reason: "break_glass_password_required" },
+      );
+      return c.json(
+        {
+          error: "Break-glass IP reset requires a local password on the bootstrap admin account",
+          code: "BREAK_GLASS_PASSWORD_REQUIRED",
+        },
+        403,
+      );
+    }
+
+    let validPassword = false;
+    if (user && !user.disabled && user.isBootstrapAdmin && user.passwordHash && suppliedPassword) {
+      validPassword = await verifyPassword(suppliedPassword, user.passwordHash);
+    } else {
+      await verifyPassword(suppliedPassword || "break-glass-dummy", DUMMY_PASSWORD_HASH);
+      validPassword = false;
+    }
+
+    if (!user?.isBootstrapAdmin || !validPassword) {
+      await runtime.appendAudit(
+        repos,
+        null,
+        "admin.break_glass.ip_reset",
+        normalizedEmail,
+        "denied",
+        { reason: "invalid_bootstrap_admin_credentials" },
+      );
+      return c.json({ error: "Invalid bootstrap admin credentials" }, 401);
+    }
+
+    const totp = await repos.auth.getTotp(user.id);
+    if (totp?.enabled) {
+      const code = (parsed.data.totpCode ?? parsed.data.totp ?? "").trim();
+      if (!code) {
+        await runtime.appendAudit(
+          repos,
+          null,
+          "admin.break_glass.ip_reset",
+          `user:${user.id}`,
+          "denied",
+          { reason: "totp_required" },
+        );
+        return c.json({ error: "TOTP code is required for break-glass IP reset" }, 401);
+      }
+      const secretBase32 = await runtime.openWithKekRing(
+        totp.secretEnvelopeJson,
+        `totp:${user.id}`,
+      );
+      const verification = await verifyTotpCodeDetailed(secretBase32, code, {
+        nowMs: Date.now(),
+        lastUsedStep: totp.lastUsedStep,
+      });
+      if (!verification.valid || verification.matchedStep === null) {
+        await runtime.appendAudit(
+          repos,
+          null,
+          "admin.break_glass.ip_reset",
+          `user:${user.id}`,
+          "denied",
+          { reason: "invalid_totp" },
+        );
+        return c.json({ error: "Invalid or already used TOTP code" }, 401);
+      }
+      const advanced = await repos.auth.consumeTotpStepAtomic(user.id, verification.matchedStep);
+      if (!advanced) {
+        return c.json({ error: "TOTP code already used (replay protection)" }, 401);
+      }
+    }
+
+    const resetResult = await repos.auth.resetOrgAdminIpAllowlists({
+      clearExisting: parsed.data.clearExisting,
+      allowCidr: parsed.data.allowCidr ?? null,
+      createdByUserId: user.id,
+    });
+
+    await runtime.appendAudit(
+      repos,
+      {
+        kind: "session",
+        user,
+        scopes: getScopesForRole(user.role),
+        mailboxAllowlist: null,
+        collectionGrants: null,
+        mfaMethods: totp?.enabled ? ["pwd", "otp"] : ["pwd"],
+      },
+      "admin.break_glass.ip_reset",
+      "ip_allowlists:org_admin",
+      "ok",
+      {
+        clearedCount: resetResult.clearedCount,
+        addedCidr: resetResult.addedCidr,
+        clearExisting: parsed.data.clearExisting,
+      },
+    );
+
+    return c.json({
+      ok: true,
+      clearedCount: resetResult.clearedCount,
+      addedCidr: resetResult.addedCidr,
+    });
+  });
+
+  // GET /api/v1/directory
+  app.get("/api/v1/directory", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ users: [] });
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+
+    const q = c.req.query("q");
+    const users = await repos.auth.listDirectoryUsers(q);
+    return c.json({
+      users: users.map((u) => ({
+        id: u.id,
+        email: u.email,
+        displayName: u.displayName,
+        avatarUrl: u.avatarUrl,
+        role: u.role,
+        directoryFields: u.directoryFields,
+      })),
+    });
+  });
+
+  // ============================================================================
+  // Account Invites
+  // ============================================================================
+
+  // GET /api/v1/admin/invites
+  app.get("/api/v1/admin/invites", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const now = nowIso();
+    const invites = await repos.auth.listInvites();
+    return c.json({
+      invites: invites.map((inv) => ({
+        id: inv.id,
+        email: inv.email,
+        displayName: inv.displayName,
+        role: inv.role,
+        roles: [inv.role],
+        mfaRequired: inv.mfaRequired,
+        invitedByUserId: inv.invitedByUserId,
+        status: inv.acceptedAt ? "accepted" : inv.expiresAt <= now ? "expired" : "pending",
+        expiresAt: inv.expiresAt,
+        acceptedAt: inv.acceptedAt,
+        acceptedUserId: inv.acceptedUserId,
+        createdAt: inv.createdAt,
+      })),
+    });
+  });
+
+  // POST /api/v1/admin/invites
+  app.post("/api/v1/admin/invites", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    const actorRank = getRoleRank(actor.user.role);
+    if (!requireInteractiveSession(actor) || actorRank < 40) {
+      return c.json({ error: "Interactive administrative session required" }, 403);
+    }
+
+    const rawBody = await c.req.json().catch(() => null);
+    const normalizedBody =
+      rawBody &&
+      typeof rawBody === "object" &&
+      !Array.isArray(rawBody) &&
+      !("roles" in rawBody) &&
+      typeof (rawBody as Record<string, unknown>).role === "string"
+        ? {
+            ...(rawBody as Record<string, unknown>),
+            roles: [(rawBody as Record<string, unknown>).role],
+          }
+        : rawBody;
+
+    const parsed = createAccountInviteSchema.safeParse(normalizedBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid invite payload", details: parsed.error.flatten() }, 400);
+    }
+
+    const role = parsed.data.roles[0] ?? "user";
+    if (actorRank < 100 && getRoleRank(role) >= actorRank) {
+      await runtime.appendAudit(repos, actor, "admin.invites.create", `role:${role}`, "denied", {
+        reason: "rbac_assigned_role_too_high",
+      });
+      return c.json(
+        {
+          error: "Insufficient role rank to invite a user with equal or higher privilege",
+          code: "RBAC_RANK_INSUFFICIENT",
+        },
+        403,
+      );
+    }
+
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    if (await isEmailErasedReserved(runtime, repos, normalizedEmail)) {
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "admin.invites.create",
+        `email:${maskEmail(normalizedEmail)}`,
+        "denied",
+        { reason: "address_erased_reserved" },
+      );
+      return c.json(
+        {
+          error: "This email address is reserved following GDPR erasure",
+          code: "ADDRESS_ERASED_RESERVED",
+        },
+        409,
+      );
+    }
+
+    const existingUser = await repos.auth.getUserByEmail(normalizedEmail);
+    if (existingUser) {
+      return c.json({ error: "A user with this email already exists" }, 409);
+    }
+
+    const rawToken = generateOpaqueToken("inv", 24);
+    const tokenHash = await sha256Hex(rawToken);
+    const expiresAt = new Date(Date.now() + parsed.data.expiresInHours * 3600_000).toISOString();
+
+    const invite = await repos.auth.createInvite({
+      email: normalizedEmail,
+      displayName: parsed.data.displayName,
+      role,
+      mfaRequired: parsed.data.mfaRequired,
+      tokenHash,
+      invitedByUserId: actor.user.id,
+      expiresAt,
+    });
+
+    const origin = new URL(c.req.url).origin;
+    const inviteUrl = `${origin}/invite/${rawToken}`;
+
+    const env = runtime.getEnv();
+    const mailQueue = getEmailOtpQueue(env);
+    const transports = await repos.ops.listOutboundTransports();
+    const hasReadyTransport = transports.some((t) => isOutboundTransportReady(t, env));
+    let dispatched = false;
+    if (mailQueue && hasReadyTransport) {
+      const appName = env.TOWER_APP_NAME || "Cockpit Tower";
+      await mailQueue.send({
+        type: "email_otp",
+        challengeId: invite.id,
+        userId: actor.user.id,
+        to: normalizedEmail,
+        subject: `You have been invited to ${appName}`,
+        textBody: `You have been invited to join ${appName}. Accept your invitation here: ${inviteUrl}\n\nThis invitation expires at ${invite.expiresAt}.`,
+        purpose: "account_invite",
+        expiresAt: invite.expiresAt,
+      });
+      dispatched = true;
+    }
+
+    await runtime.appendAudit(repos, actor, "admin.invites.create", `invite:${invite.id}`, "ok", {
+      role: invite.role,
+      mfaRequired: invite.mfaRequired,
+      dispatched,
+    });
+
+    return c.json(
+      {
+        invite: {
+          id: invite.id,
+          email: invite.email,
+          displayName: invite.displayName,
+          role: invite.role,
+          roles: [invite.role],
+          mfaRequired: invite.mfaRequired,
+          invitedByUserId: invite.invitedByUserId,
+          status: "pending" as const,
+          expiresAt: invite.expiresAt,
+          createdAt: invite.createdAt,
+        },
+        token: rawToken,
+        inviteUrl,
+        dispatched,
+      },
+      201,
+    );
+  });
+
+  // DELETE /api/v1/admin/invites/:id
+  app.delete("/api/v1/admin/invites/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const inviteId = c.req.param("id");
+    const revoked = await repos.auth.revokeInvite(inviteId);
+    if (!revoked) {
+      return c.json({ error: "Invite not found or already accepted" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "admin.invites.revoke", `invite:${inviteId}`);
+    return c.json({ ok: true, revokedId: inviteId });
+  });
+
+  // GET /api/v1/auth/invite/:token (public)
+  app.get("/api/v1/auth/invite/:token", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const rawToken = (c.req.param("token") ?? "").trim();
+    if (rawToken.length < 16) {
+      return c.json({ error: "Invite not found" }, 404);
+    }
+
+    const tokenHash = await sha256Hex(rawToken);
+    const invite = await repos.auth.getInviteByTokenHash(tokenHash);
+    if (!invite) {
+      return c.json({ error: "Invite not found" }, 404);
+    }
+    if (invite.acceptedAt) {
+      return c.json({ error: "Invite has already been accepted", code: "INVITE_ACCEPTED" }, 409);
+    }
+    if (invite.expiresAt <= nowIso()) {
+      return c.json({ error: "Invite has expired", code: "INVITE_EXPIRED" }, 410);
+    }
+
+    return c.json({
+      email: invite.email,
+      displayName: invite.displayName,
+      role: invite.role,
+      mfaRequired: invite.mfaRequired,
+      expiresAt: invite.expiresAt,
+    });
+  });
+
+  // POST /api/v1/auth/invite/accept (public)
+  app.post("/api/v1/auth/invite/accept", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const parsed = acceptAccountInviteSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid invite acceptance payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const tokenHash = await sha256Hex(parsed.data.token.trim());
+    const invite = await repos.auth.getInviteByTokenHash(tokenHash);
+    if (!invite) {
+      return c.json({ error: "Invite not found" }, 404);
+    }
+    if (invite.acceptedAt) {
+      return c.json({ error: "Invite has already been accepted", code: "INVITE_ACCEPTED" }, 409);
+    }
+    if (invite.expiresAt <= nowIso()) {
+      return c.json({ error: "Invite has expired", code: "INVITE_EXPIRED" }, 410);
+    }
+
+    const normalizedRecovery = parsed.data.recoveryEmail?.trim().toLowerCase() ?? null;
+    if (normalizedRecovery && normalizedRecovery === invite.email.trim().toLowerCase()) {
+      return c.json(
+        {
+          error: "Anti-lockout policy: recovery email cannot match your primary account email",
+          code: "RECOVERY_EMAIL_SAME_AS_PRIMARY",
+        },
+        400,
+      );
+    }
+
+    const existingUser = await repos.auth.getUserByEmail(invite.email);
+    if (existingUser) {
+      return c.json({ error: "A user with this email already exists" }, 409);
+    }
+
+    const passwordHash = await hashPassword(parsed.data.password);
+    let user: UserRecord | null = null;
+    try {
+      user = await repos.auth.acceptInviteAtomic({
+        tokenHash,
+        displayName: parsed.data.displayName,
+        passwordHash,
+        recoveryEmail: normalizedRecovery,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(msg)) {
+        return c.json({ error: "A user with this email already exists" }, 409);
+      }
+      throw err;
+    }
+
+    if (!user) {
+      return c.json({ error: "Invite is invalid, expired, or already accepted" }, 409);
+    }
+
+    // Provision primary mailbox, calendar, and address book on active domain if available
+    let provisionedMailbox: { id: string; address: string } | null = null;
+    try {
+      const domains = await repos.mail.listDomains();
+      const emailParts = user.email.split("@");
+      const localPart = (emailParts[0] ?? "user").trim().toLowerCase();
+      const emailDomain = (emailParts[1] ?? "").trim().toLowerCase();
+      const targetDomain =
+        domains.find((d) => d.status === "active" && d.hostname.toLowerCase() === emailDomain) ??
+        domains.find((d) => d.status === "active");
+
+      if (targetDomain && localPart) {
+        const mailbox = await repos.mail.createMailbox({
+          ownerUserId: user.id,
+          domainId: targetDomain.id,
+          domainHostname: targetDomain.hostname,
+          localPart,
+          displayName: user.displayName,
+          kind: "personal",
+        });
+        await repos.cal.createCalendar({
+          mailboxId: mailbox.id,
+          ownerUserId: user.id,
+          name: "Primary",
+          timezone: "UTC",
+        });
+        await repos.cal.createAddressBook({
+          mailboxId: mailbox.id,
+          ownerUserId: user.id,
+          name: "Personal",
+        });
+        provisionedMailbox = {
+          id: mailbox.id,
+          address: `${mailbox.localPart}@${targetDomain.hostname}`,
+        };
+      }
+    } catch {
+      // Best-effort mailbox provisioning; account creation and session still succeed cleanly
+    }
+
+    const session = await mintFreshBrowserSession(c, runtime, repos, {
+      user,
+      mfaMethods: ["pwd"],
+    });
+
+    await runtime.appendAudit(
+      repos,
+      {
+        kind: "session",
+        user,
+        session,
+        scopes: new Set(),
+        mailboxAllowlist: null,
+        collectionGrants: null,
+        mfaMethods: ["pwd"],
+      },
+      "auth.invite.accept",
+      `user:${user.id}`,
+      "ok",
+      { inviteId: invite.id, mailboxProvisioned: Boolean(provisionedMailbox) },
+    );
+
+    return c.json(
+      {
+        user: toSafeUserView(user),
+        session: {
+          id: session.id,
+          expiresAt: session.expiresAt,
+          mfaMethods: session.mfaMethods,
+        },
+        mfaRequired: invite.mfaRequired,
+        ...(invite.mfaRequired ? { nextStep: "mfa_enroll" as const } : {}),
+        ...(provisionedMailbox ? { mailbox: provisionedMailbox } : {}),
+      },
+      201,
+    );
+  });
+
+  // ============================================================================
+  // Password Reset (Forgot / Reset)
+  // ============================================================================
+
+  // POST /api/v1/auth/forgot-password (public, non-enumerating, rate-limited)
+  app.post("/api/v1/auth/forgot-password", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const env = runtime.getEnv();
+    const clientIp = extractTrustedClientIp(c, env) ?? "unknown";
+    const ipLimit = runtime.reserveLoginAttempt(`forgot:ip:${clientIp}`, 10, 15 * 60_000);
+    if (!ipLimit.allowed) {
+      if (ipLimit.shouldAuditThrottle) {
+        await runtime.appendAudit(repos, null, "auth.password.forgot", `ip:${clientIp}`, "denied", {
+          reason: "rate_limited",
+        });
+      }
+      return c.json(
+        {
+          error: "Too many password reset requests. Please try again later.",
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const parsed = forgotPasswordSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid forgot-password payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const emailLimit = runtime.reserveLoginAttempt(
+      `forgot:email:${normalizedEmail}`,
+      5,
+      15 * 60_000,
+    );
+    if (!emailLimit.allowed) {
+      if (emailLimit.shouldAuditThrottle) {
+        await runtime.appendAudit(
+          repos,
+          null,
+          "auth.password.forgot",
+          `email:${maskEmail(normalizedEmail)}`,
+          "denied",
+          { reason: "rate_limited" },
+        );
+      }
+      return c.json(
+        {
+          error: "Too many password reset requests for this address. Please try again later.",
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const user = await repos.auth.getUserByEmail(normalizedEmail);
+    if (user && !user.disabled && !user.idpManaged) {
+      const targetEmail =
+        user.recoveryEmail && user.recoveryEmailVerified ? user.recoveryEmail : user.email;
+      const rawToken = generateOpaqueToken("rst", 24);
+      const tokenHash = await sha256Hex(rawToken);
+      const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+      const resetRecord = await repos.auth.createPasswordResetToken(
+        user.id,
+        tokenHash,
+        expiresAt,
+        undefined,
+        user.authGeneration,
+      );
+
+      const mailQueue = getEmailOtpQueue(env);
+      const transports = await repos.ops.listOutboundTransports();
+      const hasReadyTransport = transports.some((t) => isOutboundTransportReady(t, env));
+      let dispatched = false;
+      if (mailQueue && hasReadyTransport) {
+        const origin = new URL(c.req.url).origin;
+        const appName = env.TOWER_APP_NAME || "Cockpit Tower";
+        const resetUrl = `${origin}/login?mode=reset&token=${encodeURIComponent(rawToken)}`;
+        await mailQueue.send({
+          type: "email_otp",
+          challengeId: resetRecord.id,
+          userId: user.id,
+          to: targetEmail,
+          subject: `Reset your ${appName} password`,
+          textBody: `A password reset was requested for your ${appName} account. Use the link below within 1 hour to set a new password:\n\n${resetUrl}`,
+          purpose: "password_reset",
+          expiresAt,
+        });
+        dispatched = true;
+      }
+
+      await runtime.appendAudit(repos, null, "auth.password.forgot", `user:${user.id}`, "ok", {
+        targetMasked: maskEmail(targetEmail),
+        dispatched,
+      });
+    }
+
+    // Always return { ok: true } to prevent account enumeration
+    return c.json({ ok: true });
+  });
+
+  // POST /api/v1/auth/reset-password (public, rate-limited, pre-checked before PBKDF2)
+  app.post("/api/v1/auth/reset-password", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const env = runtime.getEnv();
+    const clientIp = extractTrustedClientIp(c, env) ?? "unknown";
+    const ipLimit = runtime.reserveLoginAttempt(`reset:ip:${clientIp}`, 10, 15 * 60_000);
+    if (!ipLimit.allowed) {
+      if (ipLimit.shouldAuditThrottle) {
+        await runtime.appendAudit(repos, null, "auth.password.reset", `ip:${clientIp}`, "denied", {
+          reason: "rate_limited",
+        });
+      }
+      return c.json(
+        {
+          error: "Too many password reset attempts. Please try again later.",
+          code: "RATE_LIMITED",
+        },
+        429,
+      );
+    }
+
+    const parsed = resetPasswordSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid reset-password payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const tokenHash = await sha256Hex(parsed.data.token.trim());
+    // Pre-check token validity (unconsumed, unexpired, active locally-managed user, matching generation)
+    // BEFORE running expensive PBKDF2 password hashing.
+    const hasLiveToken = await repos.auth.hasActivePasswordResetToken(tokenHash);
+    if (!hasLiveToken) {
+      await runtime.appendAudit(repos, null, "auth.password.reset", "invalid_token", "denied");
+      return c.json(
+        {
+          error: "Password reset token is invalid, expired, or already used",
+          code: "INVALID_RESET_TOKEN",
+        },
+        400,
+      );
+    }
+
+    const newPasswordHash = await hashPassword(parsed.data.newPassword);
+    const updatedUser = await repos.auth.consumePasswordResetTokenAtomic(
+      tokenHash,
+      newPasswordHash,
+    );
+    if (!updatedUser) {
+      await runtime.appendAudit(repos, null, "auth.password.reset", "invalid_token", "denied");
+      return c.json(
+        {
+          error: "Password reset token is invalid, expired, or already used",
+          code: "INVALID_RESET_TOKEN",
+        },
+        400,
+      );
+    }
+
+    clearSessionCookie(c, env);
+    await runtime.appendAudit(repos, null, "auth.password.reset", `user:${updatedUser.id}`, "ok", {
+      authGeneration: updatedUser.authGeneration,
+    });
+
+    return c.json({ ok: true });
+  });
+
+  // ============================================================================
+  // Step-Up Re-Authentication
+  // ============================================================================
+
+  // POST /api/v1/auth/step-up/begin
+  app.post("/api/v1/auth/step-up/begin", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos);
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor) || !actor.session) {
+      return c.json({ error: "Active browser session required for step-up authentication" }, 403);
+    }
+
+    const parsed = stepUpChallengeRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: "Invalid step-up request", details: parsed.error.flatten() }, 400);
+    }
+
+    const [passkeys, totp] = await Promise.all([
+      repos.auth.listPasskeys(actor.user.id),
+      repos.auth.getTotp(actor.user.id),
+    ]);
+    const hasPasskey = passkeys.length > 0;
+    const hasTotp = Boolean(totp?.enabled);
+    const hasMfa = hasPasskey || hasTotp;
+
+    const allowedMethods: string[] = [];
+    if (hasPasskey) allowedMethods.push("passkey");
+    if (!parsed.data.requirePhishingResistant) {
+      if (hasTotp) allowedMethods.push("totp");
+      // Disallow password fallback whenever passkey or TOTP MFA is enrolled
+      if (!hasMfa && actor.user.passwordHash) {
+        allowedMethods.push("password");
+      }
+    }
+
+    if (allowedMethods.length === 0) {
+      return c.json(
+        {
+          error: parsed.data.requirePhishingResistant
+            ? "A phishing-resistant passkey must be enrolled for this step-up action"
+            : "No eligible step-up verification method is available for this account",
+          code: "STEP_UP_METHOD_UNAVAILABLE",
+        },
+        403,
+      );
+    }
+
+    const challenge = await repos.auth.createStepUpChallenge(
+      actor.user.id,
+      actor.session.id,
+      parsed.data.action,
+      300,
+      undefined,
+      { allowedMethods },
+    );
+
+    await runtime.appendAudit(
+      repos,
+      actor,
+      "auth.step_up.begin",
+      `challenge:${challenge.id}`,
+      "ok",
+      {
+        action: challenge.action,
+        allowedMethods,
+      },
+    );
+
+    return c.json(
+      {
+        challengeId: challenge.id,
+        action: challenge.action,
+        allowedMethods,
+        expiresAt: challenge.expiresAt,
+        issuedAt: challenge.createdAt,
+      },
+      201,
+    );
+  });
+
+  // POST /api/v1/auth/step-up/verify
+  app.post("/api/v1/auth/step-up/verify", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos);
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor) || !actor.session) {
+      return c.json({ error: "Active browser session required for step-up verification" }, 403);
+    }
+
+    const parsed = stepUpProofVerifySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid step-up verification payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const now = nowIso();
+    const challengeRow = await repos.auth.getStepUpChallenge(
+      parsed.data.challengeId,
+      actor.user.id,
+      actor.session.id,
+    );
+
+    if (
+      !challengeRow ||
+      challengeRow.verifiedAt ||
+      challengeRow.consumedAt ||
+      challengeRow.expiresAt <= now
+    ) {
+      return c.json({ error: "Step-up challenge not found, expired, or already used" }, 401);
+    }
+
+    if (
+      challengeRow.allowedMethods !== null &&
+      !challengeRow.allowedMethods.includes(parsed.data.method)
+    ) {
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "auth.step_up.verify",
+        `challenge:${challengeRow.id}`,
+        "denied",
+        {
+          method: parsed.data.method,
+          reason: "step_up_method_not_allowed",
+          allowedMethods: challengeRow.allowedMethods,
+        },
+      );
+      return c.json(
+        {
+          error: `Step-up method '${parsed.data.method}' is not allowed for this challenge`,
+          code: "STEP_UP_METHOD_NOT_ALLOWED",
+        },
+        403,
+      );
+    }
+
+    if (challengeRow.allowedMethods === null && parsed.data.method === "password") {
+      const [userPasskeys, userTotp] = await Promise.all([
+        repos.auth.listPasskeys(actor.user.id),
+        repos.auth.getTotp(actor.user.id),
+      ]);
+      if (userPasskeys.length > 0 || userTotp?.enabled) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.step_up.verify",
+          `challenge:${challengeRow.id}`,
+          "denied",
+          { method: "password", reason: "step_up_method_not_allowed" },
+        );
+        return c.json(
+          {
+            error: "Password step-up is not allowed when MFA is enrolled",
+            code: "STEP_UP_METHOD_NOT_ALLOWED",
+          },
+          403,
+        );
+      }
+    }
+
+    if (parsed.data.method === "password") {
+      if (!parsed.data.password || !actor.user.passwordHash) {
+        return c.json({ error: "Password is required for password step-up verification" }, 400);
+      }
+      const validPwd = await verifyPassword(parsed.data.password, actor.user.passwordHash);
+      if (!validPwd) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.step_up.verify",
+          `challenge:${challengeRow.id}`,
+          "denied",
+          { method: "password" },
+        );
+        return c.json({ error: "Invalid password" }, 401);
+      }
+    } else if (parsed.data.method === "totp") {
+      const code = parsed.data.code?.trim() ?? "";
+      if (!/^\d{6}$/.test(code)) {
+        return c.json({ error: "A 6-digit TOTP code is required" }, 400);
+      }
+      const totp = await repos.auth.getTotp(actor.user.id);
+      if (!totp?.enabled) {
+        return c.json({ error: "TOTP is not enabled for this account" }, 400);
+      }
+      const secretBase32 = await runtime.openWithKekRing(
+        totp.secretEnvelopeJson,
+        `totp:${actor.user.id}`,
+      );
+      const verification = await verifyTotpCodeDetailed(secretBase32, code, {
+        nowMs: Date.now(),
+        lastUsedStep: totp.lastUsedStep,
+      });
+      if (!verification.valid || verification.matchedStep === null) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.step_up.verify",
+          `challenge:${challengeRow.id}`,
+          "denied",
+          { method: "totp" },
+        );
+        return c.json({ error: "Invalid or already used TOTP code" }, 401);
+      }
+      const advanced = await repos.auth.consumeTotpStepAtomic(
+        actor.user.id,
+        verification.matchedStep,
+      );
+      if (!advanced) {
+        return c.json({ error: "TOTP code already used (replay protection)" }, 401);
+      }
+    } else if (parsed.data.method === "passkey") {
+      const assertionInput = parsed.data.passkeyAssertion;
+      if (!assertionInput) {
+        return c.json(
+          { error: "passkeyAssertion is required for passkey step-up verification" },
+          400,
+        );
+      }
+      const pkChallenge = await repos.auth.getActivePasskeyChallenge(assertionInput.challengeId);
+      if (
+        pkChallenge?.mode !== "authenticate" ||
+        (pkChallenge.userId !== null && pkChallenge.userId !== actor.user.id)
+      ) {
+        return c.json({ error: "Passkey authentication challenge expired or already used" }, 401);
+      }
+      const passkey = await repos.auth.getPasskeyByCredentialId(assertionInput.credentialId);
+      if (!passkey || passkey.userId !== actor.user.id) {
+        return c.json({ error: "Unknown passkey credential for this account" }, 401);
+      }
+      const storedJwk = await parseAndNormalizeP256PublicKey(passkey.publicKeyCose);
+      if (!storedJwk) {
+        return c.json({ error: "Stored passkey does not contain a valid P-256 public key" }, 401);
+      }
+      const assertion = await verifyWebAuthnAssertion({
+        clientDataJSON: assertionInput.clientDataJSON,
+        authenticatorData: assertionInput.authenticatorData,
+        signature: assertionInput.signature,
+        publicKey: storedJwk,
+        expectedChallenge: pkChallenge.challenge,
+        expectedOrigin: pkChallenge.origin,
+        expectedRpId: pkChallenge.rpId,
+        expectedSignCount: passkey.signCount,
+        requireUserVerification: true,
+      });
+      if (!assertion.valid) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "auth.step_up.verify",
+          `challenge:${challengeRow.id}`,
+          "denied",
+          { method: "passkey", reason: assertion.error },
+        );
+        return c.json({ error: assertion.error, code: "WEBAUTHN_ASSERTION_FAILED" }, 401);
+      }
+      const consumedPkChallenge = await repos.auth.consumePasskeyChallengeAtomic(
+        assertionInput.challengeId,
+        {
+          mode: "authenticate",
+          ...(pkChallenge.userId !== null ? { userId: actor.user.id } : {}),
+        },
+      );
+      if (!consumedPkChallenge) {
+        return c.json({ error: "Passkey authentication challenge expired or already used" }, 401);
+      }
+      await repos.auth.updatePasskeyUsage(passkey.id, assertion.newSignCount);
+    } else {
+      return c.json(
+        { error: `Unsupported step-up verification method: ${parsed.data.method}` },
+        400,
+      );
+    }
+
+    const verified = await repos.auth.markStepUpVerified(
+      challengeRow.id,
+      actor.user.id,
+      parsed.data.method,
+      nowIso(),
+      { sessionId: actor.session.id },
+    );
+    if (!verified) {
+      return c.json({ error: "Step-up challenge expired or already verified" }, 401);
+    }
+
+    await runtime.appendAudit(
+      repos,
+      actor,
+      "auth.step_up.verify",
+      `challenge:${verified.id}`,
+      "ok",
+      {
+        action: verified.action,
+        method: parsed.data.method,
+      },
+    );
+
+    return c.json({
+      proofId: verified.id,
+      action: verified.action,
+      verifiedMethod: verified.verifiedMethod,
+      phishingResistant: verified.verifiedMethod === "passkey",
+      verifiedAt: verified.verifiedAt,
+      expiresAt: verified.expiresAt,
+    });
+  });
+
+  // ============================================================================
+  // IP Allowlists CRUD (Admin)
+  // ============================================================================
+
+  // GET /api/v1/admin/ip-allowlists
+  app.get("/api/v1/admin/ip-allowlists", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const scopeType = (c.req.query("scopeType") ?? c.req.query("scope") ?? "").trim() || undefined;
+    const scopeId = (c.req.query("scopeId") ?? c.req.query("targetId") ?? "").trim() || undefined;
+    const allowlists = await repos.auth.listIpAllowlists(scopeType, scopeId);
+    return c.json({ allowlists });
+  });
+
+  // POST /api/v1/admin/ip-allowlists
+  app.post("/api/v1/admin/ip-allowlists", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const parsed = createIpAllowlistEntrySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid IP allowlist payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const scopeType = (parsed.data.scopeType ?? parsed.data.scope) as
+      | "org"
+      | "admin"
+      | "credential";
+    const scopeId = (parsed.data.scopeId || parsed.data.targetId || "").trim();
+    if (scopeType === "credential" && !scopeId) {
+      return c.json(
+        { error: "scopeId (credentialId) is required for credential-scoped IP allowlists" },
+        400,
+      );
+    }
+    const cidrsToAdd = parsed.data.cidrs ?? (parsed.data.cidr ? [parsed.data.cidr] : []);
+
+    // Self-lockout protection when enabling org/admin IP allowlists
+    if (
+      parsed.data.enabled &&
+      parsed.data.requireCurrentIpIncluded !== false &&
+      (scopeType === "org" || scopeType === "admin")
+    ) {
+      const existing = await repos.auth.listIpAllowlists(scopeType);
+      const candidateCidrs = [
+        ...existing.filter((r) => r.enabled).map((r) => r.cidr),
+        ...cidrsToAdd,
+      ];
+      const clientIp = extractTrustedClientIp(c, runtime.getEnv());
+      if (!isClientIpAllowed(clientIp, candidateCidrs)) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "admin.ip_allowlists.create",
+          `scope:${scopeType}`,
+          "denied",
+          { reason: "self_lockout_prevented" },
+        );
+        return c.json(
+          {
+            error:
+              "Self-lockout protection: your current client IP is not permitted by this allowlist",
+            code: "IP_ALLOWLIST_SELF_LOCKOUT",
+          },
+          400,
+        );
+      }
+    }
+
+    const created = [];
+    for (const cidr of cidrsToAdd) {
+      const record = await repos.auth.createIpAllowlist({
+        scopeType,
+        scopeId,
+        cidr,
+        description: parsed.data.description,
+        enabled: parsed.data.enabled,
+        createdByUserId: actor.user.id,
+      });
+      created.push(record);
+    }
+
+    await runtime.appendAudit(
+      repos,
+      actor,
+      "admin.ip_allowlists.create",
+      `ip_allowlist:${created[0]?.id ?? scopeType}`,
+      "ok",
+      { scopeType, count: created.length },
+    );
+
+    return c.json(
+      {
+        allowlist: created[0],
+        allowlists: created,
+      },
+      201,
+    );
+  });
+
+  // DELETE /api/v1/admin/ip-allowlists/:id
+  app.delete("/api/v1/admin/ip-allowlists/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveAdmin(actor)) {
+      return c.json({ error: "Interactive admin session required" }, 403);
+    }
+
+    const id = c.req.param("id");
+    const deleted = await repos.auth.deleteIpAllowlist(id);
+    if (!deleted) {
+      return c.json({ error: "IP allowlist entry not found" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "admin.ip_allowlists.delete", `ip_allowlist:${id}`);
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  // ============================================================================
+  // OAuth Consents Self-Service CRUD
+  // ============================================================================
+
+  // GET /api/v1/oauth/consents
+  app.get("/api/v1/oauth/consents", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ consents: [] });
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to view OAuth consents" }, 403);
+    }
+
+    const consents = await repos.auth.listConsentsForUser(actor.user.id);
+    return c.json({ consents });
+  });
+
+  // PATCH /api/v1/oauth/consents/:id
+  app.patch("/api/v1/oauth/consents/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to modify OAuth consents" }, 403);
+    }
+
+    const parsed = updateOauthConsentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid OAuth consent update payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const consentId = c.req.param("id");
+    const userConsents = await repos.auth.listConsentsForUser(actor.user.id);
+    const existing = userConsents.find((item) => item.id === consentId && item.revokedAt === null);
+    if (!existing) {
+      return c.json({ error: "OAuth consent not found" }, 404);
+    }
+
+    let nextScopes: string[] | undefined;
+    if (parsed.data.scopes !== undefined) {
+      const deduped = Array.from(new Set(parsed.data.scopes));
+      const existingScopeSet = new Set(existing.scopes);
+      for (const s of deduped) {
+        if (s.includes("*") || !existingScopeSet.has(s)) {
+          return c.json(
+            {
+              error: `Consent updates can only narrow previously granted scopes: ${s}`,
+              code: "CONSENT_WIDENING_FORBIDDEN",
+            },
+            403,
+          );
+        }
+      }
+      nextScopes = deduped;
+    }
+
+    const requestedMailboxes = parsed.data.mailboxAllowlist ?? parsed.data.mailboxIds;
+    let nextMailboxAllowlist: string[] | undefined;
+    if (requestedMailboxes !== undefined) {
+      const dedupedMailboxes = Array.from(new Set(requestedMailboxes));
+      const existingMbxSet = new Set(existing.mailboxAllowlist);
+      for (const mbxId of dedupedMailboxes) {
+        if (!existingMbxSet.has(mbxId)) {
+          return c.json(
+            {
+              error: `Consent updates can only narrow previously granted mailboxes: ${mbxId}`,
+              code: "CONSENT_WIDENING_FORBIDDEN",
+            },
+            403,
+          );
+        }
+      }
+      nextMailboxAllowlist = dedupedMailboxes;
+    }
+
+    let nextCollectionGrants: Record<string, "read" | "write"> | undefined;
+    if (parsed.data.collectionGrants !== undefined) {
+      const narrowedGrants: Record<string, "read" | "write"> = {};
+      for (const [colId, reqLevel] of Object.entries(parsed.data.collectionGrants)) {
+        const existingLevel = existing.collectionGrants[colId];
+        if (!existingLevel || (existingLevel === "read" && reqLevel === "write")) {
+          return c.json(
+            {
+              error: `Consent updates can only narrow previously granted collection access: ${colId}`,
+              code: "CONSENT_WIDENING_FORBIDDEN",
+            },
+            403,
+          );
+        }
+        narrowedGrants[colId] = reqLevel;
+      }
+      nextCollectionGrants = narrowedGrants;
+    }
+
+    const updated = await repos.auth.updateConsentForUser(actor.user.id, consentId, {
+      scopes: nextScopes,
+      mailboxAllowlist: nextMailboxAllowlist,
+      collectionGrants: nextCollectionGrants,
+    });
+    if (!updated) {
+      return c.json({ error: "OAuth consent not found" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "oauth.consents.update", `consent:${consentId}`, "ok", {
+      scopeCount: updated.scopes.length,
+      mailboxCount: updated.mailboxAllowlist.length,
+    });
+
+    return c.json({ consent: updated });
+  });
+
+  // DELETE /api/v1/oauth/consents/:id
+  app.delete("/api/v1/oauth/consents/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!requireInteractiveSession(actor)) {
+      return c.json({ error: "Interactive session required to revoke OAuth consents" }, 403);
+    }
+
+    const consentId = c.req.param("id");
+    const revoked = await repos.auth.revokeConsentForUser(actor.user.id, consentId);
+    if (!revoked) {
+      return c.json({ error: "OAuth consent not found" }, 404);
+    }
+
+    await runtime.appendAudit(repos, actor, "oauth.consents.revoke", `consent:${consentId}`);
+    return c.json({ ok: true, revokedId: consentId });
   });
 }

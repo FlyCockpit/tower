@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
-import { INITIAL_MIGRATION_SQL } from "./schema-sql.ts";
+import { CORE_MIGRATIONS } from "./schema-sql.ts";
 
 interface NodeSqliteModule {
   DatabaseSync: new (location: string) => DatabaseSync;
@@ -257,7 +257,9 @@ export function createLocalD1Database(options: CreateLocalD1Options = {}): Local
   const sqlite = new SqliteDatabaseSync(options.location ?? ":memory:");
   const d1 = new LocalD1Database(sqlite);
   if (options.migrate) {
-    sqlite.exec(INITIAL_MIGRATION_SQL);
+    for (const migration of CORE_MIGRATIONS) {
+      sqlite.exec(migration.sql);
+    }
   }
   return d1;
 }

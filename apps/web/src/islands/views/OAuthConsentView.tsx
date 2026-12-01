@@ -7,6 +7,8 @@ import {
 import { Badge, Button, Card, cn, Switch } from "@tower/ui";
 import {
   AlertTriangle,
+  BookUser,
+  Calendar,
   CheckCircle2,
   ExternalLink,
   Inbox,
@@ -43,6 +45,14 @@ interface ReachableMailbox {
   displayName: string;
   kind: "personal" | "shared";
 }
+
+interface ReachableCollection {
+  id: string;
+  name: string;
+  kind: "calendar" | "addressbook";
+}
+
+type CollectionGrantLevel = "none" | "read" | "write";
 
 export interface OAuthConsentViewProps {
   appName?: string;
@@ -163,26 +173,15 @@ const SCOPE_DESCRIPTIONS: Record<string, { title: string; detail: string; optIn?
     title: "Access Remote MCP endpoint",
     detail: "Connect over stateless Streamable HTTP to approved MCP tools.",
   },
+  "jmap:access": {
+    title: "Synchronize mail via JMAP",
+    detail: "Access explicitly allowed mailboxes over JMAP (RFC 8620 / RFC 8621).",
+  },
   "dav:access": {
     title: "Synchronize via CalDAV / CardDAV",
     detail: "Access explicitly granted calendars and address books over DAV.",
   },
 };
-
-const FALLBACK_MAILBOXES: ReachableMailbox[] = [
-  {
-    id: "mbx_primary",
-    address: "alex@tower.local",
-    displayName: "Primary Personal Mailbox",
-    kind: "personal",
-  },
-  {
-    id: "mbx_team",
-    address: "ops@tower.local",
-    displayName: "Operations Shared Mailbox",
-    kind: "shared",
-  },
-];
 
 function classifyAudienceForDisplay(raw: string): ConsentAudience {
   const lowered = raw.trim().toLowerCase();
@@ -378,10 +377,18 @@ export function OAuthConsentView({
     buildInitialSelectedScopes(resolvedParams.requestedScopes),
   );
 
-  // Strict default-deny: 0 mailboxes selected & allowAllReachableMailboxes = false
-  const [mailboxes, setMailboxes] = useState<ReachableMailbox[]>(FALLBACK_MAILBOXES);
+  // Real user mailboxes (primary mailbox pre-selected by default when loaded)
+  const [mailboxes, setMailboxes] = useState<ReachableMailbox[]>([]);
+  const [mailboxesLoading, setMailboxesLoading] = useState(true);
   const [selectedMailboxIds, setSelectedMailboxIds] = useState<string[]>([]);
   const [allowAllReachableMailboxes, setAllowAllReachableMailboxes] = useState(false);
+
+  // Real calendars & address books for collectionGrants when calendar/contacts/dav scopes are requested
+  const [collections, setCollections] = useState<ReachableCollection[]>([]);
+  const [collectionsLoading, setCollectionsLoading] = useState(false);
+  const [collectionGrants, setCollectionGrants] = useState<Record<string, CollectionGrantLevel>>(
+    {},
+  );
 
   const [outcome, setOutcome] = useState<ConsentOutcome>("pending");
   const [busy, setBusy] = useState(false);
@@ -539,54 +546,50 @@ export function OAuthConsentView({
     };
   }, [resolvedParams.clientId]);
 
-  // Load user's reachable mailboxes when authenticated in the browser
+  // Load user's real reachable mailboxes from /api/v1/mail/mailboxes
   useEffect(() => {
     let cancelled = false;
+    setMailboxesLoading(true);
 
     async function loadMailboxes() {
       try {
-        const res = await fetch("/api/v1/workspace", {
+        const res = await fetch("/api/v1/mail/mailboxes", {
           headers: { Accept: "application/json" },
         });
         if (cancelled || !res.ok) return;
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => null)) as {
           mailboxes?: Array<{
             id?: string;
+            primaryAddress?: string;
             address?: string;
             displayName?: string;
-            kind?: "personal" | "shared";
+            kind?: string;
           }>;
-          user?: { email?: string; displayName?: string };
-        };
-        if (Array.isArray(data.mailboxes) && data.mailboxes.length > 0) {
+        } | null;
+        if (!cancelled && Array.isArray(data?.mailboxes)) {
           const mapped: ReachableMailbox[] = data.mailboxes
-            .filter(
-              (
-                m,
-              ): m is Required<Pick<ReachableMailbox, "id" | "address">> &
-                Partial<ReachableMailbox> => Boolean(m.id && m.address),
-            )
-            .map((m) => ({
-              id: m.id,
-              address: m.address,
-              displayName: m.displayName || m.address,
-              kind: m.kind === "shared" ? "shared" : "personal",
-            }));
+            .filter((m): m is typeof m & { id: string } => Boolean(m.id))
+            .map((m) => {
+              const addr = m.primaryAddress || m.address || m.id;
+              return {
+                id: m.id,
+                address: addr,
+                displayName: m.displayName || addr,
+                kind: m.kind === "shared" ? "shared" : "personal",
+              };
+            });
+          setMailboxes(mapped);
           if (mapped.length > 0) {
-            setMailboxes(mapped);
+            const primary = mapped.find((m) => m.kind === "personal") ?? mapped[0];
+            if (primary) {
+              setSelectedMailboxIds((prev) => (prev.length > 0 ? prev : [primary.id]));
+            }
           }
-        } else if (data.user?.email) {
-          setMailboxes([
-            {
-              id: "mbx_primary",
-              address: data.user.email,
-              displayName: data.user.displayName || "Primary Mailbox",
-              kind: "personal",
-            },
-          ]);
         }
       } catch {
-        // Fallback mailboxes remain available for offline/preview verification.
+        // Leave mailboxes empty if unauthenticated or offline.
+      } finally {
+        if (!cancelled) setMailboxesLoading(false);
       }
     }
 
@@ -595,6 +598,128 @@ export function OAuthConsentView({
       cancelled = true;
     };
   }, []);
+
+  const wantsCalendarCollections = resolvedParams.requestedScopes.some(
+    (s) =>
+      s === "calendar:read" ||
+      s === "calendar:write" ||
+      s === "calendar:invite" ||
+      s === "dav:access",
+  );
+  const wantsContactCollections = resolvedParams.requestedScopes.some(
+    (s) => s === "contacts:read" || s === "contacts:write" || s === "dav:access",
+  );
+  const wantsAnyCollections = wantsCalendarCollections || wantsContactCollections;
+
+  // Load real calendars & address books whenever calendar/contacts/dav scopes are requested
+  useEffect(() => {
+    if (!wantsAnyCollections) {
+      setCollections([]);
+      setCollectionGrants({});
+      return;
+    }
+
+    let cancelled = false;
+    setCollectionsLoading(true);
+
+    const defaultCalLevel: CollectionGrantLevel = resolvedParams.requestedScopes.some(
+      (s) => s === "calendar:write" || s === "dav:access",
+    )
+      ? "write"
+      : "read";
+    const defaultBookLevel: CollectionGrantLevel = resolvedParams.requestedScopes.some(
+      (s) => s === "contacts:write" || s === "dav:access",
+    )
+      ? "write"
+      : "read";
+
+    async function loadCollections() {
+      try {
+        const [calRes, bookRes] = await Promise.all([
+          wantsCalendarCollections
+            ? fetch("/api/v1/calendar/calendars", {
+                headers: { Accept: "application/json" },
+              }).catch(() => null)
+            : Promise.resolve(null),
+          wantsContactCollections
+            ? fetch("/api/v1/contacts/books", { headers: { Accept: "application/json" } }).catch(
+                () => null,
+              )
+            : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+
+        const nextCollections: ReachableCollection[] = [];
+        const initialGrants: Record<string, CollectionGrantLevel> = {};
+
+        if (calRes?.ok) {
+          const calData = (await calRes.json().catch(() => null)) as {
+            calendars?: Array<{ id?: string; name?: string }>;
+          } | null;
+          if (Array.isArray(calData?.calendars)) {
+            for (const cal of calData.calendars) {
+              if (!cal.id) continue;
+              nextCollections.push({
+                id: cal.id,
+                name: cal.name?.trim() || "Calendar",
+                kind: "calendar",
+              });
+              initialGrants[cal.id] = defaultCalLevel;
+            }
+          }
+        }
+
+        if (bookRes?.ok) {
+          const bookData = (await bookRes.json().catch(() => null)) as {
+            books?: Array<{ id?: string; name?: string }>;
+          } | null;
+          if (Array.isArray(bookData?.books)) {
+            for (const book of bookData.books) {
+              if (!book.id) continue;
+              nextCollections.push({
+                id: book.id,
+                name: book.name?.trim() || "Address Book",
+                kind: "addressbook",
+              });
+              initialGrants[book.id] = defaultBookLevel;
+            }
+          }
+        }
+
+        if (!cancelled) {
+          setCollections(nextCollections);
+          setCollectionGrants((prev) => {
+            const merged: Record<string, CollectionGrantLevel> = {};
+            for (const col of nextCollections) {
+              merged[col.id] = prev[col.id] ?? initialGrants[col.id] ?? "none";
+            }
+            return merged;
+          });
+        }
+      } catch {
+        // Leave collections empty if unauthenticated or offline.
+      } finally {
+        if (!cancelled) setCollectionsLoading(false);
+      }
+    }
+
+    void loadCollections();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    resolvedParams.requestedScopes,
+    wantsAnyCollections,
+    wantsCalendarCollections,
+    wantsContactCollections,
+  ]);
+
+  function setCollectionGrant(collectionId: string, level: CollectionGrantLevel) {
+    setCollectionGrants((prev) => ({
+      ...prev,
+      [collectionId]: level,
+    }));
+  }
 
   function toggleTheme() {
     const next = !dark;
@@ -661,6 +786,13 @@ export function OAuthConsentView({
     const mailboxAllowlist = allowAllReachableMailboxes
       ? mailboxes.map((mbx) => mbx.id)
       : selectedMailboxIds;
+    const activeCollectionGrants: Record<string, "read" | "write"> = {};
+    for (const col of collections) {
+      const level = collectionGrants[col.id];
+      if (level === "read" || level === "write") {
+        activeCollectionGrants[col.id] = level;
+      }
+    }
     const isPkceAuthorizeFlow = Boolean(
       resolvedParams.codeChallenge || resolvedParams.codeChallengeMethod,
     );
@@ -683,6 +815,7 @@ export function OAuthConsentView({
             scopes: grantedScopesList,
             ...audienceField,
             mailboxAllowlist,
+            collectionGrants: activeCollectionGrants,
             consentApproved: true,
             state: resolvedParams.state,
             code_challenge: resolvedParams.codeChallenge,
@@ -697,6 +830,7 @@ export function OAuthConsentView({
             scopes: grantedScopesList,
             ...audienceField,
             mailboxAllowlist,
+            collectionGrants: activeCollectionGrants,
             consentApproved: true,
             state: resolvedParams.state,
             ...(resolvedParams.codeChallenge
@@ -763,8 +897,13 @@ export function OAuthConsentView({
   const mailboxSummaryLabel = allowAllReachableMailboxes
     ? "All reachable mailboxes"
     : selectedMailboxIds.length === 0
-      ? "0 mailboxes (Default-Deny)"
+      ? "0 mailboxes"
       : `${selectedMailboxIds.length} ${selectedMailboxIds.length === 1 ? "mailbox" : "mailboxes"} selected`;
+
+  const grantedCollectionCount = collections.filter((col) => {
+    const level = collectionGrants[col.id];
+    return level === "read" || level === "write";
+  }).length;
 
   return (
     <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
@@ -997,7 +1136,7 @@ export function OAuthConsentView({
                 </div>
               </fieldset>
 
-              {/* Default-Deny 0-Mailbox Allowlist Selector */}
+              {/* Mailbox Allowlist Selector */}
               <fieldset className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1020,8 +1159,8 @@ export function OAuthConsentView({
                 </div>
 
                 <p className="text-xs text-muted-foreground">
-                  New consents default to <strong>0 mailboxes</strong>. Grant access only to the
-                  specific mailboxes this application requires.
+                  Choose which accessible mailboxes this application may access. Your primary
+                  mailbox is pre-selected; uncheck any mailbox to withhold access.
                 </p>
 
                 <div className="border-t border-border pt-3">
@@ -1040,41 +1179,136 @@ export function OAuthConsentView({
 
                 {!allowAllReachableMailboxes ? (
                   <div className="space-y-2 pt-1">
-                    {mailboxes.map((mbx) => {
-                      const checked = selectedMailboxIds.includes(mbx.id);
-                      return (
-                        <label
-                          key={mbx.id}
-                          className={cn(
-                            "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150",
-                            checked
-                              ? "border-primary/40 bg-card"
-                              : "border-border bg-background hover:bg-muted/40",
-                          )}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleMailbox(mbx.id)}
-                            className="size-4.5 shrink-0 cursor-pointer accent-primary"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-medium text-foreground">
-                              {mbx.displayName}
-                            </p>
-                            <p className="break-all font-mono text-xs text-muted-foreground">
-                              {mbx.address}
-                            </p>
-                          </div>
-                          <Badge tone="neutral" className="shrink-0">
-                            {mbx.kind}
-                          </Badge>
-                        </label>
-                      );
-                    })}
+                    {mailboxesLoading ? (
+                      <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                        Loading your accessible mailboxes…
+                      </p>
+                    ) : mailboxes.length === 0 ? (
+                      <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                        No mailboxes found for the current session. Sign in first if this app needs
+                        mailbox access.
+                      </p>
+                    ) : (
+                      mailboxes.map((mbx) => {
+                        const checked = selectedMailboxIds.includes(mbx.id);
+                        return (
+                          <label
+                            key={mbx.id}
+                            className={cn(
+                              "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150",
+                              checked
+                                ? "border-primary/40 bg-card"
+                                : "border-border bg-background hover:bg-muted/40",
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleMailbox(mbx.id)}
+                              className="size-4.5 shrink-0 cursor-pointer accent-primary"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm font-medium text-foreground">
+                                {mbx.displayName}
+                              </p>
+                              <p className="break-all font-mono text-xs text-muted-foreground">
+                                {mbx.address}
+                              </p>
+                            </div>
+                            <Badge tone="neutral" className="shrink-0">
+                              {mbx.kind}
+                            </Badge>
+                          </label>
+                        );
+                      })
+                    )}
                   </div>
                 ) : null}
               </fieldset>
+
+              {/* Calendar & Address Book Collection Grants */}
+              {wantsAnyCollections ? (
+                <fieldset className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Calendar className="size-4 text-primary" aria-hidden="true" />
+                      <legend className="text-sm font-semibold text-foreground">
+                        Calendars &amp; Address Books
+                      </legend>
+                    </div>
+                    <Badge tone={grantedCollectionCount === 0 ? "neutral" : "primary"}>
+                      {grantedCollectionCount}{" "}
+                      {grantedCollectionCount === 1 ? "collection" : "collections"} granted
+                    </Badge>
+                  </div>
+
+                  <p className="text-xs text-muted-foreground">
+                    Grant explicit read, write, or no access per calendar and address book for
+                    CalDAV, CardDAV, and Calendar/Contacts API scopes.
+                  </p>
+
+                  {collectionsLoading ? (
+                    <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                      Loading your calendars and address books…
+                    </p>
+                  ) : collections.length === 0 ? (
+                    <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                      No accessible calendars or address books found for the current session.
+                    </p>
+                  ) : (
+                    <div className="space-y-2 pt-1">
+                      {collections.map((col) => {
+                        const level = collectionGrants[col.id] ?? "none";
+                        return (
+                          <div
+                            key={col.id}
+                            className={cn(
+                              "flex items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors duration-150",
+                              level !== "none"
+                                ? "border-primary/40 bg-card"
+                                : "border-border bg-background",
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              {col.kind === "calendar" ? (
+                                <Calendar
+                                  className="size-4 shrink-0 text-primary"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <BookUser
+                                  className="size-4 shrink-0 text-primary"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <p className="truncate text-sm font-medium text-foreground">
+                                  {col.name}
+                                </p>
+                                <p className="text-xs text-muted-foreground">
+                                  {col.kind === "calendar" ? "Calendar" : "Address Book"}
+                                </p>
+                              </div>
+                            </div>
+                            <select
+                              aria-label={`Access for ${col.kind} ${col.name}`}
+                              value={level}
+                              onChange={(e) =>
+                                setCollectionGrant(col.id, e.target.value as CollectionGrantLevel)
+                              }
+                              className="min-h-11 rounded-md border border-input bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            >
+                              <option value="none">None</option>
+                              <option value="read">Read</option>
+                              <option value="write">Write</option>
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </fieldset>
+              ) : null}
 
               {/* Approve / Deny Actions */}
               <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2">
@@ -1125,6 +1359,15 @@ export function OAuthConsentView({
                   <span className="text-muted-foreground">Mailbox grant</span>
                   <span className="font-medium text-foreground">{mailboxSummaryLabel}</span>
                 </div>
+                {wantsAnyCollections ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Collection grants</span>
+                    <span className="font-medium text-foreground">
+                      {grantedCollectionCount}{" "}
+                      {grantedCollectionCount === 1 ? "collection" : "collections"}
+                    </span>
+                  </div>
+                ) : null}
                 <div className="space-y-1.5 border-t border-border pt-2">
                   <span className="text-muted-foreground">Approved scopes</span>
                   <div className="flex flex-wrap gap-1.5">

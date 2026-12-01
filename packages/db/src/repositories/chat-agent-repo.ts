@@ -88,6 +88,16 @@ export interface AgentIdentityWithChannels extends AgentIdentityRecord {
   }>;
 }
 
+export interface ChatChannelMemberRecord {
+  channelId: string;
+  userId: string;
+  role: "owner" | "moderator" | "member";
+  muted: boolean;
+  joinedAt: string;
+  email?: string;
+  displayName?: string;
+}
+
 export interface AgentCredentialRecord {
   id: string;
   agentId: string;
@@ -95,6 +105,8 @@ export interface AgentCredentialRecord {
   name: string;
   prefix: string;
   secretHash: string;
+  previousSecretHash?: string | null;
+  overlapExpiresAt?: string | null;
   scopes: TowerScope[];
   expiresAt: string | null;
   revokedAt: string | null;
@@ -169,6 +181,8 @@ interface RawAgentCredentialRow {
   name: string;
   prefix: string;
   secret_hash: string;
+  previous_secret_hash?: string | null;
+  overlap_expires_at?: string | null;
   scopes_json: string;
   expires_at: string | null;
   revoked_at: string | null;
@@ -252,6 +266,8 @@ function mapAgentCredential(row: RawAgentCredentialRow): AgentCredentialRecord {
     name: row.name,
     prefix: row.prefix,
     secretHash: row.secret_hash,
+    previousSecretHash: row.previous_secret_hash ?? null,
+    overlapExpiresAt: row.overlap_expires_at ?? null,
     scopes: parseJson<TowerScope[]>(row.scopes_json, []),
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
@@ -323,6 +339,46 @@ export class ChatAgentRepository {
     return row ? mapChannel(row) : null;
   }
 
+  async updateChannel(
+    channelId: string,
+    patch: {
+      name?: string;
+      topic?: string;
+      description?: string;
+      archived?: boolean;
+      postingPolicy?: "all" | "moderators";
+      activeHuddleId?: string | null;
+    },
+  ): Promise<ChatChannelRecord | null> {
+    const existing = await this.getChannelById(channelId);
+    if (!existing) return null;
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE chat_channels SET
+          name = ?,
+          topic = ?,
+          description = ?,
+          archived = ?,
+          posting_policy = ?,
+          active_huddle_id = ?,
+          updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.topic !== undefined ? patch.topic : existing.topic,
+        patch.description !== undefined ? patch.description : existing.description,
+        fromBool(patch.archived ?? existing.archived),
+        patch.postingPolicy ?? existing.postingPolicy,
+        patch.activeHuddleId !== undefined ? patch.activeHuddleId : existing.activeHuddleId,
+        now,
+        channelId,
+      )
+      .run();
+    return this.getChannelById(channelId);
+  }
+
   async addChannelMember(
     channelId: string,
     userId: string,
@@ -344,6 +400,69 @@ export class ChatAgentRepository {
       .bind(channelId, userId)
       .run();
     return (res.meta.changes ?? 0) > 0;
+  }
+
+  async getChannelMember(
+    channelId: string,
+    userId: string,
+  ): Promise<ChatChannelMemberRecord | null> {
+    const row = await this.#db
+      .prepare(
+        `SELECT m.channel_id, m.user_id, m.role, m.muted, m.joined_at, u.email, u.display_name
+         FROM chat_channel_members m
+         INNER JOIN users u ON u.id = m.user_id
+         WHERE m.channel_id = ? AND m.user_id = ?`,
+      )
+      .bind(channelId, userId)
+      .first<{
+        channel_id: string;
+        user_id: string;
+        role: "owner" | "moderator" | "member";
+        muted: number;
+        joined_at: string;
+        email: string;
+        display_name: string;
+      }>();
+    if (!row) return null;
+    return {
+      channelId: row.channel_id,
+      userId: row.user_id,
+      role: row.role,
+      muted: toBool(row.muted),
+      joinedAt: row.joined_at,
+      email: row.email,
+      displayName: row.display_name,
+    };
+  }
+
+  async listChannelMembers(channelId: string): Promise<ChatChannelMemberRecord[]> {
+    const { results } = await this.#db
+      .prepare(
+        `SELECT m.channel_id, m.user_id, m.role, m.muted, m.joined_at, u.email, u.display_name
+         FROM chat_channel_members m
+         INNER JOIN users u ON u.id = m.user_id
+         WHERE m.channel_id = ?
+         ORDER BY m.joined_at ASC, u.display_name ASC`,
+      )
+      .bind(channelId)
+      .all<{
+        channel_id: string;
+        user_id: string;
+        role: "owner" | "moderator" | "member";
+        muted: number;
+        joined_at: string;
+        email: string;
+        display_name: string;
+      }>();
+    return results.map((row) => ({
+      channelId: row.channel_id,
+      userId: row.user_id,
+      role: row.role,
+      muted: toBool(row.muted),
+      joinedAt: row.joined_at,
+      email: row.email,
+      displayName: row.display_name,
+    }));
   }
 
   async listChannelsForUser(userId: string): Promise<ChatChannelWithAgents[]> {
@@ -467,6 +586,52 @@ export class ChatAgentRepository {
       .bind(channelId, messageId)
       .first<RawChatMessageRow>();
     return row ? mapChatMessage(row) : null;
+  }
+
+  async editMessage(
+    channelId: string,
+    messageId: string,
+    authorId: string,
+    body: string,
+  ): Promise<ChatMessageRecord | null> {
+    const now = nowIso();
+    const res = await this.#db
+      .prepare(
+        `UPDATE chat_messages
+         SET body = ?, edited_at = ?
+         WHERE channel_id = ? AND id = ? AND author_id = ? AND deleted_at IS NULL`,
+      )
+      .bind(body, now, channelId, messageId, authorId)
+      .run();
+    if ((res.meta.changes ?? 0) === 0) return null;
+    return this.getMessageInChannel(channelId, messageId);
+  }
+
+  async deleteMessage(
+    channelId: string,
+    messageId: string,
+    actorId: string,
+    isAdmin = false,
+  ): Promise<boolean> {
+    const now = nowIso();
+    const res = isAdmin
+      ? await this.#db
+          .prepare(
+            `UPDATE chat_messages
+             SET deleted_at = ?
+             WHERE channel_id = ? AND id = ? AND deleted_at IS NULL`,
+          )
+          .bind(now, channelId, messageId)
+          .run()
+      : await this.#db
+          .prepare(
+            `UPDATE chat_messages
+             SET deleted_at = ?
+             WHERE channel_id = ? AND id = ? AND author_id = ? AND deleted_at IS NULL`,
+          )
+          .bind(now, channelId, messageId, actorId)
+          .run();
+    return (res.meta.changes ?? 0) > 0;
   }
 
   /**
@@ -906,6 +1071,14 @@ export class ChatAgentRepository {
     return { allowed: true, consecutiveTurns };
   }
 
+  async listAgentCredentials(agentId: string): Promise<AgentCredentialRecord[]> {
+    const { results } = await this.#db
+      .prepare("SELECT * FROM agent_credentials WHERE agent_id = ? ORDER BY created_at DESC")
+      .bind(agentId)
+      .all<RawAgentCredentialRow>();
+    return results.map(mapAgentCredential);
+  }
+
   async createAgentCredential(input: {
     id?: string;
     agentId: string;
@@ -942,5 +1115,69 @@ export class ChatAgentRepository {
       .first<RawAgentCredentialRow>();
     if (!row) throw new Error("Failed to load created agent credential.");
     return mapAgentCredential(row);
+  }
+
+  async revokeAgentCredential(agentId: string, credentialId: string): Promise<boolean> {
+    const res = await this.#db
+      .prepare(
+        "UPDATE agent_credentials SET revoked_at = ? WHERE agent_id = ? AND id = ? AND revoked_at IS NULL",
+      )
+      .bind(nowIso(), agentId, credentialId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async rotateAgentCredential(input: {
+    agentId: string;
+    credentialId: string;
+    newPrefix: string;
+    newSecretHash: string;
+    overlapHours?: number;
+  }): Promise<{ credential: AgentCredentialRecord; overlapExpiresAt: string | null } | null> {
+    const now = nowIso();
+    const existingRow = await this.#db
+      .prepare(
+        `SELECT * FROM agent_credentials
+         WHERE agent_id = ? AND id = ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .bind(input.agentId, input.credentialId, now)
+      .first<RawAgentCredentialRow>();
+    if (!existingRow) return null;
+
+    const overlapHours = Math.max(0, Math.min(168, Math.trunc(input.overlapHours ?? 24)));
+    const overlapExpiresAt =
+      overlapHours > 0 ? new Date(Date.now() + overlapHours * 3_600_000).toISOString() : null;
+    const previousSecretHash = overlapHours > 0 ? existingRow.secret_hash : null;
+
+    const res = await this.#db
+      .prepare(
+        `UPDATE agent_credentials
+         SET previous_secret_hash = ?,
+             secret_hash = ?,
+             prefix = ?,
+             overlap_expires_at = ?
+         WHERE agent_id = ? AND id = ? AND revoked_at IS NULL`,
+      )
+      .bind(
+        previousSecretHash,
+        input.newSecretHash,
+        input.newPrefix,
+        overlapExpiresAt,
+        input.agentId,
+        input.credentialId,
+      )
+      .run();
+    if ((res.meta.changes ?? 0) === 0) return null;
+
+    const updatedRow = await this.#db
+      .prepare("SELECT * FROM agent_credentials WHERE id = ?")
+      .bind(input.credentialId)
+      .first<RawAgentCredentialRow>();
+    if (!updatedRow) return null;
+    return {
+      credential: mapAgentCredential(updatedRow),
+      overlapExpiresAt,
+    };
   }
 }

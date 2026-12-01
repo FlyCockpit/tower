@@ -225,13 +225,21 @@ function decodeQuotedPrintableBytes(input: string, isHeaderQ = false): Uint8Arra
 }
 
 /**
+ * Strips NUL bytes and normalizes CR/LF sequences to single spaces so untrusted
+ * decoded MIME header values cannot inject control characters into IMAP/MIME framing.
+ */
+function stripHeaderControlChars(value: string): string {
+  return value.replace(/\0/g, "").replace(/[\r\n]+/g, " ");
+}
+
+/**
  * Decodes RFC 2047 encoded-words (`=?charset?B?...?=` and `=?charset?Q?...?=`).
  */
 export function decodeRfc2047(value: string): string {
-  if (!value.includes("=?")) return value;
+  if (!value.includes("=?")) return stripHeaderControlChars(value);
   // Collapse linear whitespace between adjacent encoded-words per RFC 2047 §6.2
   const collapsed = value.replace(/\?=[ \t]+=\?/g, "?==?");
-  return collapsed.replace(
+  const decoded = collapsed.replace(
     /=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g,
     (full, charset: string, encoding: string, text: string) => {
       try {
@@ -244,6 +252,7 @@ export function decodeRfc2047(value: string): string {
       }
     },
   );
+  return stripHeaderControlChars(decoded);
 }
 
 /**
@@ -461,8 +470,10 @@ export function parseAddressList(raw: string | undefined): ParsedAddress[] {
         name = name.slice(1, -1);
       }
       parsed.push({
-        name: decodeRfc2047(name).trim(),
-        address: (angleMatch[2] ?? "").trim().toLowerCase(),
+        name: stripHeaderControlChars(decodeRfc2047(name)).trim(),
+        address: stripHeaderControlChars(angleMatch[2] ?? "")
+          .trim()
+          .toLowerCase(),
       });
       continue;
     }
@@ -470,7 +481,7 @@ export function parseAddressList(raw: string | undefined): ParsedAddress[] {
     if (bareMatch?.[1]) {
       parsed.push({
         name: "",
-        address: bareMatch[1].trim().toLowerCase(),
+        address: stripHeaderControlChars(bareMatch[1]).trim().toLowerCase(),
       });
     }
   }
@@ -706,11 +717,13 @@ export function parseMimeMessage(
   const cc = parseAddressList(rootHeaders.cc?.join(", "));
   const bcc = parseAddressList(rootHeaders.bcc?.join(", "));
   const replyTo = parseAddressList(rootHeaders["reply-to"]?.join(", "));
-  const subject = decodeRfc2047(rootHeaders.subject?.[0] ?? "");
-  const date = rootHeaders.date?.[0] ?? null;
+  const subject = stripHeaderControlChars(decodeRfc2047(rootHeaders.subject?.[0] ?? "")).trim();
+  const date = rootHeaders.date?.[0] ? stripHeaderControlChars(rootHeaders.date[0]).trim() : null;
   const messageIdTokens = extractAngleBracketTokens(rootHeaders["message-id"]);
   const inReplyToTokens = extractAngleBracketTokens(rootHeaders["in-reply-to"]);
-  const references = extractAngleBracketTokens(rootHeaders.references);
+  const references = extractAngleBracketTokens(rootHeaders.references).map((ref) =>
+    stripHeaderControlChars(ref).trim(),
+  );
   const listUnsubscribe = extractListUnsubscribeUrls(rootHeaders["list-unsubscribe"]);
 
   return {
@@ -721,8 +734,16 @@ export function parseMimeMessage(
     replyTo,
     subject,
     date,
-    messageId: messageIdTokens[0] ?? rootHeaders["message-id"]?.[0] ?? null,
-    inReplyTo: inReplyToTokens[0] ?? rootHeaders["in-reply-to"]?.[0] ?? null,
+    messageId: messageIdTokens[0]
+      ? stripHeaderControlChars(messageIdTokens[0]).trim()
+      : rootHeaders["message-id"]?.[0]
+        ? stripHeaderControlChars(rootHeaders["message-id"][0]).trim()
+        : null,
+    inReplyTo: inReplyToTokens[0]
+      ? stripHeaderControlChars(inReplyToTokens[0]).trim()
+      : rootHeaders["in-reply-to"]?.[0]
+        ? stripHeaderControlChars(rootHeaders["in-reply-to"][0]).trim()
+        : null,
     references,
     listUnsubscribe,
     text: state.textParts.join("\n"),
@@ -1085,4 +1106,493 @@ export function extractSnippet(text: string, html?: string | null, maxLength = 2
   const collapsed = unquoted.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLength) return collapsed;
   return `${collapsed.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+export const MAX_DMARC_DECOMPRESSED_BYTES = 4 * 1024 * 1024; // 4 MiB zip-bomb cap
+
+export interface OutboundMimeAttachmentInput {
+  filename: string;
+  mimeType: string;
+  contentBase64: string;
+  contentId?: string;
+  isInline?: boolean;
+}
+
+export interface BuildOutboundMimeWithAttachmentsInput {
+  from: string;
+  to: string[];
+  cc?: string[];
+  subject: string;
+  text: string;
+  html?: string;
+  inReplyTo?: string;
+  references?: string[];
+  messageId?: string;
+  date?: string;
+  attachments?: OutboundMimeAttachmentInput[];
+  calendarIcs?: string;
+}
+
+/**
+ * Constructs a complete RFC 5322 / MIME message string with optional HTML alternative,
+ * optional `text/calendar; method=REQUEST` invite alternative, and optional base64
+ * inline/attached files wrapped in `multipart/mixed`, enforcing strict header-injection checks.
+ */
+export function buildOutboundMimeWithAttachments(
+  input: BuildOutboundMimeWithAttachmentsInput,
+): string {
+  assertSafeHeaderValue("From", input.from);
+  for (const addr of input.to) {
+    assertSafeHeaderValue("To", addr);
+  }
+  for (const addr of input.cc ?? []) {
+    assertSafeHeaderValue("Cc", addr);
+  }
+  assertSafeHeaderValue("Subject", input.subject);
+  if (input.inReplyTo !== undefined) {
+    assertSafeHeaderValue("In-Reply-To", input.inReplyTo);
+  }
+  if (input.messageId !== undefined) {
+    assertSafeHeaderValue("Message-ID", input.messageId);
+  }
+  if (input.date !== undefined) {
+    assertSafeHeaderValue("Date", input.date);
+  }
+
+  const from = normalizeRecipient(input.from);
+  const to = input.to.map(normalizeRecipient);
+  const cc = (input.cc ?? []).map(normalizeRecipient);
+
+  const totalRecipients = to.length + cc.length;
+  if (totalRecipients === 0) {
+    throw new MimeError("MALFORMED_MIME", "Outbound message requires at least one recipient");
+  }
+  if (totalRecipients > MIME_LIMITS.maxRecipients) {
+    throw new MimeError(
+      "TOO_MANY_RECIPIENTS",
+      `Recipient count (${totalRecipients}) exceeds limit of ${MIME_LIMITS.maxRecipients}`,
+    );
+  }
+
+  const rawAttachments = input.attachments ?? [];
+  if (rawAttachments.length > MIME_LIMITS.maxAttachments) {
+    throw new MimeError(
+      "TOO_MANY_ATTACHMENTS",
+      `Attachment count (${rawAttachments.length}) exceeds limit of ${MIME_LIMITS.maxAttachments}`,
+    );
+  }
+
+  const decodedAttachments: Array<{
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array<ArrayBuffer>;
+    contentId?: string;
+    isInline: boolean;
+  }> = [];
+
+  let totalAttachmentBytes = 0;
+  for (const att of rawAttachments) {
+    assertSafeHeaderValue("Content-Disposition", att.filename);
+    assertSafeHeaderValue("Content-Type", att.mimeType);
+    if (att.contentId !== undefined) {
+      assertSafeHeaderValue("Content-ID", att.contentId);
+    }
+
+    const bytes = decodeBase64Strict(att.contentBase64);
+    if (bytes.byteLength > MIME_LIMITS.maxAttachmentBytes) {
+      throw new MimeError(
+        "ATTACHMENT_TOO_LARGE",
+        `Attachment "${att.filename}" exceeds limit of ${MIME_LIMITS.maxAttachmentBytes} bytes`,
+      );
+    }
+    totalAttachmentBytes += bytes.byteLength;
+    decodedAttachments.push({
+      filename: att.filename,
+      mimeType: att.mimeType,
+      bytes,
+      ...(att.contentId !== undefined ? { contentId: att.contentId } : {}),
+      isInline: att.isInline === true,
+    });
+  }
+  if (totalAttachmentBytes > MIME_LIMITS.maxTotalAttachmentBytes) {
+    throw new MimeError(
+      "ATTACHMENTS_TOTAL_TOO_LARGE",
+      `Total attachments (${totalAttachmentBytes} bytes) exceed limit of ${MIME_LIMITS.maxTotalAttachmentBytes} bytes`,
+    );
+  }
+
+  const fromDomain = from.address.split("@")[1] ?? "tower.local";
+  const rawMessageId = input.messageId?.trim();
+  const messageId = rawMessageId
+    ? rawMessageId.startsWith("<") && rawMessageId.endsWith(">")
+      ? rawMessageId
+      : `<${rawMessageId}>`
+    : generateMessageId(fromDomain);
+  const dateHeader = input.date?.trim() || new Date().toUTCString();
+  const encodedSubject = encodeRfc2047(input.subject);
+
+  const headers: string[] = [
+    formatHeaderLine("From", formatAddress(from)),
+    ...(to.length > 0 ? [formatHeaderLine("To", to.map(formatAddress).join(", "))] : []),
+    ...(cc.length > 0 ? [formatHeaderLine("Cc", cc.map(formatAddress).join(", "))] : []),
+    formatHeaderLine("Subject", encodedSubject),
+    formatHeaderLine("Date", dateHeader),
+    formatHeaderLine("Message-ID", messageId),
+    formatHeaderLine("MIME-Version", "1.0"),
+  ];
+
+  const references = buildReferencesChain(input.inReplyTo, input.references ?? []);
+  if (input.inReplyTo && input.inReplyTo.trim().length > 0) {
+    const trimmedReply = input.inReplyTo.trim();
+    const wrappedReply =
+      trimmedReply.startsWith("<") && trimmedReply.endsWith(">")
+        ? trimmedReply
+        : `<${trimmedReply}>`;
+    headers.push(formatHeaderLine("In-Reply-To", wrappedReply));
+  }
+  if (references.length > 0) {
+    headers.push(formatFoldedReferencesHeader(references));
+  }
+
+  const textEncoded = encodeBase64(utf8Encoder.encode(input.text));
+  const hasHtml = typeof input.html === "string" && input.html.length > 0;
+  const hasCalendar = typeof input.calendarIcs === "string" && input.calendarIcs.trim().length > 0;
+
+  const altSubParts: string[] = [
+    [
+      'Content-Type: text/plain; charset="utf-8"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      textEncoded,
+    ].join("\r\n"),
+  ];
+  if (hasHtml) {
+    altSubParts.push(
+      [
+        'Content-Type: text/html; charset="utf-8"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        encodeBase64(utf8Encoder.encode(input.html ?? "")),
+      ].join("\r\n"),
+    );
+  }
+  if (hasCalendar) {
+    altSubParts.push(
+      [
+        'Content-Type: text/calendar; charset="utf-8"; method=REQUEST',
+        "Content-Transfer-Encoding: base64",
+        "",
+        encodeBase64(utf8Encoder.encode(input.calendarIcs ?? "")),
+      ].join("\r\n"),
+    );
+  }
+
+  let bodySection: string;
+
+  if (decodedAttachments.length > 0) {
+    const mixedBoundary = generateBoundary("Mixed");
+    headers.push(formatHeaderLine("Content-Type", `multipart/mixed; boundary="${mixedBoundary}"`));
+
+    const mixedParts: string[] = [];
+    if (altSubParts.length > 1) {
+      const altBoundary = generateBoundary("Alt");
+      mixedParts.push(
+        [
+          `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+          "",
+          ...altSubParts.map((part) => `--${altBoundary}\r\n${part}`),
+          `--${altBoundary}--`,
+        ].join("\r\n"),
+      );
+    } else {
+      mixedParts.push(altSubParts[0] ?? "");
+    }
+
+    for (const att of decodedAttachments) {
+      const safeName = sanitizeFilename(att.filename);
+      const safeType = att.mimeType.replace(/[\r\n;]/g, "").trim() || "application/octet-stream";
+      const disposition = att.isInline ? "inline" : "attachment";
+      const partHeaders = [
+        `Content-Type: ${safeType}; name="${safeName}"`,
+        `Content-Disposition: ${disposition}; filename="${safeName}"`,
+        "Content-Transfer-Encoding: base64",
+      ];
+      if (att.contentId) {
+        const cleanCid = att.contentId.replace(/[\r\n<>]/g, "").trim();
+        if (cleanCid) {
+          partHeaders.push(`Content-ID: <${cleanCid}>`);
+        }
+      }
+      mixedParts.push(`${partHeaders.join("\r\n")}\r\n\r\n${encodeBase64(att.bytes)}`);
+    }
+
+    bodySection = `${mixedParts.map((p) => `--${mixedBoundary}\r\n${p}`).join("\r\n")}\r\n--${mixedBoundary}--\r\n`;
+  } else if (altSubParts.length > 1) {
+    const altBoundary = generateBoundary("Alt");
+    headers.push(
+      formatHeaderLine("Content-Type", `multipart/alternative; boundary="${altBoundary}"`),
+    );
+    bodySection = `${altSubParts.map((part) => `--${altBoundary}\r\n${part}`).join("\r\n")}\r\n--${altBoundary}--\r\n`;
+  } else {
+    headers.push(formatHeaderLine("Content-Type", 'text/plain; charset="utf-8"'));
+    headers.push(formatHeaderLine("Content-Transfer-Encoding", "base64"));
+    bodySection = `${textEncoded}\r\n`;
+  }
+
+  return `${headers.join("\r\n")}\r\n\r\n${bodySection}`;
+}
+
+async function decompressStreamWithCap(
+  input: Uint8Array,
+  format: "gzip" | "deflate-raw",
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  const copy = new Uint8Array(new ArrayBuffer(input.byteLength));
+  copy.set(input);
+
+  const writePromise = (async () => {
+    try {
+      await writer.write(copy);
+      await writer.close();
+    } catch {
+      // Writer errors are expected if reader cancels early on zip-bomb overflow
+    }
+  })();
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let overflowed = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        overflowed = true;
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+    await writePromise;
+  }
+
+  if (overflowed) {
+    throw new MimeError(
+      "ATTACHMENT_TOO_LARGE",
+      `Decompressed DMARC attachment exceeds ${maxBytes} byte limit`,
+    );
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(totalBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+interface ParsedZipEntry {
+  filename: string;
+  compressionMethod: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  data: Uint8Array;
+}
+
+function parseZipArchiveEntries(bytes: Uint8Array, maxEntries = 64): ParsedZipEntry[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const entries: ParsedZipEntry[] = [];
+
+  // 1. Try End of Central Directory (handles standard ZIPs including data-descriptor flags)
+  let eocdOffset = -1;
+  const minEocdPos = Math.max(0, bytes.byteLength - 22 - 65_535);
+  for (let pos = bytes.byteLength - 22; pos >= minEocdPos; pos--) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+
+  if (eocdOffset >= 0) {
+    const entryCount = view.getUint16(eocdOffset + 10, true);
+    const cdSize = view.getUint32(eocdOffset + 12, true);
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    if (cdOffset + cdSize <= bytes.byteLength) {
+      let cursor = cdOffset;
+      const limit = Math.min(entryCount, maxEntries);
+      for (let i = 0; i < limit && cursor + 46 <= cdOffset + cdSize; i++) {
+        if (view.getUint32(cursor, true) !== 0x02014b50) break;
+        const compressionMethod = view.getUint16(cursor + 10, true);
+        const compressedSize = view.getUint32(cursor + 20, true);
+        const uncompressedSize = view.getUint32(cursor + 24, true);
+        const nameLen = view.getUint16(cursor + 28, true);
+        const extraLen = view.getUint16(cursor + 30, true);
+        const commentLen = view.getUint16(cursor + 32, true);
+        const localHeaderOffset = view.getUint32(cursor + 42, true);
+
+        const nameStart = cursor + 46;
+        const nameEnd = nameStart + nameLen;
+        if (nameEnd > bytes.byteLength) break;
+        const filename = utf8Decoder.decode(bytes.subarray(nameStart, nameEnd));
+        cursor = nameEnd + extraLen + commentLen;
+
+        if (localHeaderOffset + 30 > bytes.byteLength) continue;
+        if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) continue;
+        const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+        const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+        const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+        const dataEnd = dataStart + compressedSize;
+        if (dataEnd > bytes.byteLength) continue;
+
+        entries.push({
+          filename,
+          compressionMethod,
+          compressedSize,
+          uncompressedSize,
+          data: bytes.subarray(dataStart, dataEnd),
+        });
+      }
+      if (entries.length > 0) {
+        return entries;
+      }
+    }
+  }
+
+  // 2. Fallback: walk Local File Headers directly from offset 0
+  let offset = 0;
+  while (offset + 30 <= bytes.byteLength && entries.length < maxEntries) {
+    if (view.getUint32(offset, true) !== 0x04034b50) break;
+    const compressionMethod = view.getUint16(offset + 8, true);
+    const compressedSize = view.getUint32(offset + 18, true);
+    const uncompressedSize = view.getUint32(offset + 22, true);
+    const nameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+
+    const nameStart = offset + 30;
+    const nameEnd = nameStart + nameLen;
+    const dataStart = nameEnd + extraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > bytes.byteLength) break;
+
+    const filename = utf8Decoder.decode(bytes.subarray(nameStart, nameEnd));
+    entries.push({
+      filename,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      data: bytes.subarray(dataStart, dataEnd),
+    });
+    offset = dataEnd;
+  }
+
+  return entries;
+}
+
+/**
+ * Extracts DMARC aggregate report XML from a plain `.xml`, `.gz` (gzip), or `.zip`
+ * (Store method 0 or Deflate method 8) email attachment using standard Web Streams
+ * with a strict 4 MiB decompressed zip-bomb cap.
+ */
+export async function extractDmarcXmlFromAttachment(
+  filename: string,
+  mimeType: string,
+  bytes: Uint8Array,
+): Promise<string | null> {
+  if (bytes.byteLength === 0) return null;
+
+  const lowerName = filename.trim().toLowerCase();
+  const lowerMime = (mimeType.split(";")[0] ?? "").trim().toLowerCase();
+
+  const hasZipMagic =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04;
+  const hasGzipMagic = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+
+  const isZip =
+    hasZipMagic ||
+    lowerName.endsWith(".zip") ||
+    lowerMime === "application/zip" ||
+    lowerMime === "application/x-zip-compressed";
+  const isGzip =
+    !isZip &&
+    (hasGzipMagic ||
+      lowerName.endsWith(".gz") ||
+      lowerMime === "application/gzip" ||
+      lowerMime === "application/x-gzip");
+  const isXml =
+    !isZip &&
+    !isGzip &&
+    (lowerName.endsWith(".xml") || lowerMime === "application/xml" || lowerMime === "text/xml");
+
+  let xmlText: string | null = null;
+
+  if (isZip) {
+    const entries = parseZipArchiveEntries(bytes).filter((e) => !e.filename.endsWith("/"));
+    if (entries.length === 0) return null;
+
+    const target = entries.find((e) => e.filename.toLowerCase().endsWith(".xml")) ?? entries[0];
+    if (!target) return null;
+
+    if (target.uncompressedSize > MAX_DMARC_DECOMPRESSED_BYTES) {
+      throw new MimeError(
+        "ATTACHMENT_TOO_LARGE",
+        `ZIP entry "${target.filename}" declares uncompressed size (${target.uncompressedSize} bytes) exceeding 4 MiB limit`,
+      );
+    }
+
+    if (target.compressionMethod === 0) {
+      if (target.data.byteLength > MAX_DMARC_DECOMPRESSED_BYTES) {
+        throw new MimeError(
+          "ATTACHMENT_TOO_LARGE",
+          `ZIP entry "${target.filename}" exceeds 4 MiB limit`,
+        );
+      }
+      xmlText = utf8Decoder.decode(target.data);
+    } else if (target.compressionMethod === 8) {
+      const inflated = await decompressStreamWithCap(
+        target.data,
+        "deflate-raw",
+        MAX_DMARC_DECOMPRESSED_BYTES,
+      );
+      xmlText = utf8Decoder.decode(inflated);
+    } else {
+      throw new MimeError(
+        "MALFORMED_MIME",
+        `Unsupported ZIP compression method ${target.compressionMethod} for "${target.filename}"`,
+      );
+    }
+  } else if (isGzip) {
+    const inflated = await decompressStreamWithCap(bytes, "gzip", MAX_DMARC_DECOMPRESSED_BYTES);
+    xmlText = utf8Decoder.decode(inflated);
+  } else if (isXml) {
+    if (bytes.byteLength > MAX_DMARC_DECOMPRESSED_BYTES) {
+      throw new MimeError(
+        "ATTACHMENT_TOO_LARGE",
+        `DMARC XML attachment exceeds ${MAX_DMARC_DECOMPRESSED_BYTES} byte limit`,
+      );
+    }
+    xmlText = utf8Decoder.decode(bytes);
+  } else {
+    return null;
+  }
+
+  const trimmed = xmlText.trim();
+  if (!trimmed.startsWith("<")) {
+    return null;
+  }
+  return xmlText;
 }

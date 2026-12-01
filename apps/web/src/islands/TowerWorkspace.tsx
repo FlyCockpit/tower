@@ -4,6 +4,7 @@ import type {
   CalendarEventView,
   ChatChannelView,
   ChatMessageView,
+  EmailTemplateView,
   IdpAppView,
   MailFolderSummary,
   MailMessageView,
@@ -11,33 +12,54 @@ import type {
 } from "@tower/contracts";
 import { Badge, Button, cn, Toaster, towerToast } from "@tower/ui";
 import {
+  AlertTriangle,
   Bell,
   BellRing,
   Bot,
   Calendar,
+  Clock,
+  FileText,
   Grid,
-  LogIn,
+  HardDrive,
+  Info,
+  Loader2,
+  LogOut,
   Mail,
   MessageSquare,
   Minimize2,
   Moon,
   PanelLeft,
+  Paperclip,
   Radio,
+  RefreshCw,
   Search,
   Send,
   Settings,
   Shield,
   Sun,
+  Users,
   Video,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { type RealtimeEvent, useRealtimeSocket } from "./hooks/useRealtimeSocket.ts";
-import { MailView } from "./views/MailView.tsx";
+import { type ComposePrefill, MailView, type PendingSendJob } from "./views/MailView.tsx";
 import type { MailboxOption } from "./views/SettingsConnectionsView.tsx";
 
-// Secondary workspace views are code-split so initial page load only fetches MailView.
+// Secondary workspace views and TipTap composer are code-split so initial load stays lean.
 const ChatView = lazy(() => import("./views/ChatView.tsx").then((m) => ({ default: m.ChatView })));
+const ContactsView = lazy(() =>
+  import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })),
+);
 const AgentsView = lazy(() =>
   import("./views/AgentsView.tsx").then((m) => ({ default: m.AgentsView })),
 );
@@ -52,6 +74,11 @@ const SettingsConnectionsView = lazy(() =>
     default: m.SettingsConnectionsView,
   })),
 );
+const RichTextComposer = lazy(() =>
+  import("./views/RichTextComposer.tsx").then((m) => ({
+    default: m.RichTextComposer,
+  })),
+);
 
 const ADMIN_OVERVIEW_ROLES = new Set([
   "owner",
@@ -60,6 +87,9 @@ const ADMIN_OVERVIEW_ROLES = new Set([
   "mail_admin",
   "compliance_manager",
 ]);
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function canFetchAdminOverview(role: string | undefined): boolean {
   return typeof role === "string" && ADMIN_OVERVIEW_ROLES.has(role);
@@ -72,12 +102,46 @@ type ToastTone = "success" | "error" | "info" | "warning";
 type SectionId =
   | "mail"
   | "chat"
+  | "contacts"
   | "agents"
   | "calendar"
   | "meetings"
   | "apps"
   | "settings"
   | "admin";
+
+interface LiveMailbox {
+  id: string;
+  primaryAddress: string;
+  displayName: string;
+  kind: "personal" | "shared";
+  usedBytes: number;
+  quotaBytes: number | null;
+  sendAsAddresses: string[];
+}
+
+interface BrandingPayload {
+  appName: string;
+  hasCustomLogo: boolean;
+  logoUrl: string | null;
+  primaryDomain: string;
+}
+
+interface RecipientSuggestion {
+  email: string;
+  displayName: string;
+  source: "contact" | "directory" | "list";
+}
+
+interface StagedAttachmentChip {
+  clientId: string;
+  id?: string;
+  filename: string;
+  sizeBytes: number;
+  mimeType: string;
+  status: "uploading" | "ready" | "error";
+  error?: string;
+}
 
 interface WorkspacePayload {
   appName: string;
@@ -132,11 +196,86 @@ function getInitials(name: string): string {
   return `${parts[0]?.[0] ?? ""}${parts[parts.length - 1]?.[0] ?? ""}`.toUpperCase();
 }
 
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function parseEmailList(raw: string): string[] {
+  return raw
+    .split(/[;,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseValidEmailList(raw: string): string[] {
+  return parseEmailList(raw).filter((addr) => EMAIL_PATTERN.test(addr));
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replaceAll("-", "+").replaceAll("_", "/");
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const output = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    output[i] = rawData.charCodeAt(i);
+  }
+  return output;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") {
+        reject(new Error("Could not read file contents"));
+        return;
+      }
+      const commaIdx = reader.result.indexOf(",");
+      resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : reader.result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("File read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function replaceLastRecipientToken(raw: string, selectedEmail: string): string {
+  const lastComma = raw.lastIndexOf(",");
+  if (lastComma < 0) {
+    return `${selectedEmail}, `;
+  }
+  const prefix = raw.slice(0, lastComma + 1);
+  return `${prefix} ${selectedEmail}, `;
+}
+
+function getActiveRecipientToken(raw: string): string {
+  const lastComma = raw.lastIndexOf(",");
+  return (lastComma < 0 ? raw : raw.slice(lastComma + 1)).trim().toLowerCase();
+}
+
 export default function TowerWorkspace() {
   const [section, setSection] = useState<SectionId>("mail");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
+  const [branding, setBranding] = useState<BrandingPayload | null>(null);
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+  const [liveMailboxes, setLiveMailboxes] = useState<LiveMailbox[]>([]);
+  const [activeMailboxId, setActiveMailboxId] = useState<string>("");
+
   const [adminChecks, setAdminChecks] = useState<
     Array<{ id: string; label: string; status: string; detail: string }>
   >([]);
@@ -146,26 +285,76 @@ export default function TowerWorkspace() {
     brokenAtSeq?: number;
   } | null>(null);
   const [activeFolder, setActiveFolder] = useState("inbox");
+  const [signingOut, setSigningOut] = useState(false);
+
+  // Hydrated Mail Preferences (from GET /api/v1/mail/settings)
+  const [mailPrefs, setMailPrefs] = useState<{
+    conversationViewEnabled: boolean;
+    keyboardShortcutsEnabled: boolean;
+  }>({
+    conversationViewEnabled: true,
+    keyboardShortcutsEnabled: true,
+  });
+
+  // Mail Cursor Pagination, Pending/Scheduled Send Jobs, and DLP Hold Banner
+  const [mailNextCursor, setMailNextCursor] = useState<string | null>(null);
+  const [mailLoadingMore, setMailLoadingMore] = useState(false);
+  const [pendingSendJobs, setPendingSendJobs] = useState<PendingSendJob[]>([]);
+  const [dlpHoldBanner, setDlpHoldBanner] = useState<{
+    subject: string;
+    reason?: string;
+    reviewId?: string;
+  } | null>(null);
 
   // Floating Dockable Composer State
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeMinimized, setComposeMinimized] = useState(false);
+  const [composeFrom, setComposeFrom] = useState("");
+  const [composeSendAsOptions, setComposeSendAsOptions] = useState<string[]>([]);
   const [composeTo, setComposeTo] = useState("");
+  const [composeCc, setComposeCc] = useState("");
+  const [composeBcc, setComposeBcc] = useState("");
+  const [composeShowCcBcc, setComposeShowCcBcc] = useState(false);
   const [composeSubject, setComposeSubject] = useState("");
   const [composeBody, setComposeBody] = useState("");
+  const [composeHtml, setComposeHtml] = useState("");
+  const [composeInReplyTo, setComposeInReplyTo] = useState<string | undefined>(undefined);
+  const [composeReferences, setComposeReferences] = useState<string[]>([]);
+  const [composeDraftId, setComposeDraftId] = useState<string | undefined>(undefined);
+  const [composeDraftRevision, setComposeDraftRevision] = useState<number>(0);
+  const [composeDraftStatus, setComposeDraftStatus] = useState<
+    "idle" | "saving" | "saved" | "conflict" | "error"
+  >("idle");
+  const [composeDraftConflictRev, setComposeDraftConflictRev] = useState<number | null>(null);
+  const [composeDirty, setComposeDirty] = useState(false);
+  const [composeAttachments, setComposeAttachments] = useState<StagedAttachmentChip[]>([]);
+  const [composeScheduleOpen, setComposeScheduleOpen] = useState(false);
+  const [composeScheduledAt, setComposeScheduledAt] = useState("");
+  const [composeTemplates, setComposeTemplates] = useState<EmailTemplateView[]>([]);
+  const [composeSelectedTemplateId, setComposeSelectedTemplateId] = useState("");
+  const [recipientSuggestions, setRecipientSuggestions] = useState<RecipientSuggestion[]>([]);
+  const [activeRecipientField, setActiveRecipientField] = useState<"to" | "cc" | "bcc" | null>(
+    null,
+  );
   const [composeSending, setComposeSending] = useState(false);
 
   // Active Video Call & Docked PiP State
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [callDocked, setCallDocked] = useState(false);
 
-  // Command Palette State
+  // Command Palette & Push State
   const [cmdOpen, setCmdOpen] = useState(false);
   const [pushSubscribed, setPushSubscribed] = useState(false);
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
   const pendingRealtimeDomainsRef = useRef<Set<RealtimeRefreshDomain>>(new Set());
   const pendingChatChannelIdsRef = useRef<Set<string>>(new Set());
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const signatureAppliedForSessionRef = useRef(false);
+  const activeMailboxIdRef = useRef(activeMailboxId);
+  activeMailboxIdRef.current = activeMailboxId;
+  const activeFolderRef = useRef(activeFolder);
+  activeFolderRef.current = activeFolder;
 
   const notify = useCallback((message: string, tone?: ToastTone, description?: string) => {
     const resolvedTone: ToastTone =
@@ -174,14 +363,80 @@ export default function TowerWorkspace() {
         message.trim(),
       )
         ? "error"
-        : /(not supported|not granted|ready — run|paused|pending|blocked)/i.test(message)
+        : /(not supported|not granted|ready — run|paused|pending|blocked|conflict|fallback)/i.test(
+              message,
+            )
           ? "warning"
-          : /(sent|saved|created|updated|enrolled|enabled|approved|copied|added|removed|revoked|started|registered|deleted|rotated|narrowed|resumed|downloaded|pinned|unpinned|verified)/i.test(
+          : /(sent|saved|created|updated|enrolled|enabled|approved|copied|added|removed|revoked|started|registered|deleted|rotated|narrowed|resumed|downloaded|pinned|unpinned|verified|scheduled)/i.test(
                 message,
               )
             ? "success"
             : "info");
     towerToast[resolvedTone](message, description);
+  }, []);
+
+  const refreshBranding = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/branding");
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<BrandingPayload>;
+      if (data.appName) {
+        setLogoLoadFailed(false);
+        setBranding({
+          appName: data.appName,
+          hasCustomLogo: Boolean(data.hasCustomLogo),
+          logoUrl: typeof data.logoUrl === "string" ? data.logoUrl : null,
+          primaryDomain: data.primaryDomain ?? "flycockpit.app",
+        });
+      }
+    } catch {
+      // Ignore offline branding errors
+    }
+  }, []);
+
+  const refreshMailboxes = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/mail/mailboxes");
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        mailboxes?: Array<{
+          id: string;
+          primaryAddress?: string;
+          address?: string;
+          displayName?: string;
+          kind?: "personal" | "shared";
+          usedBytes?: number;
+          storageUsedBytes?: number;
+          quotaBytes?: number | null;
+          storageQuotaBytes?: number | null;
+          sendAsAddresses?: string[];
+        }>;
+      };
+      if (!Array.isArray(data.mailboxes)) return;
+      const mapped: LiveMailbox[] = data.mailboxes.map((m) => ({
+        id: m.id,
+        primaryAddress: m.primaryAddress ?? m.address ?? "",
+        displayName: m.displayName ?? m.primaryAddress ?? m.id,
+        kind: m.kind === "shared" ? "shared" : "personal",
+        usedBytes: m.usedBytes ?? m.storageUsedBytes ?? 0,
+        quotaBytes: m.quotaBytes ?? m.storageQuotaBytes ?? null,
+        sendAsAddresses: Array.isArray(m.sendAsAddresses)
+          ? m.sendAsAddresses
+          : m.primaryAddress
+            ? [m.primaryAddress]
+            : [],
+      }));
+      setLiveMailboxes(mapped);
+      if (mapped.length > 0) {
+        setActiveMailboxId((current) => {
+          if (current && mapped.some((m) => m.id === current)) return current;
+          const personal = mapped.find((m) => m.kind === "personal");
+          return personal?.id ?? mapped[0]?.id ?? "";
+        });
+      }
+    } catch {
+      // Ignore offline mailbox fetch errors
+    }
   }, []);
 
   const refreshWorkspace = useCallback(async () => {
@@ -199,8 +454,10 @@ export default function TowerWorkspace() {
 
     if (wsRes.ok) {
       setWorkspace((await wsRes.json()) as WorkspacePayload);
+      void refreshMailboxes();
+      void refreshBranding();
     }
-  }, []);
+  }, [refreshBranding, refreshMailboxes]);
 
   const refreshAdminOverview = useCallback(async () => {
     const adminRes = await fetch("/api/v1/admin/overview");
@@ -220,23 +477,156 @@ export default function TowerWorkspace() {
     }
   }, []);
 
-  const refreshMailSlice = useCallback(async () => {
-    const res = await fetch("/api/v1/mail/messages?folder=all&includeBody=false&limit=40");
-    if (!res.ok) return;
-    const data = (await res.json()) as {
-      folders?: MailFolderSummary[];
-      messages?: MailMessageView[];
-    };
-    setWorkspace((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        mail: {
-          folders: Array.isArray(data.folders) ? data.folders : prev.mail.folders,
-          messages: Array.isArray(data.messages) ? data.messages : prev.mail.messages,
-        },
+  const refreshMailSettings = useCallback(async (overrideMailboxId?: string) => {
+    const targetMailboxId = overrideMailboxId ?? activeMailboxIdRef.current;
+    try {
+      const params = new URLSearchParams();
+      if (targetMailboxId) params.set("mailboxId", targetMailboxId);
+      const qs = params.toString();
+      const res = await fetch(`/api/v1/mail/settings${qs ? `?${qs}` : ""}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        settings?: {
+          conversationViewEnabled?: boolean;
+          keyboardShortcutsEnabled?: boolean;
+        };
       };
-    });
+      if (data.settings) {
+        setMailPrefs((prev) => ({
+          conversationViewEnabled:
+            typeof data.settings?.conversationViewEnabled === "boolean"
+              ? data.settings.conversationViewEnabled
+              : prev.conversationViewEnabled,
+          keyboardShortcutsEnabled:
+            typeof data.settings?.keyboardShortcutsEnabled === "boolean"
+              ? data.settings.keyboardShortcutsEnabled
+              : prev.keyboardShortcutsEnabled,
+        }));
+      }
+    } catch {
+      // Ignore offline settings errors
+    }
+  }, []);
+
+  const refreshMailSlice = useCallback(
+    async (overrideMailboxId?: string, overrideFolder?: string) => {
+      const targetMailboxId = overrideMailboxId ?? activeMailboxIdRef.current;
+      const targetFolder = overrideFolder ?? activeFolderRef.current;
+      const params = new URLSearchParams({
+        folder: targetFolder && targetFolder !== "drafts" ? targetFolder : "all",
+        includeBody: "false",
+        limit: "40",
+      });
+      if (targetMailboxId) {
+        params.set("mailboxId", targetMailboxId);
+      }
+      const res = await fetch(`/api/v1/mail/messages?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        mailboxId?: string;
+        folders?: MailFolderSummary[];
+        messages?: MailMessageView[];
+        nextCursor?: string | null;
+      };
+      // Guard against overwriting preview-mode fallback when D1 is unbound (response omits mailboxId & folders)
+      if (!data.mailboxId && (!Array.isArray(data.folders) || data.folders.length === 0)) {
+        return;
+      }
+      setMailNextCursor(typeof data.nextCursor === "string" ? data.nextCursor : null);
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          mail: {
+            folders:
+              Array.isArray(data.folders) && data.folders.length > 0
+                ? data.folders
+                : prev.mail.folders,
+            messages: Array.isArray(data.messages) ? data.messages : prev.mail.messages,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const handleLoadMoreMail = useCallback(async () => {
+    if (!mailNextCursor || mailLoadingMore) return;
+    setMailLoadingMore(true);
+    try {
+      const targetMailboxId = activeMailboxIdRef.current;
+      const targetFolder = activeFolderRef.current;
+      const params = new URLSearchParams({
+        folder: targetFolder && targetFolder !== "drafts" ? targetFolder : "all",
+        includeBody: "false",
+        limit: "40",
+        cursor: mailNextCursor,
+      });
+      if (targetMailboxId) {
+        params.set("mailboxId", targetMailboxId);
+      }
+      const res = await fetch(`/api/v1/mail/messages?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        folders?: MailFolderSummary[];
+        messages?: MailMessageView[];
+        nextCursor?: string | null;
+      };
+      const incoming = Array.isArray(data.messages) ? data.messages : [];
+      setMailNextCursor(typeof data.nextCursor === "string" ? data.nextCursor : null);
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const existingIds = new Set(prev.mail.messages.map((m) => m.id));
+        const appended = incoming.filter((m) => !existingIds.has(m.id));
+        return {
+          ...prev,
+          mail: {
+            folders:
+              Array.isArray(data.folders) && data.folders.length > 0
+                ? data.folders
+                : prev.mail.folders,
+            messages: [...prev.mail.messages, ...appended],
+          },
+        };
+      });
+    } finally {
+      setMailLoadingMore(false);
+    }
+  }, [mailNextCursor, mailLoadingMore]);
+
+  const handleSelectFolder = useCallback(
+    (nextFolder: string) => {
+      setActiveFolder(nextFolder);
+      setMailNextCursor(null);
+      if (nextFolder !== "drafts") {
+        void refreshMailSlice(undefined, nextFolder);
+      }
+    },
+    [refreshMailSlice],
+  );
+
+  const handleSelectMailbox = useCallback(
+    (nextMailboxId: string) => {
+      setActiveMailboxId(nextMailboxId);
+      setActiveFolder("inbox");
+      setMailNextCursor(null);
+      void refreshMailSlice(nextMailboxId, "inbox");
+      void refreshMailSettings(nextMailboxId);
+    },
+    [refreshMailSettings, refreshMailSlice],
+  );
+
+  const handleToggleConversationView = useCallback((enabled: boolean) => {
+    setMailPrefs((prev) => ({ ...prev, conversationViewEnabled: enabled }));
+    const targetMailboxId = activeMailboxIdRef.current;
+    void fetch("/api/v1/mail/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...(targetMailboxId ? { mailboxId: targetMailboxId } : {}),
+        conversationViewEnabled: enabled,
+      }),
+    }).catch(() => {});
   }, []);
 
   const handleChannelMessagesLoaded = useCallback(
@@ -408,6 +798,27 @@ export default function TowerWorkspace() {
     void refreshWorkspace();
   }, [refreshWorkspace]);
 
+  // Silently detect existing browser push subscription on mount
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      !("Notification" in window) ||
+      !("serviceWorker" in navigator) ||
+      Notification.permission !== "granted"
+    ) {
+      return;
+    }
+    void navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => reg?.pushManager?.getSubscription())
+      .then((sub) => {
+        if (sub) setPushSubscribed(true);
+      })
+      .catch(() => {
+        // Ignore PushManager errors in local/non-secure environments
+      });
+  }, []);
+
   // Fetch /api/v1/admin/overview ONLY when viewing the Admin section as an owner/admin role.
   const currentUserRole = workspace?.user.role;
   useEffect(() => {
@@ -423,6 +834,512 @@ export default function TowerWorkspace() {
       await refreshAdminOverview();
     }
   }, [currentUserRole, refreshAdminOverview, refreshWorkspace]);
+
+  const resolvedMailboxId = useMemo(
+    () => activeMailboxId || liveMailboxes[0]?.id || "mb_primary",
+    [activeMailboxId, liveMailboxes],
+  );
+
+  // Hydrate user mail preferences (conversationViewEnabled, keyboardShortcutsEnabled) from GET /api/v1/mail/settings
+  useEffect(() => {
+    if (!workspace) return;
+    if (section === "mail" || section === "settings") {
+      void refreshMailSettings(resolvedMailboxId);
+    }
+  }, [workspace, resolvedMailboxId, section, refreshMailSettings]);
+
+  // Hydrate live folder cursor pagination once live mailboxes are detected
+  useEffect(() => {
+    if (liveMailboxes.length === 0) return;
+    void refreshMailSlice(resolvedMailboxId, activeFolderRef.current);
+  }, [liveMailboxes.length, resolvedMailboxId, refreshMailSlice]);
+
+  const resetComposeState = useCallback(() => {
+    setComposeFrom("");
+    setComposeTo("");
+    setComposeCc("");
+    setComposeBcc("");
+    setComposeShowCcBcc(false);
+    setComposeSubject("");
+    setComposeBody("");
+    setComposeHtml("");
+    setComposeInReplyTo(undefined);
+    setComposeReferences([]);
+    setComposeDraftId(undefined);
+    setComposeDraftRevision(0);
+    setComposeDraftStatus("idle");
+    setComposeDraftConflictRev(null);
+    setComposeDirty(false);
+    setComposeAttachments([]);
+    setComposeScheduleOpen(false);
+    setComposeScheduledAt("");
+    setComposeSelectedTemplateId("");
+    signatureAppliedForSessionRef.current = false;
+  }, []);
+
+  const openCompose = useCallback(
+    (prefill?: ComposePrefill) => {
+      resetComposeState();
+      if (prefill?.fromAddress) setComposeFrom(prefill.fromAddress);
+      if (prefill?.to) setComposeTo(prefill.to);
+      if (prefill?.cc) {
+        setComposeCc(prefill.cc);
+        setComposeShowCcBcc(true);
+      }
+      if (prefill?.bcc) {
+        setComposeBcc(prefill.bcc);
+        setComposeShowCcBcc(true);
+      }
+      if (prefill?.subject) setComposeSubject(prefill.subject);
+      if (prefill?.text) setComposeBody(prefill.text);
+      if (prefill?.html) setComposeHtml(prefill.html);
+      if (prefill?.inReplyTo) setComposeInReplyTo(prefill.inReplyTo);
+      if (prefill?.references) setComposeReferences(prefill.references);
+      if (prefill?.draftId) {
+        setComposeDraftId(prefill.draftId);
+        setComposeDraftRevision(prefill.draftVersion ?? 1);
+        setComposeDraftStatus("saved");
+        signatureAppliedForSessionRef.current = true;
+      }
+      if (prefill?.attachmentIds && prefill.attachmentIds.length > 0) {
+        setComposeAttachments(
+          prefill.attachmentIds.map((id) => ({
+            clientId: `draft-att-${id}`,
+            id,
+            filename: `Attachment ${id.slice(-6)}`,
+            sizeBytes: 0,
+            mimeType: "application/octet-stream",
+            status: "ready",
+          })),
+        );
+      }
+      if (prefill?.scheduledAt) {
+        const dt = new Date(prefill.scheduledAt);
+        if (!Number.isNaN(dt.getTime())) {
+          const localIso = new Date(dt.getTime() - dt.getTimezoneOffset() * 60_000)
+            .toISOString()
+            .slice(0, 16);
+          setComposeScheduledAt(localIso);
+          setComposeScheduleOpen(true);
+        }
+      }
+      setComposeOpen(true);
+      setComposeMinimized(false);
+    },
+    [resetComposeState],
+  );
+
+  // Hydrate composer metadata (Send-As, Contacts + Directory autocomplete, Templates, Signature)
+  useEffect(() => {
+    if (!composeOpen) return;
+    const controller = new AbortController();
+
+    // 1. Send-As addresses
+    void fetch(`/api/v1/mail/mailboxes/${encodeURIComponent(resolvedMailboxId)}/send-as`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as {
+          addresses?: string[];
+          sendAsAddresses?: string[];
+        };
+        const list = data.addresses ?? data.sendAsAddresses ?? [];
+        if (list.length > 0) {
+          setComposeSendAsOptions(list);
+          setComposeFrom((curr) => curr || list[0] || "");
+        }
+      })
+      .catch(() => {});
+
+    // 2. Recipient autocomplete (CardDAV books/cards + Personal contacts + Org directory + Distribution lists)
+    void Promise.all([
+      fetch("/api/v1/contacts/books", { signal: controller.signal })
+        .then(async (r) => {
+          if (!r.ok) return [];
+          const data = (await r.json()) as { books?: Array<{ id: string }> };
+          const books = Array.isArray(data.books) ? data.books.slice(0, 6) : [];
+          const cardLists = await Promise.all(
+            books.map((book) =>
+              fetch(`/api/v1/contacts/books/${encodeURIComponent(book.id)}/cards`, {
+                signal: controller.signal,
+              })
+                .then((cr) => (cr.ok ? cr.json() : { cards: [] }))
+                .catch(() => ({ cards: [] })),
+            ),
+          );
+          return cardLists.flatMap((cl) => {
+            const cards = (
+              cl as {
+                cards?: Array<{ fullName?: string; email?: string; emails?: string[] }>;
+              }
+            ).cards;
+            return Array.isArray(cards) ? cards : [];
+          });
+        })
+        .catch(() => []),
+      fetch("/api/v1/contacts/personal", { signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : { contacts: [] }))
+        .catch(() => ({ contacts: [] })),
+      fetch("/api/v1/directory", { signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : { users: [] }))
+        .catch(() => ({ users: [] })),
+      fetch("/api/v1/mail/distribution-lists", { signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : { distributionLists: [] }))
+        .catch(() => ({ distributionLists: [] })),
+    ]).then(([carddavCards, contactsData, dirData, distListData]) => {
+      if (controller.signal.aborted) return;
+      const byEmail = new Map<string, RecipientSuggestion>();
+
+      for (const card of carddavCards) {
+        const emails =
+          Array.isArray(card.emails) && card.emails.length > 0
+            ? card.emails
+            : card.email
+              ? [card.email]
+              : [];
+        for (const rawEmail of emails) {
+          const trimmed = rawEmail.trim();
+          if (trimmed && !byEmail.has(trimmed.toLowerCase())) {
+            byEmail.set(trimmed.toLowerCase(), {
+              email: trimmed,
+              displayName: card.fullName?.trim() || trimmed,
+              source: "contact",
+            });
+          }
+        }
+      }
+
+      const contacts = (
+        contactsData as { contacts?: Array<{ email: string; displayName?: string }> }
+      ).contacts;
+      if (Array.isArray(contacts)) {
+        for (const c of contacts) {
+          if (c.email && !byEmail.has(c.email.toLowerCase())) {
+            byEmail.set(c.email.toLowerCase(), {
+              email: c.email,
+              displayName: c.displayName || c.email,
+              source: "contact",
+            });
+          }
+        }
+      }
+
+      const users = (dirData as { users?: Array<{ email: string; displayName?: string }> }).users;
+      if (Array.isArray(users)) {
+        for (const u of users) {
+          if (u.email && !byEmail.has(u.email.toLowerCase())) {
+            byEmail.set(u.email.toLowerCase(), {
+              email: u.email,
+              displayName: u.displayName || u.email,
+              source: "directory",
+            });
+          }
+        }
+      }
+
+      const distLists = (
+        distListData as {
+          distributionLists?: Array<{ address?: string; displayName?: string }>;
+        }
+      ).distributionLists;
+      if (Array.isArray(distLists)) {
+        for (const list of distLists) {
+          if (list.address) {
+            byEmail.set(list.address.toLowerCase(), {
+              email: list.address,
+              displayName: list.displayName || list.address,
+              source: "list",
+            });
+          }
+        }
+      }
+
+      setRecipientSuggestions(Array.from(byEmail.values()));
+    });
+
+    // 3. Saved Templates
+    void fetch(`/api/v1/mail/templates?mailboxId=${encodeURIComponent(resolvedMailboxId)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as { templates?: EmailTemplateView[] };
+        if (Array.isArray(data.templates)) {
+          setComposeTemplates(data.templates);
+        }
+      })
+      .catch(() => {});
+
+    // 4. Mailbox Signature auto-append (once per fresh compose session)
+    if (!signatureAppliedForSessionRef.current) {
+      void fetch(`/api/v1/mail/settings?mailboxId=${encodeURIComponent(resolvedMailboxId)}`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok || controller.signal.aborted || signatureAppliedForSessionRef.current) return;
+          const data = (await res.json()) as {
+            settings?: {
+              signatureEnabled?: boolean;
+              signatureText?: string;
+              signatureHtml?: string;
+            };
+          };
+          const sigEnabled = data.settings?.signatureEnabled ?? false;
+          const sigText = (data.settings?.signatureText ?? "").trim();
+          const sigHtml = (data.settings?.signatureHtml ?? "").trim();
+          if (!sigEnabled || (!sigText && !sigHtml)) return;
+
+          signatureAppliedForSessionRef.current = true;
+          setComposeBody((prev) => {
+            if (prev.includes(sigText) && sigText.length > 0) return prev;
+            const sep = prev.trim().length > 0 ? "\n\n--\n" : "\n\n--\n";
+            return `${prev}${sep}${sigText}`;
+          });
+          setComposeHtml((prev) => {
+            const sigBlock = sigHtml
+              ? `<p><br></p><p>--</p>${sigHtml}`
+              : `<p><br></p><p>--<br>${escapeHtmlText(sigText).replaceAll("\n", "<br>")}</p>`;
+            if (prev.includes(sigText) && sigText.length > 0) return prev;
+            return prev ? `${prev}${sigBlock}` : sigBlock;
+          });
+        })
+        .catch(() => {});
+    }
+
+    return () => controller.abort();
+  }, [composeOpen, resolvedMailboxId]);
+
+  // Debounced 2s Draft Autosave with optimistic concurrency (HTTP 409 conflict banner)
+  const saveDraftNow = useCallback(
+    async (overrideExpectedRevision?: number) => {
+      if (!composeOpen || composeSending) return;
+      const readyAttachmentIds = composeAttachments
+        .filter((a) => a.status === "ready" && a.id)
+        .map((a) => a.id as string);
+      const hasContent =
+        composeTo.trim().length > 0 ||
+        composeCc.trim().length > 0 ||
+        composeBcc.trim().length > 0 ||
+        composeSubject.trim().length > 0 ||
+        composeBody.trim().length > 0 ||
+        readyAttachmentIds.length > 0;
+      if (!hasContent) return;
+
+      setComposeDraftStatus("saving");
+      try {
+        const res = await fetch("/api/v1/mail/drafts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mailboxId: resolvedMailboxId,
+            ...(composeDraftId ? { draftId: composeDraftId } : {}),
+            expectedRevision: overrideExpectedRevision ?? composeDraftRevision,
+            ...(composeFrom ? { fromAddress: composeFrom } : {}),
+            to: parseValidEmailList(composeTo),
+            cc: parseValidEmailList(composeCc),
+            bcc: parseValidEmailList(composeBcc),
+            subject: composeSubject,
+            text: composeBody,
+            ...(composeHtml ? { html: composeHtml } : {}),
+            ...(composeInReplyTo ? { inReplyTo: composeInReplyTo } : {}),
+            references: composeReferences,
+            attachmentIds: readyAttachmentIds,
+            ...(composeScheduledAt
+              ? { scheduledAt: new Date(composeScheduledAt).toISOString() }
+              : {}),
+          }),
+        });
+
+        if (res.status === 409) {
+          const conflict = (await res.json().catch(() => null)) as {
+            currentRevision?: number;
+          } | null;
+          setComposeDraftConflictRev(conflict?.currentRevision ?? composeDraftRevision + 1);
+          setComposeDraftStatus("conflict");
+          setComposeDirty(false);
+          return;
+        }
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            draft?: { id: string; version?: number; revision?: number };
+          };
+          if (data.draft) {
+            setComposeDraftId(data.draft.id);
+            setComposeDraftRevision(
+              data.draft.version ?? data.draft.revision ?? composeDraftRevision + 1,
+            );
+          }
+          setComposeDraftConflictRev(null);
+          setComposeDraftStatus("saved");
+          setComposeDirty(false);
+        } else {
+          setComposeDraftStatus("error");
+        }
+      } catch {
+        setComposeDraftStatus("error");
+      }
+    },
+    [
+      composeOpen,
+      composeSending,
+      composeAttachments,
+      composeTo,
+      composeCc,
+      composeBcc,
+      composeSubject,
+      composeBody,
+      composeHtml,
+      composeFrom,
+      composeInReplyTo,
+      composeReferences,
+      composeDraftId,
+      composeDraftRevision,
+      composeScheduledAt,
+      resolvedMailboxId,
+    ],
+  );
+
+  useEffect(() => {
+    if (!composeOpen || !composeDirty || composeSending || composeDraftStatus === "conflict") {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void saveDraftNow();
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [composeOpen, composeDirty, composeSending, composeDraftStatus, saveDraftNow]);
+
+  async function handleReloadLatestDraft() {
+    if (!composeDraftId) return;
+    try {
+      const res = await fetch(
+        `/api/v1/mail/drafts/${encodeURIComponent(composeDraftId)}?mailboxId=${encodeURIComponent(resolvedMailboxId)}`,
+      );
+      if (!res.ok) {
+        notify("Could not reload latest draft.", "error");
+        return;
+      }
+      const data = (await res.json()) as {
+        draft?: {
+          id: string;
+          version?: number;
+          revision?: number;
+          fromAddress?: string;
+          to?: string[];
+          cc?: string[];
+          bcc?: string[];
+          subject?: string;
+          textBody?: string;
+          text?: string;
+          htmlBody?: string | null;
+          html?: string;
+        };
+      };
+      if (!data.draft) return;
+      setComposeFrom(data.draft.fromAddress ?? composeFrom);
+      setComposeTo((data.draft.to ?? []).join(", "));
+      setComposeCc((data.draft.cc ?? []).join(", "));
+      setComposeBcc((data.draft.bcc ?? []).join(", "));
+      setComposeSubject(data.draft.subject ?? "");
+      setComposeBody(data.draft.textBody ?? data.draft.text ?? "");
+      setComposeHtml(data.draft.htmlBody ?? data.draft.html ?? "");
+      setComposeDraftRevision(data.draft.version ?? data.draft.revision ?? composeDraftRevision);
+      setComposeDraftConflictRev(null);
+      setComposeDraftStatus("saved");
+      setComposeDirty(false);
+      notify("Reloaded latest draft revision.", "info");
+    } catch {
+      notify("Could not reload latest draft.", "error");
+    }
+  }
+
+  async function handleAttachFiles(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (files.length === 0) return;
+
+    for (const file of files) {
+      const clientId = `att-${crypto.randomUUID()}`;
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        notify(`"${file.name}" exceeds the 10 MiB attachment limit.`, "error");
+        continue;
+      }
+
+      setComposeAttachments((prev) => [
+        ...prev,
+        {
+          clientId,
+          filename: file.name,
+          sizeBytes: file.size,
+          mimeType: file.type || "application/octet-stream",
+          status: "uploading",
+        },
+      ]);
+
+      try {
+        const contentBase64 = await fileToBase64(file);
+        const res = await fetch("/api/v1/mail/attachments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mailboxId: resolvedMailboxId,
+            ...(composeDraftId ? { draftId: composeDraftId } : {}),
+            filename: file.name,
+            mimeType: file.type || "application/octet-stream",
+            contentBase64,
+          }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(err?.error ?? "Upload failed");
+        }
+        const uploaded = (await res.json()) as { id: string; sizeBytes?: number };
+        setComposeAttachments((prev) =>
+          prev.map((item) =>
+            item.clientId === clientId
+              ? {
+                  ...item,
+                  id: uploaded.id,
+                  sizeBytes: uploaded.sizeBytes ?? item.sizeBytes,
+                  status: "ready",
+                }
+              : item,
+          ),
+        );
+        setComposeDirty(true);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Upload failed";
+        setComposeAttachments((prev) =>
+          prev.map((item) =>
+            item.clientId === clientId ? { ...item, status: "error", error: message } : item,
+          ),
+        );
+        notify(`Failed to attach "${file.name}": ${message}`, "error");
+      }
+    }
+  }
+
+  function handleInsertTemplate(templateId: string) {
+    setComposeSelectedTemplateId(templateId);
+    const tpl = composeTemplates.find((t) => t.id === templateId);
+    if (!tpl) return;
+    if (!composeSubject.trim() && tpl.subject) {
+      setComposeSubject(tpl.subject);
+    }
+    const nextText = composeBody.trim() ? `${tpl.textBody}\n\n${composeBody}` : tpl.textBody;
+    const tplHtml =
+      tpl.htmlBody && tpl.htmlBody.trim().length > 0
+        ? tpl.htmlBody
+        : `<p>${escapeHtmlText(tpl.textBody).replaceAll("\n", "<br>")}</p>`;
+    const nextHtml = composeHtml.trim() ? `${tplHtml}${composeHtml}` : tplHtml;
+    setComposeBody(nextText);
+    setComposeHtml(nextHtml);
+    setComposeDirty(true);
+    setComposeSelectedTemplateId("");
+    notify(`Inserted template "${tpl.name}".`, "info");
+  }
 
   // Global keyboard shortcuts (Cmd/Ctrl+K, C for compose, Esc to close modals)
   useEffect(() => {
@@ -444,15 +1361,38 @@ export default function TowerWorkspace() {
         setCmdOpen(false);
         return;
       }
-      if (!inInput && e.key.toLowerCase() === "c") {
+      if (
+        mailPrefs.keyboardShortcutsEnabled &&
+        !inInput &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c"
+      ) {
         e.preventDefault();
-        setComposeOpen(true);
-        setComposeMinimized(false);
+        openCompose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [openCompose, mailPrefs.keyboardShortcutsEnabled]);
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await fetch("/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "include",
+      });
+    } catch {
+      // Redirect to login even if logout request fails
+    } finally {
+      if (typeof window !== "undefined") {
+        window.location.assign("/login");
+      }
+    }
+  }
 
   function toggleTheme() {
     const next = !dark;
@@ -465,28 +1405,115 @@ export default function TowerWorkspace() {
 
   async function handleEnablePush() {
     if (!("Notification" in window) || !("serviceWorker" in navigator)) {
-      notify("Web Push is not supported in this browser.");
+      notify(
+        "Web Push is not supported in this browser — using in-app notifications fallback.",
+        "warning",
+      );
       return;
     }
-    if (!workspace?.push.configured || !workspace.push.vapidPublicKey) {
-      notify("PWA Push ready — run pnpm setup:client to generate VAPID keys for this deployment.");
+
+    let vapidPublicKey = workspace?.push.vapidPublicKey ?? null;
+    let pushConfigured = Boolean(workspace?.push.configured && vapidPublicKey);
+
+    try {
+      const keyRes = await fetch("/api/v1/push/vapid-public-key");
+      if (keyRes.ok) {
+        const keyData = (await keyRes.json()) as {
+          configured?: boolean;
+          publicKey?: string | null;
+        };
+        pushConfigured = Boolean(keyData.configured && keyData.publicKey);
+        vapidPublicKey = keyData.publicKey ?? vapidPublicKey;
+      }
+    } catch {
+      // Fall back to workspace payload push state
+    }
+
+    if (!pushConfigured || !vapidPublicKey) {
+      notify(
+        "VAPID push keys not configured in this environment — in-app notifications remain active.",
+        "warning",
+      );
       return;
     }
+
     const perm = await Notification.requestPermission();
     if (perm !== "granted") {
-      notify("Notification permission was not granted.");
+      notify("Notification permission was not granted.", "warning");
       return;
     }
-    setPushSubscribed(true);
-    notify("PWA Push notifications enabled for this device.");
+
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      if (!reg?.pushManager) {
+        notify(
+          "PushManager unavailable in this browser context — using in-app notifications fallback.",
+          "warning",
+        );
+        return;
+      }
+
+      let subscription = await reg.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+        });
+      }
+
+      const json = subscription.toJSON();
+      const p256dh = json.keys?.p256dh;
+      const auth = json.keys?.auth;
+      if (!subscription.endpoint || !p256dh || !auth) {
+        notify(
+          "Browser returned an incomplete push subscription — using in-app notifications.",
+          "warning",
+        );
+        return;
+      }
+
+      const subRes = await fetch("/api/v1/push/subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          endpoint: subscription.endpoint,
+          keys: { p256dh, auth },
+        }),
+      });
+      if (!subRes.ok) {
+        const err = (await subRes.json().catch(() => null)) as { error?: string } | null;
+        notify(err?.error ?? "Failed to register push subscription with server.", "error");
+        return;
+      }
+      const subData = (await subRes.json().catch(() => null)) as { count?: number } | null;
+      setPushSubscribed(true);
+      if (typeof subData?.count === "number") {
+        const nextCount = subData.count;
+        setWorkspace((prev) =>
+          prev ? { ...prev, push: { ...prev.push, subscriptionCount: nextCount } } : prev,
+        );
+      }
+      notify("Web Push notifications enabled for this device.", "success");
+    } catch {
+      notify(
+        "Could not subscribe to browser PushManager (HTTPS required in production) — using in-app notifications fallback.",
+        "warning",
+      );
+    }
   }
 
   async function handleUpdateMessage(id: string, patch: Record<string, unknown>) {
-    const res = await fetch(`/api/v1/mail/messages/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
+    const params = new URLSearchParams();
+    if (resolvedMailboxId) params.set("mailboxId", resolvedMailboxId);
+    const qs = params.toString();
+    const res = await fetch(
+      `/api/v1/mail/messages/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      },
+    );
     if (res.ok) {
       await refreshMailSlice();
     }
@@ -494,9 +1521,24 @@ export default function TowerWorkspace() {
 
   async function handleSendMail(e: React.SyntheticEvent) {
     e.preventDefault();
-    if (!composeTo.trim() || !composeSubject.trim() || composeSending) return;
+    const toList = parseEmailList(composeTo);
+    if (toList.length === 0 || !composeSubject.trim() || composeSending) return;
+    if (composeAttachments.some((a) => a.status === "uploading")) {
+      notify("Wait for attachments to finish uploading before sending.", "warning");
+      return;
+    }
+
     setComposeSending(true);
     try {
+      const ccList = parseEmailList(composeCc);
+      const bccList = parseEmailList(composeBcc);
+      const readyAttachmentIds = composeAttachments
+        .filter((a) => a.status === "ready" && a.id)
+        .map((a) => a.id as string);
+      const scheduledIso = composeScheduledAt
+        ? new Date(composeScheduledAt).toISOString()
+        : undefined;
+
       const res = await fetch("/api/v1/mail/messages/send", {
         method: "POST",
         headers: {
@@ -504,25 +1546,84 @@ export default function TowerWorkspace() {
           "Idempotency-Key": `compose-${crypto.randomUUID()}`,
         },
         body: JSON.stringify({
-          mailboxId: "mb_primary",
-          to: composeTo
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean),
+          mailboxId: resolvedMailboxId,
+          ...(composeFrom ? { fromAddress: composeFrom } : {}),
+          to: toList,
+          cc: ccList,
+          bcc: bccList,
           subject: composeSubject.trim(),
           text: composeBody,
+          ...(composeHtml.trim().length > 0 ? { html: composeHtml } : {}),
+          ...(composeInReplyTo ? { inReplyTo: composeInReplyTo } : {}),
+          references: composeReferences,
+          attachmentIds: readyAttachmentIds,
+          ...(composeDraftId ? { draftId: composeDraftId } : {}),
+          ...(scheduledIso ? { scheduledAt: scheduledIso } : {}),
         }),
       });
       if (res.ok) {
+        const sendResult = (await res.json().catch(() => null)) as {
+          status?: string;
+          deliveryState?: string;
+          held?: boolean;
+          reviewId?: string;
+          dlpReviewId?: string;
+          reason?: string;
+          sendJobId?: string;
+          messageId?: string;
+          scheduledAt?: string | null;
+          queued?: boolean;
+        } | null;
+
+        const submittedSubject = composeSubject.trim();
         setComposeOpen(false);
         setComposeMinimized(false);
-        setComposeTo("");
-        setComposeSubject("");
-        setComposeBody("");
+        resetComposeState();
         await refreshMailSlice();
-        notify("Message queued & sent with idempotency protection.");
+        void refreshMailboxes();
+
+        const isDlpHeld =
+          res.status === 202 ||
+          sendResult?.status === "awaiting_dlp" ||
+          sendResult?.deliveryState === "pending_review" ||
+          Boolean(sendResult?.held) ||
+          Boolean(sendResult?.reviewId) ||
+          Boolean(sendResult?.dlpReviewId);
+
+        if (isDlpHeld) {
+          const reviewId = sendResult?.reviewId ?? sendResult?.dlpReviewId;
+          setDlpHoldBanner({
+            subject: submittedSubject,
+            ...(sendResult?.reason ? { reason: sendResult.reason } : {}),
+            ...(reviewId ? { reviewId } : {}),
+          });
+          notify("Message held for DLP compliance review — not yet sent", "info");
+        } else {
+          setDlpHoldBanner(null);
+          if (sendResult?.sendJobId) {
+            const jobScheduledAt = sendResult.scheduledAt ?? scheduledIso ?? null;
+            setPendingSendJobs((prev) => [
+              {
+                jobId: sendResult.sendJobId as string,
+                ...(sendResult.messageId ? { messageId: sendResult.messageId } : {}),
+                subject: submittedSubject,
+                to: toList,
+                scheduledAt: jobScheduledAt,
+                status: jobScheduledAt ? "scheduled" : "pending",
+              },
+              ...prev.filter((j) => j.jobId !== sendResult.sendJobId),
+            ]);
+          }
+          notify(
+            scheduledIso
+              ? "Message scheduled with idempotency protection."
+              : "Message queued & sent with idempotency protection.",
+            "success",
+          );
+        }
       } else {
-        notify("Failed to send message — verify recipient email address.");
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        notify(err?.error ?? "Failed to send message — verify recipient email address.", "error");
       }
     } finally {
       setComposeSending(false);
@@ -623,6 +1724,7 @@ export default function TowerWorkspace() {
   }> = [
     { id: "mail", label: "Mail", icon: Mail, badge: unreadMail, group: "main" },
     { id: "chat", label: "Messages", icon: MessageSquare, badge: unreadChat, group: "main" },
+    { id: "contacts", label: "Contacts", icon: Users, group: "main" },
     { id: "agents", label: "Agents", icon: Bot, group: "main" },
     { id: "calendar", label: "Calendar", icon: Calendar, group: "main" },
     { id: "meetings", label: "Meetings", icon: Video, group: "main" },
@@ -633,22 +1735,71 @@ export default function TowerWorkspace() {
 
   const activeCall = workspace?.meetings.find((m) => m.id === activeCallId) ?? null;
 
-  const userMailboxes: MailboxOption[] = workspace
-    ? [
-        {
-          id: "mb_primary",
-          address: workspace.user.email,
-          displayName: `${workspace.user.displayName} (Personal)`,
-          kind: "personal",
-        },
-        {
-          id: "mb_ops",
-          address: `ops@${workspace.primaryDomain}`,
-          displayName: "Operations (Shared)",
-          kind: "shared",
-        },
-      ]
-    : [];
+  const activeMailbox = useMemo(
+    () => liveMailboxes.find((m) => m.id === resolvedMailboxId) ?? liveMailboxes[0] ?? null,
+    [liveMailboxes, resolvedMailboxId],
+  );
+
+  const userMailboxes: MailboxOption[] = useMemo(() => {
+    if (liveMailboxes.length > 0) {
+      return liveMailboxes.map((m) => ({
+        id: m.id,
+        address: m.primaryAddress,
+        displayName: `${m.displayName} (${m.kind === "shared" ? "Shared" : "Personal"})`,
+        kind: m.kind,
+      }));
+    }
+    if (!workspace) return [];
+    return [
+      {
+        id: "mb_primary",
+        address: workspace.user.email,
+        displayName: `${workspace.user.displayName} (Personal)`,
+        kind: "personal",
+      },
+    ];
+  }, [liveMailboxes, workspace]);
+
+  const contactsMailboxes = useMemo(
+    () =>
+      userMailboxes.map((m) => ({
+        id: m.id,
+        primaryAddress: m.address,
+        displayName: m.displayName,
+      })),
+    [userMailboxes],
+  );
+
+  const filteredRecipientSuggestions = useMemo(() => {
+    if (!activeRecipientField) return [];
+    const currentVal =
+      activeRecipientField === "to"
+        ? composeTo
+        : activeRecipientField === "cc"
+          ? composeCc
+          : composeBcc;
+    const token = getActiveRecipientToken(currentVal);
+    if (!token) return [];
+    return recipientSuggestions
+      .filter(
+        (s) => s.email.toLowerCase().includes(token) || s.displayName.toLowerCase().includes(token),
+      )
+      .slice(0, 8);
+  }, [activeRecipientField, composeTo, composeCc, composeBcc, recipientSuggestions]);
+
+  const displayAppName = branding?.appName || workspace?.appName || "Cockpit Tower";
+  const displayPrimaryDomain =
+    branding?.primaryDomain || workspace?.primaryDomain || "flycockpit.app";
+  const headerLogoSrc =
+    branding?.hasCustomLogo && branding.logoUrl && !logoLoadFailed
+      ? branding.logoUrl
+      : "/logos/tower.webp";
+
+  const rawQuotaPct =
+    activeMailbox?.quotaBytes && activeMailbox.quotaBytes > 0
+      ? (activeMailbox.usedBytes / activeMailbox.quotaBytes) * 100
+      : null;
+  const quotaPct = rawQuotaPct !== null ? Math.round(rawQuotaPct) : null;
 
   return (
     /* FlyCockpit Single-Scroller Shell Contract: h-svh grid with rows auto 1fr auto */
@@ -660,15 +1811,16 @@ export default function TowerWorkspace() {
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <img
-            src="/logos/tower.webp"
-            alt="Cockpit Tower"
+            src={headerLogoSrc}
+            alt={displayAppName}
             width={32}
             height={32}
-            className="size-8 shrink-0 object-contain"
+            onError={() => setLogoLoadFailed(true)}
+            className="size-8 shrink-0 rounded-md object-contain"
           />
           <div className="min-w-0">
             <span className="flex items-center gap-1.5 truncate text-sm font-semibold tracking-tight text-foreground">
-              <span className="truncate">{workspace?.appName ?? "Cockpit Tower"}</span>
+              <span className="truncate">{displayAppName}</span>
               {realtimeStatus === "connected" ? (
                 <span
                   title="Realtime stream connected"
@@ -683,7 +1835,7 @@ export default function TowerWorkspace() {
               ) : null}
             </span>
             <span className="hidden truncate text-[11px] text-muted-foreground sm:block">
-              {workspace?.primaryDomain ?? "flycockpit.app"} · FlyCockpit Suite
+              {displayPrimaryDomain} · FlyCockpit Suite
             </span>
           </div>
         </div>
@@ -718,7 +1870,7 @@ export default function TowerWorkspace() {
             size="icon-touch"
             aria-label={pushSubscribed ? "PWA Push enabled" : "Enable PWA Push notifications"}
             title="PWA Push notifications"
-            onClick={handleEnablePush}
+            onClick={() => void handleEnablePush()}
           >
             {pushSubscribed ? (
               <BellRing className="size-4 text-primary" aria-hidden="true" />
@@ -757,15 +1909,17 @@ export default function TowerWorkspace() {
               {workspace?.user.displayName ?? "Chris Kapic"}
             </span>
           </button>
-          <a
-            href="/login"
-            aria-label="Switch account or sign in"
-            title="Switch account / Sign in"
-            className="hidden min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring lg:inline-flex"
+          <button
+            type="button"
+            disabled={signingOut}
+            onClick={() => void handleSignOut()}
+            aria-label="Sign out"
+            title="Sign out"
+            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <LogIn className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>Sign in</span>
-          </a>
+            <LogOut className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">{signingOut ? "Signing out…" : "Sign Out"}</span>
+          </button>
         </div>
       </header>
 
@@ -798,6 +1952,52 @@ export default function TowerWorkspace() {
                 <PanelLeft className="size-4" aria-hidden="true" />
               </Button>
             </div>
+
+            {/* Live Mailbox Switcher & Storage Quota Badge */}
+            {!sidebarCollapsed && liveMailboxes.length > 0 && (
+              <div className="mx-2 mb-2 space-y-1.5 rounded-lg border border-sidebar-border bg-card/70 p-2">
+                {liveMailboxes.length > 1 ? (
+                  <select
+                    aria-label="Active mailbox"
+                    value={resolvedMailboxId}
+                    onChange={(e) => handleSelectMailbox(e.target.value)}
+                    className="min-h-9 w-full rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground"
+                  >
+                    {liveMailboxes.map((mbx) => (
+                      <option key={mbx.id} value={mbx.id}>
+                        {mbx.primaryAddress} ({mbx.kind})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="truncate px-1 text-xs font-medium text-foreground">
+                    {activeMailbox?.primaryAddress}
+                  </p>
+                )}
+                {activeMailbox && (
+                  <div className="flex items-center justify-between gap-1.5 px-1 text-[11px] text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 truncate">
+                      <HardDrive className="size-3 shrink-0" aria-hidden="true" />
+                      <span>
+                        {formatStorageBytes(activeMailbox.usedBytes)}
+                        {activeMailbox.quotaBytes
+                          ? ` / ${formatStorageBytes(activeMailbox.quotaBytes)}`
+                          : ""}
+                      </span>
+                    </span>
+                    {quotaPct !== null && (
+                      <Badge
+                        tone={
+                          quotaPct >= 90 ? "destructive" : quotaPct >= 75 ? "warning" : "neutral"
+                        }
+                      >
+                        {quotaPct}%
+                      </Badge>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <nav className="flex flex-1 flex-col gap-1 px-2 pb-4" aria-label="Workspace sections">
               {(["main", "footer"] as const).map((group) => (
@@ -884,6 +2084,70 @@ export default function TowerWorkspace() {
                 </div>
               )}
 
+              {/* 90% Warning / 100% Error Storage Quota Banner */}
+              {activeMailbox?.quotaBytes && rawQuotaPct !== null && rawQuotaPct >= 90 && (
+                <div
+                  role="alert"
+                  className={cn(
+                    "mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
+                    rawQuotaPct >= 100
+                      ? "border-destructive/40 bg-destructive/10 text-destructive"
+                      : "border-state-warning/40 bg-state-warning-bg text-foreground",
+                  )}
+                >
+                  <span className="flex items-center gap-2 font-medium">
+                    <AlertTriangle
+                      className={cn(
+                        "size-4 shrink-0",
+                        rawQuotaPct >= 100 ? "text-destructive" : "text-state-warning",
+                      )}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {rawQuotaPct >= 100
+                        ? `Mailbox storage quota reached (${formatStorageBytes(activeMailbox.usedBytes)} / ${formatStorageBytes(activeMailbox.quotaBytes)} — ${Math.round(rawQuotaPct)}%). Sending and receiving new mail may be restricted until space is freed.`
+                        : `Mailbox storage is almost full (${formatStorageBytes(activeMailbox.usedBytes)} / ${formatStorageBytes(activeMailbox.quotaBytes)} — ${Math.round(rawQuotaPct)}%). Archive or purge old messages to avoid mail disruption.`}
+                    </span>
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSection("mail");
+                      handleSelectFolder("trashed");
+                    }}
+                  >
+                    Open Trash
+                  </Button>
+                </div>
+              )}
+
+              {/* Honest 202 awaiting_dlp Compliance Review Banner */}
+              {dlpHoldBanner && (
+                <div
+                  role="status"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-4 py-2.5 text-xs text-foreground"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Info className="size-4 shrink-0 text-state-info" aria-hidden="true" />
+                    <span className="break-words">
+                      <strong>Message held for DLP compliance review — not yet sent.</strong>
+                      {dlpHoldBanner.subject ? ` ("${dlpHoldBanner.subject}")` : ""}
+                      {dlpHoldBanner.reason ? ` ${dlpHoldBanner.reason}` : ""}
+                      {dlpHoldBanner.reviewId ? ` · Review ID: ${dlpHoldBanner.reviewId}` : ""}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss DLP review notice"
+                    onClick={() => setDlpHoldBanner(null)}
+                    className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <X className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               {!workspace ? (
                 <div className="flex flex-1 items-center justify-center py-20 text-sm text-muted-foreground">
                   Loading Cockpit Tower workspace…
@@ -894,15 +2158,23 @@ export default function TowerWorkspace() {
                     folders={workspace.mail.folders}
                     messages={workspace.mail.messages}
                     activeFolder={activeFolder}
-                    onSelectFolder={setActiveFolder}
-                    onOpenCompose={(prefill) => {
-                      if (prefill?.to) setComposeTo(prefill.to);
-                      if (prefill?.subject) setComposeSubject(prefill.subject);
-                      setComposeOpen(true);
-                      setComposeMinimized(false);
-                    }}
+                    activeMailboxId={resolvedMailboxId}
+                    onSelectFolder={handleSelectFolder}
+                    onOpenCompose={openCompose}
                     onUpdateMessage={handleUpdateMessage}
+                    onRefreshMail={() => refreshMailSlice()}
                     onNotify={notify}
+                    dark={dark}
+                    conversationViewEnabled={mailPrefs.conversationViewEnabled}
+                    keyboardShortcutsEnabled={mailPrefs.keyboardShortcutsEnabled}
+                    onToggleConversationView={handleToggleConversationView}
+                    hasMore={Boolean(mailNextCursor)}
+                    loadingMore={mailLoadingMore}
+                    onLoadMore={handleLoadMoreMail}
+                    pendingSendJobs={pendingSendJobs}
+                    onSendJobCancelled={(jobId) => {
+                      setPendingSendJobs((prev) => prev.filter((j) => j.jobId !== jobId));
+                    }}
                   />
                 </div>
               ) : (
@@ -932,6 +2204,11 @@ export default function TowerWorkspace() {
                         onNotify={notify}
                       />
                     </div>
+                  ) : section === "contacts" ? (
+                    <ContactsView
+                      mailboxes={contactsMailboxes}
+                      onComposeTo={(email) => openCompose({ to: email })}
+                    />
                   ) : section === "agents" ? (
                     <AgentsView
                       agents={workspace.agents}
@@ -1000,7 +2277,7 @@ export default function TowerWorkspace() {
           [
             { id: "mail", label: "Mail", icon: Mail },
             { id: "chat", label: "Chat", icon: MessageSquare },
-            { id: "agents", label: "Agents", icon: Bot },
+            { id: "contacts", label: "Contacts", icon: Users },
             { id: "meetings", label: "Calls", icon: Video },
             { id: "apps", label: "Apps", icon: Grid },
           ] as const
@@ -1025,23 +2302,36 @@ export default function TowerWorkspace() {
         })}
       </nav>
 
-      {/* Dockable Floating Mail Composer */}
+      {/* Upgraded Dockable Floating TipTap Mail Composer */}
       {composeOpen && (
         <div
           role="dialog"
           aria-label="Compose email"
           className={cn(
-            "fixed end-4 bottom-20 z-40 w-[min(28rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-border bg-card shadow-xl md:bottom-4",
+            "fixed end-4 bottom-20 z-40 flex max-h-[calc(100svh-6rem)] w-[min(36rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl md:bottom-4",
           )}
         >
-          <div className="flex items-center justify-between border-b border-border bg-muted/60 px-3.5 py-2">
-            <span className="text-xs font-semibold text-foreground">New Message</span>
-            <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/60 px-3.5 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-xs font-semibold text-foreground">
+                {composeDraftId ? "Draft Message" : "New Message"}
+              </span>
+              {composeDraftStatus === "saving" && (
+                <span className="text-[11px] text-muted-foreground">Saving draft…</span>
+              )}
+              {composeDraftStatus === "saved" && (
+                <span className="text-[11px] text-state-success">
+                  Draft saved (v{composeDraftRevision})
+                </span>
+              )}
+              {composeDraftStatus === "conflict" && <Badge tone="warning">Draft conflict</Badge>}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 aria-label="Minimize composer"
                 onClick={() => setComposeMinimized((v) => !v)}
-                className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
               >
                 <Minimize2 className="size-3.5" aria-hidden="true" />
               </button>
@@ -1049,47 +2339,382 @@ export default function TowerWorkspace() {
                 type="button"
                 aria-label="Close composer"
                 onClick={() => setComposeOpen(false)}
-                className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
               >
                 <X className="size-3.5" aria-hidden="true" />
               </button>
             </div>
           </div>
+
           {!composeMinimized && (
-            <form onSubmit={handleSendMail} className="space-y-2.5 p-3.5">
-              <input
-                type="email"
-                required
-                value={composeTo}
-                onChange={(e) => setComposeTo(e.target.value)}
-                placeholder="To (e.g. elena@northstar-ops.io)"
-                aria-label="Recipients"
-                className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground"
-              />
-              <input
-                type="text"
-                required
-                value={composeSubject}
-                onChange={(e) => setComposeSubject(e.target.value)}
-                placeholder="Subject"
-                aria-label="Subject"
-                className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground"
-              />
-              <textarea
-                rows={5}
-                value={composeBody}
-                onChange={(e) => setComposeBody(e.target.value)}
-                placeholder="Write your message…"
-                aria-label="Message body"
-                className="w-full rounded-lg border border-input bg-background p-3 text-sm text-foreground"
-              />
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[11px] text-muted-foreground">
-                  RFC 5322 header-safe · Idempotent send
-                </span>
+            <form
+              onSubmit={handleSendMail}
+              className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3.5"
+            >
+              {/* Draft Revision Conflict Banner (HTTP 409) */}
+              {composeDraftStatus === "conflict" && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-warning/40 bg-state-warning-bg px-3 py-2 text-xs text-foreground"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle
+                      className="size-4 shrink-0 text-state-warning"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      This draft was updated in another session (rev{" "}
+                      {composeDraftConflictRev ?? "?"}).
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleReloadLatestDraft()}
+                    >
+                      <RefreshCw className="size-3" aria-hidden="true" />
+                      <span>Reload latest</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        const targetRev = composeDraftConflictRev ?? composeDraftRevision + 1;
+                        setComposeDraftRevision(targetRev);
+                        setComposeDraftConflictRev(null);
+                        void saveDraftNow(targetRev);
+                      }}
+                    >
+                      <span>Overwrite</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Send-As Selector */}
+              {composeSendAsOptions.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="compose-from-select"
+                    className="w-10 shrink-0 text-xs font-medium text-muted-foreground"
+                  >
+                    From
+                  </label>
+                  <select
+                    id="compose-from-select"
+                    aria-label="Send from address"
+                    value={composeFrom}
+                    onChange={(e) => {
+                      setComposeFrom(e.target.value);
+                      setComposeDirty(true);
+                    }}
+                    className="min-h-10 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+                  >
+                    {composeSendAsOptions.map((addr) => (
+                      <option key={addr} value={addr}>
+                        {addr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Recipients (To) + Cc/Bcc Toggle */}
+              <div className="relative space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    inputMode="email"
+                    required
+                    value={composeTo}
+                    onFocus={() => setActiveRecipientField("to")}
+                    onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
+                    onChange={(e) => {
+                      setComposeTo(e.target.value);
+                      setComposeDirty(true);
+                    }}
+                    placeholder="To (e.g. elena@northstar-ops.io)"
+                    aria-label="Recipients"
+                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setComposeShowCcBcc((v) => !v)}
+                    aria-expanded={composeShowCcBcc}
+                    className="inline-flex min-h-11 shrink-0 cursor-pointer items-center rounded-lg border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+                  >
+                    Cc / Bcc
+                  </button>
+                </div>
+
+                {composeShowCcBcc && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      inputMode="email"
+                      value={composeCc}
+                      onFocus={() => setActiveRecipientField("cc")}
+                      onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
+                      onChange={(e) => {
+                        setComposeCc(e.target.value);
+                        setComposeDirty(true);
+                      }}
+                      placeholder="Cc"
+                      aria-label="Cc recipients"
+                      className="min-h-10 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground"
+                    />
+                    <input
+                      type="text"
+                      inputMode="email"
+                      value={composeBcc}
+                      onFocus={() => setActiveRecipientField("bcc")}
+                      onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
+                      onChange={(e) => {
+                        setComposeBcc(e.target.value);
+                        setComposeDirty(true);
+                      }}
+                      placeholder="Bcc"
+                      aria-label="Bcc recipients"
+                      className="min-h-10 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground"
+                    />
+                  </div>
+                )}
+
+                {/* Recipient Autocomplete Suggestions */}
+                {filteredRecipientSuggestions.length > 0 && activeRecipientField && (
+                  <div
+                    role="listbox"
+                    aria-label="Suggested recipients"
+                    className="absolute inset-x-0 top-full z-30 mt-1 overflow-hidden rounded-lg border border-border bg-popover shadow-lg"
+                  >
+                    {filteredRecipientSuggestions.map((item) => (
+                      <button
+                        key={item.email}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          if (activeRecipientField === "to") {
+                            setComposeTo((prev) => replaceLastRecipientToken(prev, item.email));
+                          } else if (activeRecipientField === "cc") {
+                            setComposeCc((prev) => replaceLastRecipientToken(prev, item.email));
+                          } else {
+                            setComposeBcc((prev) => replaceLastRecipientToken(prev, item.email));
+                          }
+                          setComposeDirty(true);
+                          setActiveRecipientField(null);
+                        }}
+                        className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-start text-xs transition-colors duration-150 hover:bg-accent"
+                      >
+                        <span className="min-w-0 truncate">
+                          <span className="font-medium text-foreground">{item.displayName}</span>{" "}
+                          <span className="text-muted-foreground">&lt;{item.email}&gt;</span>
+                        </span>
+                        <Badge
+                          tone={
+                            item.source === "list"
+                              ? "primary"
+                              : item.source === "contact"
+                                ? "info"
+                                : "neutral"
+                          }
+                        >
+                          {item.source === "list"
+                            ? "List"
+                            : item.source === "contact"
+                              ? "Contact"
+                              : "Directory"}
+                        </Badge>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Subject + Insert Template */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  required
+                  value={composeSubject}
+                  onChange={(e) => {
+                    setComposeSubject(e.target.value);
+                    setComposeDirty(true);
+                  }}
+                  placeholder="Subject"
+                  aria-label="Subject"
+                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground"
+                />
+                {composeTemplates.length > 0 && (
+                  <select
+                    aria-label="Insert email template"
+                    value={composeSelectedTemplateId}
+                    onChange={(e) => handleInsertTemplate(e.target.value)}
+                    className="min-h-11 max-w-44 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+                  >
+                    <option value="">Insert template…</option>
+                    {composeTemplates.map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {/* TipTap Rich-Text Composer (code-split) */}
+              <Suspense
+                fallback={
+                  <textarea
+                    rows={5}
+                    value={composeBody}
+                    onChange={(e) => {
+                      setComposeBody(e.target.value);
+                      setComposeDirty(true);
+                    }}
+                    placeholder="Write your message…"
+                    aria-label="Message body"
+                    className="w-full rounded-lg border border-input bg-background p-3 text-sm text-foreground"
+                  />
+                }
+              >
+                <RichTextComposer
+                  initialHtml={composeHtml}
+                  initialText={composeBody}
+                  placeholder="Write your message…"
+                  disabled={composeSending}
+                  onChange={({ html, text }) => {
+                    setComposeHtml(html);
+                    setComposeBody(text);
+                    setComposeDirty(true);
+                  }}
+                />
+              </Suspense>
+
+              {/* Staged Attachment Chips */}
+              {composeAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {composeAttachments.map((att) => (
+                    <div
+                      key={att.clientId}
+                      className={cn(
+                        "inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs",
+                        att.status === "error"
+                          ? "border-destructive/40 bg-destructive/10 text-destructive"
+                          : "border-border bg-muted/40 text-foreground",
+                      )}
+                    >
+                      {att.status === "uploading" ? (
+                        <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Paperclip
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="max-w-40 truncate font-medium">{att.filename}</span>
+                      {att.sizeBytes > 0 && (
+                        <span className="shrink-0 text-muted-foreground">
+                          ({formatStorageBytes(att.sizeBytes)})
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${att.filename}`}
+                        onClick={() => {
+                          setComposeAttachments((prev) =>
+                            prev.filter((item) => item.clientId !== att.clientId),
+                          );
+                          setComposeDirty(true);
+                        }}
+                        className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <X className="size-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Optional Schedule Send Picker */}
+              {composeScheduleOpen && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs">
+                  <Clock className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  <label htmlFor="compose-schedule-input" className="font-medium text-foreground">
+                    Schedule send:
+                  </label>
+                  <input
+                    id="compose-schedule-input"
+                    type="datetime-local"
+                    aria-label="Schedule send time"
+                    value={composeScheduledAt}
+                    onChange={(e) => {
+                      setComposeScheduledAt(e.target.value);
+                      setComposeDirty(true);
+                    }}
+                    className="min-h-9 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  />
+                  {composeScheduledAt && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setComposeScheduledAt("");
+                        setComposeScheduleOpen(false);
+                      }}
+                      className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Composer Footer Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    onChange={(e) => void handleAttachFiles(e)}
+                    className="hidden"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={composeSending}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Paperclip className="size-3.5" aria-hidden="true" />
+                    <span>Attach</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={composeScheduleOpen ? "secondary" : "ghost"}
+                    size="sm"
+                    disabled={composeSending}
+                    onClick={() => setComposeScheduleOpen((v) => !v)}
+                  >
+                    <Clock className="size-3.5" aria-hidden="true" />
+                    <span>Schedule</span>
+                  </Button>
+                  {composeTemplates.length === 0 && (
+                    <span className="hidden items-center gap-1 text-[11px] text-muted-foreground sm:inline-flex">
+                      <FileText className="size-3" aria-hidden="true" />
+                      <span>Idempotent</span>
+                    </span>
+                  )}
+                </div>
                 <Button type="submit" variant="primary" size="touch" disabled={composeSending}>
                   <Send className="size-3.5" aria-hidden="true" />
-                  <span>{composeSending ? "Sending…" : "Send"}</span>
+                  <span>
+                    {composeSending ? "Sending…" : composeScheduledAt ? "Schedule" : "Send"}
+                  </span>
                 </Button>
               </div>
             </form>
@@ -1141,13 +2766,18 @@ export default function TowerWorkspace() {
                   </button>
                 );
               })}
-              <a
-                href="/login"
-                className="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+              <button
+                type="button"
+                disabled={signingOut}
+                onClick={() => {
+                  setCmdOpen(false);
+                  void handleSignOut();
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent disabled:opacity-50"
               >
-                <LogIn className="size-4 text-primary" aria-hidden="true" />
-                <span>Switch Account / Sign In</span>
-              </a>
+                <LogOut className="size-4 text-primary" aria-hidden="true" />
+                <span>{signingOut ? "Signing out…" : "Sign Out"}</span>
+              </button>
             </div>
           </div>
         </div>

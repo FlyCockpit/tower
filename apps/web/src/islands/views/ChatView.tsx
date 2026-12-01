@@ -1,35 +1,88 @@
 import type {
   AgentIdentityView,
   AgentVisibilityMode,
+  ChatChannelKind,
   ChatChannelView,
   ChatMessageView,
 } from "@tower/contracts";
-import { Badge, Button, cn, Modal, Select } from "@tower/ui";
+import { Badge, Button, cn, Input, Modal, Select, Switch, Textarea } from "@tower/ui";
 import {
+  Archive,
   Bot,
+  Check,
+  Edit3,
   Hash,
   Headphones,
   Lock,
   MessageSquare,
   Pin,
   Plus,
+  Radio,
   Send,
+  Settings2,
   SmilePlus,
+  Trash2,
   UserPlus,
+  Users,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  type SyntheticEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
+const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
 
 type ReactionItem = ChatMessageView["reactions"][number];
-type ChatMessageWithPin = ChatMessageView & { pinned?: boolean };
+type ChatMessageExtended = ChatMessageView & { pinned?: boolean; editedAt?: string | null };
+type ChatChannelExtended = ChatChannelView & {
+  description?: string;
+  archived?: boolean;
+  postingPolicy?: "all" | "moderators";
+};
 
-function isMessagePinned(msg: ChatMessageWithPin, overrides: Record<string, boolean>): boolean {
+interface ChannelMemberItem {
+  channelId: string;
+  userId: string;
+  role: "owner" | "moderator" | "member";
+  muted: boolean;
+  joinedAt: string;
+  email: string;
+  displayName: string;
+}
+
+interface DirectoryUserOption {
+  id: string;
+  email: string;
+  displayName: string;
+  role: string;
+}
+
+interface CurrentUserIdentity {
+  id: string;
+  role: string;
+}
+
+function isMessagePinned(msg: ChatMessageExtended, overrides: Record<string, boolean>): boolean {
   if (Object.hasOwn(overrides, msg.id)) {
     return Boolean(overrides[msg.id]);
   }
   return Boolean(msg.pinned);
+}
+
+function slugifyChannelName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
 }
 
 function renderFormattedBody(text: string) {
@@ -93,6 +146,22 @@ function toggleReactionList(base: ReactionItem[], emoji: string): ReactionItem[]
   return [...base, { emoji, count: 1, reactedByMe: true }];
 }
 
+function parseChatWsEnvelope(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== "string" || raw === "pong" || raw === "ping") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.event && typeof rec.event === "object" && !Array.isArray(rec.event)) {
+    return rec.event as Record<string, unknown>;
+  }
+  return rec;
+}
+
 interface ChatViewProps {
   channels: ChatChannelView[];
   messagesByChannel: Record<string, ChatMessageView[]>;
@@ -108,6 +177,8 @@ interface ChatViewProps {
   onJoinMeeting: (meetingId: string) => void;
   onChannelMessagesLoaded?: (channelId: string, messages: ChatMessageView[]) => void;
   onNotify?: (message: string, tone?: "success" | "error" | "info" | "warning") => void;
+  currentUserId?: string;
+  currentUserRole?: string;
 }
 
 export function ChatView({
@@ -121,7 +192,27 @@ export function ChatView({
   onJoinMeeting,
   onChannelMessagesLoaded,
   onNotify,
+  currentUserId,
+  currentUserRole,
 }: ChatViewProps) {
+  const [localChannels, setLocalChannels] = useState<ChatChannelExtended[]>([]);
+  const [channelOverrides, setChannelOverrides] = useState<
+    Record<string, Partial<ChatChannelExtended>>
+  >({});
+
+  const mergedChannels = useMemo<ChatChannelExtended[]>(() => {
+    const byId = new Map<string, ChatChannelExtended>();
+    for (const ch of channels) {
+      byId.set(ch.id, { ...ch, ...(channelOverrides[ch.id] ?? {}) });
+    }
+    for (const ch of localChannels) {
+      if (!byId.has(ch.id)) {
+        byId.set(ch.id, { ...ch, ...(channelOverrides[ch.id] ?? {}) });
+      }
+    }
+    return [...byId.values()];
+  }, [channels, localChannels, channelOverrides]);
+
   const [activeChannelId, setActiveChannelId] = useState(channels[0]?.id ?? "ch_general");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -129,9 +220,58 @@ export function ChatView({
   const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "");
   const [visibility, setVisibility] = useState<AgentVisibilityMode>("mention-only");
 
+  // Keep selectedAgentId synchronized when agents list loads or changes
+  useEffect(() => {
+    setSelectedAgentId((prev) => {
+      if (prev && agents.some((a) => a.id === prev)) return prev;
+      return agents[0]?.id ?? "";
+    });
+  }, [agents]);
+
+  // Human Channel Members drawer state
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [channelMembers, setChannelMembers] = useState<ChannelMemberItem[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersError, setMembersError] = useState<string | null>(null);
+  const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserOption[]>([]);
+  const [newMemberUserId, setNewMemberUserId] = useState("");
+  const [newMemberRole, setNewMemberRole] = useState<"member" | "moderator" | "owner">("member");
+  const [addingMember, setAddingMember] = useState(false);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
+
+  // Channel Settings / Edit & Archive modal state
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsName, setSettingsName] = useState("");
+  const [settingsTopic, setSettingsTopic] = useState("");
+  const [settingsDescription, setSettingsDescription] = useState("");
+  const [settingsArchived, setSettingsArchived] = useState(false);
+  const [settingsPostingPolicy, setSettingsPostingPolicy] = useState<"all" | "moderators">("all");
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  // Current user identity (for edit/delete authorization & per-user reactions)
+  const [currentUser, setCurrentUser] = useState<CurrentUserIdentity | null>(() =>
+    currentUserId ? { id: currentUserId, role: currentUserRole ?? "user" } : null,
+  );
+  const currentUserRef = useRef<CurrentUserIdentity | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const membersOpenRef = useRef(membersOpen);
+  membersOpenRef.current = membersOpen;
+  const baselineReactionsByMsgIdRef = useRef<Map<string, ReactionItem[]>>(new Map());
+
+  // Create Channel Modal state
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [newChannelName, setNewChannelName] = useState("");
+  const [newChannelSlug, setNewChannelSlug] = useState("");
+  const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
+  const [newChannelKind, setNewChannelKind] = useState<ChatChannelKind>("public");
+  const [newChannelTopic, setNewChannelTopic] = useState("");
+  const [creatingChannel, setCreatingChannel] = useState(false);
+  const [createChannelError, setCreateChannelError] = useState<string | null>(null);
+
   // Lazy per-channel message history cache (COST-02: workspace snapshot hydrates only the first channel)
   const [loadedMessagesByChannel, setLoadedMessagesByChannel] = useState<
-    Record<string, ChatMessageView[]>
+    Record<string, ChatMessageExtended[]>
   >({});
   const [loadingChannelId, setLoadingChannelId] = useState<string | null>(null);
   const fetchedChannelIdsRef = useRef<Set<string>>(new Set());
@@ -142,21 +282,111 @@ export function ChatView({
   const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
   const [threadDraft, setThreadDraft] = useState("");
   const [threadSending, setThreadSending] = useState(false);
-  const [threadRepliesByRoot, setThreadRepliesByRoot] = useState<Record<string, ChatMessageView[]>>(
-    {},
-  );
+  const [threadRepliesByRoot, setThreadRepliesByRoot] = useState<
+    Record<string, ChatMessageExtended[]>
+  >({});
   const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
 
-  // Interactive Reactions & Pins state
+  // Interactive Reactions, Pins, Edits & Deletes state
   const [reactionOverrides, setReactionOverrides] = useState<Record<string, ReactionItem[]>>({});
   const [pickerMessageId, setPickerMessageId] = useState<string | null>(null);
   const [pinnedMessageIds, setPinnedMessageIds] = useState<Record<string, boolean>>({});
   const [showPinnedOnly, setShowPinnedOnly] = useState(false);
+  const [editedMessagesById, setEditedMessagesById] = useState<
+    Record<string, { body: string; editedAt: string }>
+  >({});
+  const [deletedMessageIds, setDeletedMessageIds] = useState<Set<string>>(() => new Set());
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
+  const [editingSaving, setEditingSaving] = useState(false);
+  const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
 
-  const activeChannel = channels.find((c) => c.id === activeChannelId) ?? channels[0];
+  // Live Channel WebSocket state
+  const [channelWsState, setChannelWsState] = useState<"offline" | "connecting" | "connected">(
+    "offline",
+  );
+
+  // Hydrate current user identity if not passed as props
+  useEffect(() => {
+    if (currentUserId) {
+      setCurrentUser({ id: currentUserId, role: currentUserRole ?? "user" });
+      return;
+    }
+    let cancelled = false;
+    void fetch("/api/v1/auth/me", { headers: { Accept: "application/json" } })
+      .then(async (res) => {
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { user?: { id?: string; role?: string } };
+        if (data.user?.id && !cancelled) {
+          setCurrentUser({ id: data.user.id, role: data.user.role ?? "user" });
+        }
+      })
+      .catch(() => {
+        // Ignore offline/preview fallback
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId, currentUserRole]);
+
+  const activeChannel = mergedChannels.find((c) => c.id === activeChannelId) ?? mergedChannels[0];
   const activeChannelKey = activeChannel?.id ?? null;
   const hasWorkspaceChannelMessages =
     activeChannelKey !== null && Object.hasOwn(messagesByChannel, activeChannelKey);
+
+  // ---- Channel Human Members Loaders & Mutations ----
+  const loadChannelMembers = useCallback(async (channelId: string) => {
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const res = await fetch(`/api/v1/chat/channels/${encodeURIComponent(channelId)}/members`, {
+        headers: { Accept: "application/json" },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        members?: ChannelMemberItem[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        setMembersError(data?.error ?? "Unable to load channel members.");
+        setChannelMembers([]);
+        return;
+      }
+      setChannelMembers(Array.isArray(data?.members) ? data.members : []);
+    } catch {
+      setMembersError("Network error while loading channel members.");
+    } finally {
+      setMembersLoading(false);
+    }
+  }, []);
+
+  const loadDirectoryUsers = useCallback(async () => {
+    try {
+      const res = await fetch("/api/v1/directory", {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { users?: DirectoryUserOption[] };
+      if (Array.isArray(data.users)) {
+        setDirectoryUsers(data.users);
+      }
+    } catch {
+      // Directory lookup is best-effort
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!membersOpen || !activeChannelKey) return;
+    void loadChannelMembers(activeChannelKey);
+    if (directoryUsers.length === 0) {
+      void loadDirectoryUsers();
+    }
+  }, [
+    membersOpen,
+    activeChannelKey,
+    loadChannelMembers,
+    directoryUsers.length,
+    loadDirectoryUsers,
+  ]);
 
   // COST-02: Lazily load newest channel history on channel switch when not yet hydrated
   useEffect(() => {
@@ -172,7 +402,7 @@ export function ChatView({
     void fetch(`/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages?limit=25`)
       .then(async (res) => {
         if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { messages?: ChatMessageView[] };
+        const data = (await res.json()) as { messages?: ChatMessageExtended[] };
         if (!Array.isArray(data.messages) || cancelled) return;
         const fetched = data.messages;
         fetchedChannelIdsRef.current.add(channelId);
@@ -183,7 +413,7 @@ export function ChatView({
         onChannelMessagesLoadedRef.current?.(channelId, fetched);
       })
       .catch(() => {
-        // Offline / preview fallback: leave empty state gracefully without crashing
+        // Offline / preview fallback
       })
       .finally(() => {
         if (!cancelled) {
@@ -196,28 +426,330 @@ export function ChatView({
     };
   }, [activeChannelKey, hasWorkspaceChannelMessages]);
 
+  // Live Channel WebSocket (/ws/chat/:channelId) with safe probe, auto-reconnect, and graceful fallback
+  useEffect(() => {
+    if (!activeChannelKey || typeof window === "undefined" || typeof WebSocket === "undefined") {
+      setChannelWsState("offline");
+      return;
+    }
+
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let heartbeatTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+    let openedOnce = false;
+    const channelId = activeChannelKey;
+
+    const clearTimers = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      if (!openedOnce && attempt >= 3) {
+        setChannelWsState("offline");
+        return;
+      }
+      const delay = Math.min(1000 * 2 ** attempt, 30_000);
+      attempt += 1;
+      setChannelWsState("connecting");
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    const handleWsEvent = (evt: Record<string, unknown>) => {
+      const eventType = typeof evt.type === "string" ? evt.type : "";
+      if (!eventType || eventType === "presence.update") return;
+
+      if (eventType === "message.created" && evt.message && typeof evt.message === "object") {
+        const incoming = evt.message as ChatMessageExtended;
+        if (!incoming.id || incoming.channelId !== channelId) return;
+        if (incoming.threadRootId) {
+          const rootId = incoming.threadRootId;
+          setThreadRepliesByRoot((prev) => {
+            const existing = prev[rootId] ?? [];
+            if (existing.some((m) => m.id === incoming.id)) return prev;
+            const next = [...existing, incoming].sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+            );
+            return { ...prev, [rootId]: next };
+          });
+        } else {
+          setLoadedMessagesByChannel((prev) => {
+            const existing = prev[channelId] ?? [];
+            if (existing.some((m) => m.id === incoming.id)) return prev;
+            const next = [...existing, incoming].sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+            );
+            return { ...prev, [channelId]: next };
+          });
+        }
+        return;
+      }
+
+      if (eventType === "message.edited" && evt.message && typeof evt.message === "object") {
+        const edited = evt.message as ChatMessageExtended;
+        if (!edited.id || typeof edited.body !== "string") return;
+        setEditedMessagesById((prev) => ({
+          ...prev,
+          [edited.id]: {
+            body: edited.body,
+            editedAt: edited.editedAt ?? new Date().toISOString(),
+          },
+        }));
+        return;
+      }
+
+      if (eventType === "message.deleted" && typeof evt.messageId === "string") {
+        const msgId = evt.messageId;
+        setDeletedMessageIds((prev) => {
+          if (prev.has(msgId)) return prev;
+          const next = new Set(prev);
+          next.add(msgId);
+          return next;
+        });
+        return;
+      }
+
+      if (eventType === "message.reaction" && typeof evt.messageId === "string") {
+        const msgId = evt.messageId;
+        const myId = currentUserRef.current?.id ?? null;
+        const actorId = typeof evt.actorId === "string" ? evt.actorId : null;
+        const action = evt.action === "add" || evt.action === "remove" ? evt.action : null;
+        const targetEmoji = typeof evt.emoji === "string" ? evt.emoji : null;
+        const targetCount = typeof evt.count === "number" ? evt.count : null;
+        const isMe = Boolean(myId && actorId && actorId === myId);
+
+        setReactionOverrides((prev) => {
+          const existing = prev[msgId] ?? baselineReactionsByMsgIdRef.current.get(msgId) ?? [];
+          const prevReactedMap = new Map(existing.map((r) => [r.emoji, Boolean(r.reactedByMe)]));
+
+          if (Array.isArray(evt.reactions)) {
+            const next: ReactionItem[] = [];
+            for (const rawItem of evt.reactions) {
+              if (!rawItem || typeof rawItem !== "object") continue;
+              const item = rawItem as { emoji?: unknown; count?: unknown };
+              if (
+                typeof item.emoji !== "string" ||
+                typeof item.count !== "number" ||
+                item.count <= 0
+              ) {
+                continue;
+              }
+              let reactedByMe = prevReactedMap.get(item.emoji) ?? false;
+              if (targetEmoji && item.emoji === targetEmoji && isMe && action) {
+                reactedByMe = action === "add";
+              }
+              next.push({ emoji: item.emoji, count: item.count, reactedByMe });
+            }
+            return { ...prev, [msgId]: next };
+          }
+
+          if (targetEmoji) {
+            const existingItem = existing.find((r) => r.emoji === targetEmoji);
+            const prevReacted = existingItem?.reactedByMe ?? false;
+            const nextReacted = isMe && action ? action === "add" : prevReacted;
+            const nextCount =
+              targetCount !== null
+                ? targetCount
+                : action === "add"
+                  ? (existingItem?.count ?? 0) + 1
+                  : Math.max(0, (existingItem?.count ?? 0) - 1);
+
+            if (nextCount <= 0) {
+              return { ...prev, [msgId]: existing.filter((r) => r.emoji !== targetEmoji) };
+            }
+            if (existingItem) {
+              return {
+                ...prev,
+                [msgId]: existing.map((r) =>
+                  r.emoji === targetEmoji
+                    ? { ...r, count: nextCount, reactedByMe: nextReacted }
+                    : r,
+                ),
+              };
+            }
+            return {
+              ...prev,
+              [msgId]: [
+                ...existing,
+                { emoji: targetEmoji, count: nextCount, reactedByMe: nextReacted },
+              ],
+            };
+          }
+
+          return prev;
+        });
+        return;
+      }
+
+      if (
+        eventType === "message.pinned" &&
+        typeof evt.messageId === "string" &&
+        typeof evt.pinned === "boolean"
+      ) {
+        const msgId = evt.messageId;
+        const pinned = evt.pinned;
+        setPinnedMessageIds((prev) => ({ ...prev, [msgId]: pinned }));
+        return;
+      }
+
+      if (eventType === "channel.updated" && evt.channel && typeof evt.channel === "object") {
+        const updatedCh = evt.channel as Partial<ChatChannelExtended>;
+        setChannelOverrides((prev) => ({
+          ...prev,
+          [channelId]: { ...(prev[channelId] ?? {}), ...updatedCh },
+        }));
+        return;
+      }
+
+      if (
+        (eventType === "channel.member_added" || eventType === "channel.member_removed") &&
+        membersOpenRef.current
+      ) {
+        void loadChannelMembers(channelId);
+      }
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      clearTimers();
+      setChannelWsState("connecting");
+
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${wsProto}//${window.location.host}/ws/chat/${encodeURIComponent(channelId)}`;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        setChannelWsState("offline");
+        return;
+      }
+
+      ws.onopen = () => {
+        if (disposed) {
+          try {
+            ws?.close(1000, "Unmounted");
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        openedOnce = true;
+        attempt = 0;
+        setChannelWsState("connected");
+        heartbeatTimer = window.setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            try {
+              ws.send("ping");
+            } catch {
+              // Ignore transient send error
+            }
+          }
+        }, 30_000);
+      };
+
+      ws.onmessage = (event) => {
+        if (disposed) return;
+        const parsed = parseChatWsEnvelope(event.data);
+        if (parsed) {
+          handleWsEvent(parsed);
+        }
+      };
+
+      ws.onerror = () => {
+        // Silent fallback — never emit uncaught errors in headless/preview browsers
+      };
+
+      ws.onclose = (closeEvent) => {
+        clearTimers();
+        if (disposed) return;
+        if (closeEvent.code === 4001) {
+          setChannelWsState("offline");
+          return;
+        }
+        scheduleReconnect();
+      };
+    };
+
+    // Probe /api/health before upgrading WebSocket so environments without DO WS stay silent
+    void fetch("/api/health", { credentials: "same-origin" })
+      .then((res) => (res.ok ? (res.json() as Promise<{ realtimeWs?: boolean }>) : null))
+      .then((health) => {
+        if (disposed) return;
+        if (health?.realtimeWs === true) {
+          connect();
+        } else {
+          setChannelWsState("offline");
+        }
+      })
+      .catch(() => {
+        if (!disposed) setChannelWsState("offline");
+      });
+
+    return () => {
+      disposed = true;
+      clearTimers();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close(1000, "Switched channel");
+        } catch {
+          // Ignore close error
+        }
+        ws = null;
+      }
+    };
+  }, [activeChannelKey, loadChannelMembers]);
+
   const rawChannelMessages = (() => {
     if (!activeChannelKey) return [];
     const cached = loadedMessagesByChannel[activeChannelKey] ?? [];
-    const fromWorkspace = messagesByChannel[activeChannelKey] ?? [];
-    if (cached.length === 0) return fromWorkspace;
-    if (fromWorkspace.length === 0) return cached;
-    const byId = new Map<string, ChatMessageView>();
+    const fromWorkspace = (messagesByChannel[activeChannelKey] ?? []) as ChatMessageExtended[];
+    const byId = new Map<string, ChatMessageExtended>();
     for (const item of cached) {
       byId.set(item.id, item);
     }
     for (const item of fromWorkspace) {
       byId.set(item.id, item);
     }
-    return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    return [...byId.values()]
+      .filter((item) => !deletedMessageIds.has(item.id))
+      .map((item) => {
+        const edited = editedMessagesById[item.id];
+        return edited ? { ...item, body: edited.body, editedAt: edited.editedAt } : item;
+      })
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   })();
 
+  // Keep baseline reaction map fresh for WS reaction delta reconciliation
+  const nextBaselineReactions = new Map<string, ReactionItem[]>();
+  for (const m of rawChannelMessages) {
+    nextBaselineReactions.set(m.id, m.reactions);
+  }
+  for (const replies of Object.values(threadRepliesByRoot)) {
+    for (const r of replies) {
+      nextBaselineReactions.set(r.id, r.reactions);
+    }
+  }
+  baselineReactionsByMsgIdRef.current = nextBaselineReactions;
+
   const streamMessages = rawChannelMessages.filter((m) => !m.threadRootId);
-  const pinnedCount = streamMessages.filter((m) =>
-    isMessagePinned(m as ChatMessageWithPin, pinnedMessageIds),
-  ).length;
+  const pinnedCount = streamMessages.filter((m) => isMessagePinned(m, pinnedMessageIds)).length;
   const visibleMessages = showPinnedOnly
-    ? streamMessages.filter((m) => isMessagePinned(m as ChatMessageWithPin, pinnedMessageIds))
+    ? streamMessages.filter((m) => isMessagePinned(m, pinnedMessageIds))
     : streamMessages;
 
   const activeThreadRoot =
@@ -238,13 +770,13 @@ export function ChatView({
     )
       .then(async (res) => {
         if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { messages?: ChatMessageView[] };
+        const data = (await res.json()) as { messages?: ChatMessageExtended[] };
         if (!Array.isArray(data.messages) || cancelled) return;
         const fetched = data.messages.filter((m) => m.threadRootId === rootId);
         if (fetched.length === 0) return;
         setThreadRepliesByRoot((prev) => {
           const existing = prev[rootId] ?? [];
-          const byId = new Map<string, ChatMessageView>();
+          const byId = new Map<string, ChatMessageExtended>();
           for (const item of [...fetched, ...existing]) {
             byId.set(item.id, item);
           }
@@ -270,6 +802,161 @@ export function ChatView({
 
   function getMessageReactions(msg: ChatMessageView): ReactionItem[] {
     return reactionOverrides[msg.id] ?? msg.reactions;
+  }
+
+  function canEditMessage(msg: ChatMessageView): boolean {
+    if (!currentUser) return false;
+    return msg.authorId === currentUser.id || msg.authorId === "self";
+  }
+
+  function canDeleteMessage(msg: ChatMessageView): boolean {
+    if (!currentUser) return false;
+    return (
+      msg.authorId === currentUser.id ||
+      msg.authorId === "self" ||
+      ADMIN_ROLES.has(currentUser.role)
+    );
+  }
+
+  async function handleCreateChannel(e: SyntheticEvent) {
+    e.preventDefault();
+    if (creatingChannel) return;
+
+    const name = newChannelName.trim();
+    const slug = (newChannelSlug.trim() || slugifyChannelName(name)).toLowerCase();
+    if (!name) {
+      setCreateChannelError("Channel name is required.");
+      return;
+    }
+    if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(slug)) {
+      setCreateChannelError(
+        "Slug must be at least 2 characters, lowercase letters, numbers, and hyphens.",
+      );
+      return;
+    }
+
+    setCreatingChannel(true);
+    setCreateChannelError(null);
+    try {
+      const res = await fetch("/api/v1/chat/channels", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          slug,
+          kind: newChannelKind,
+          topic: newChannelTopic.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        channel?: ChatChannelView;
+        error?: string;
+      } | null;
+
+      if (!res.ok) {
+        setCreateChannelError(data?.error ?? "Unable to create channel.");
+        return;
+      }
+
+      if (data?.channel) {
+        const created = data.channel;
+        setLocalChannels((prev) => [...prev, created]);
+        handleSelectChannel(created.id);
+      }
+      setCreateChannelOpen(false);
+      setNewChannelName("");
+      setNewChannelSlug("");
+      setSlugManuallyEdited(false);
+      setNewChannelKind("public");
+      setNewChannelTopic("");
+      onNotify?.(`Created channel #${slug}.`, "success");
+    } catch {
+      setCreateChannelError("Network error while creating channel.");
+    } finally {
+      setCreatingChannel(false);
+    }
+  }
+
+  function startEditMessage(msg: ChatMessageView) {
+    setEditingMessageId(msg.id);
+    setEditingDraft(msg.body);
+  }
+
+  function cancelEditMessage() {
+    setEditingMessageId(null);
+    setEditingDraft("");
+  }
+
+  async function saveEditMessage(msg: ChatMessageView) {
+    if (!activeChannel || editingSaving) return;
+    const nextBody = editingDraft.trim();
+    if (!nextBody) return;
+    if (nextBody === msg.body) {
+      cancelEditMessage();
+      return;
+    }
+
+    setEditingSaving(true);
+    try {
+      const res = await fetch(
+        `/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}/messages/${encodeURIComponent(msg.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body: nextBody }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as {
+        message?: ChatMessageExtended;
+        error?: string;
+      } | null;
+
+      if (!res.ok) {
+        onNotify?.(data?.error ?? "Unable to edit message.", "error");
+        return;
+      }
+
+      const editedAt = data?.message?.editedAt ?? new Date().toISOString();
+      setEditedMessagesById((prev) => ({
+        ...prev,
+        [msg.id]: { body: data?.message?.body ?? nextBody, editedAt },
+      }));
+      cancelEditMessage();
+      onNotify?.("Message updated.", "success");
+    } catch {
+      onNotify?.("Network error while editing message.", "error");
+    } finally {
+      setEditingSaving(false);
+    }
+  }
+
+  async function handleDeleteMessage(msg: ChatMessageView) {
+    if (!activeChannel || deletingMessageId === msg.id) return;
+    setDeletingMessageId(msg.id);
+    try {
+      const res = await fetch(
+        `/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}/messages/${encodeURIComponent(msg.id)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        onNotify?.(err?.error ?? "Unable to delete message.", "error");
+        return;
+      }
+
+      setDeletedMessageIds((prev) => new Set(prev).add(msg.id));
+      if (activeThreadRootId === msg.id) {
+        setActiveThreadRootId(null);
+      }
+      if (editingMessageId === msg.id) {
+        cancelEditMessage();
+      }
+      onNotify?.("Message deleted.", "success");
+    } catch {
+      onNotify?.("Network error while deleting message.", "error");
+    } finally {
+      setDeletingMessageId(null);
+    }
   }
 
   async function handleToggleReaction(msg: ChatMessageView, emoji: string) {
@@ -311,7 +998,7 @@ export function ChatView({
     }
   }
 
-  async function handleTogglePin(msg: ChatMessageWithPin) {
+  async function handleTogglePin(msg: ChatMessageExtended) {
     const currentlyPinned = isMessagePinned(msg, pinnedMessageIds);
     const nextPinned = !currentlyPinned;
 
@@ -350,12 +1037,14 @@ export function ChatView({
     }
   }
 
-  function getThreadReplies(rootId: string): ChatMessageView[] {
+  function getThreadReplies(rootId: string): ChatMessageExtended[] {
     const fromWorkspace = rawChannelMessages.filter((m) => m.threadRootId === rootId);
     const fromLocal = threadRepliesByRoot[rootId] ?? [];
-    const byId = new Map<string, ChatMessageView>();
+    const byId = new Map<string, ChatMessageExtended>();
     for (const item of [...fromWorkspace, ...fromLocal]) {
-      byId.set(item.id, item);
+      if (deletedMessageIds.has(item.id)) continue;
+      const edited = editedMessagesById[item.id];
+      byId.set(item.id, edited ? { ...item, body: edited.body, editedAt: edited.editedAt } : item);
     }
     return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   }
@@ -368,11 +1057,148 @@ export function ChatView({
   function handleSelectChannel(channelId: string) {
     setActiveChannelId(channelId);
     setActiveThreadRootId(null);
+    setMembersOpen(false);
+    setMembersError(null);
     setPickerMessageId(null);
     setShowPinnedOnly(false);
+    cancelEditMessage();
   }
 
-  async function handleSubmit(e: React.SyntheticEvent) {
+  async function handleAddChannelMember(e: SyntheticEvent) {
+    e.preventDefault();
+    if (!activeChannel || addingMember) return;
+    const userId = newMemberUserId.trim();
+    if (!userId) {
+      setMembersError("Select a workspace user or enter a user ID.");
+      return;
+    }
+
+    setAddingMember(true);
+    setMembersError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}/members`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ userId, role: newMemberRole }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as {
+        members?: ChannelMemberItem[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        setMembersError(data?.error ?? "Unable to add member to channel.");
+        return;
+      }
+      if (Array.isArray(data?.members)) {
+        setChannelMembers(data.members);
+      } else {
+        await loadChannelMembers(activeChannel.id);
+      }
+      setNewMemberUserId("");
+      setNewMemberRole("member");
+      onNotify?.(`Added member to #${activeChannel.name}.`, "success");
+    } catch {
+      setMembersError("Network error while adding channel member.");
+    } finally {
+      setAddingMember(false);
+    }
+  }
+
+  async function handleRemoveChannelMember(userId: string) {
+    if (!activeChannel || removingMemberId) return;
+    setRemovingMemberId(userId);
+    setMembersError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}/members/${encodeURIComponent(userId)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        setMembersError(err?.error ?? "Unable to remove channel member.");
+        return;
+      }
+      setChannelMembers((prev) => prev.filter((m) => m.userId !== userId));
+      onNotify?.(`Removed member from #${activeChannel.name}.`, "success");
+    } catch {
+      setMembersError("Network error while removing channel member.");
+    } finally {
+      setRemovingMemberId(null);
+    }
+  }
+
+  function openChannelSettingsModal(channel: ChatChannelExtended) {
+    setSettingsName(channel.name);
+    setSettingsTopic(channel.topic ?? "");
+    setSettingsDescription(channel.description ?? "");
+    setSettingsArchived(Boolean(channel.archived));
+    setSettingsPostingPolicy(channel.postingPolicy ?? "all");
+    setSettingsError(null);
+    setSettingsOpen(true);
+  }
+
+  async function handleSaveChannelSettings(e: SyntheticEvent) {
+    e.preventDefault();
+    if (!activeChannel || settingsSaving) return;
+    const trimmedName = settingsName.trim();
+    if (!trimmedName) {
+      setSettingsError("Channel name is required.");
+      return;
+    }
+
+    setSettingsSaving(true);
+    setSettingsError(null);
+    try {
+      const res = await fetch(`/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: trimmedName,
+          topic: settingsTopic.trim(),
+          description: settingsDescription.trim(),
+          archived: settingsArchived,
+          postingPolicy: settingsPostingPolicy,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        channel?: Partial<ChatChannelExtended>;
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        setSettingsError(data?.error ?? "Unable to update channel settings.");
+        return;
+      }
+
+      const patch: Partial<ChatChannelExtended> = {
+        ...(data?.channel ?? {}),
+        name: data?.channel?.name ?? trimmedName,
+        topic: data?.channel?.topic ?? settingsTopic.trim(),
+        description: data?.channel?.description ?? settingsDescription.trim(),
+        archived: data?.channel?.archived ?? settingsArchived,
+        postingPolicy: data?.channel?.postingPolicy ?? settingsPostingPolicy,
+      };
+      setChannelOverrides((prev) => ({
+        ...prev,
+        [activeChannel.id]: { ...(prev[activeChannel.id] ?? {}), ...patch },
+      }));
+      setSettingsOpen(false);
+      onNotify?.(
+        patch.archived
+          ? `Archived #${patch.name ?? activeChannel.name}.`
+          : `Updated settings for #${patch.name ?? activeChannel.name}.`,
+        "success",
+      );
+    } catch {
+      setSettingsError("Network error while updating channel settings.");
+    } finally {
+      setSettingsSaving(false);
+    }
+  }
+
+  async function handleSubmit(e: SyntheticEvent) {
     e.preventDefault();
     if (!activeChannel || !draft.trim() || sending) return;
     setSending(true);
@@ -384,17 +1210,17 @@ export function ChatView({
     }
   }
 
-  async function handleThreadSubmit(e: React.SyntheticEvent) {
+  async function handleThreadSubmit(e: SyntheticEvent) {
     e.preventDefault();
     if (!activeChannel || !activeThreadRoot || !threadDraft.trim() || threadSending) return;
     const body = threadDraft.trim();
     const rootId = activeThreadRoot.id;
     const optimisticId = `local_reply_${Date.now()}`;
-    const optimisticReply: ChatMessageView = {
+    const optimisticReply: ChatMessageExtended = {
       id: optimisticId,
       channelId: activeChannel.id,
       threadRootId: rootId,
-      authorId: "self",
+      authorId: currentUser?.id ?? "self",
       authorName: "You",
       authorHandle: "you",
       authorType: "human",
@@ -421,7 +1247,7 @@ export function ChatView({
         },
       );
       if (res.ok) {
-        const data = (await res.json()) as { message?: ChatMessageView };
+        const data = (await res.json()) as { message?: ChatMessageExtended };
         if (data.message) {
           const persisted = data.message;
           setThreadRepliesByRoot((prev) => ({
@@ -448,11 +1274,26 @@ export function ChatView({
         aria-label="Channels and direct messages"
         className="flex min-h-0 min-w-0 flex-col border-b border-border bg-sidebar/60 p-3 lg:border-e lg:border-b-0"
       >
-        <p className="px-2 pb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Channels
-        </p>
+        <div className="flex items-center justify-between gap-2 px-1 pb-1.5">
+          <p className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Channels
+          </p>
+          <Button
+            variant="ghost"
+            size="icon-touch"
+            aria-label="Create channel"
+            title="Create channel"
+            onClick={() => {
+              setCreateChannelError(null);
+              setCreateChannelOpen(true);
+            }}
+          >
+            <Plus className="size-4" aria-hidden="true" />
+          </Button>
+        </div>
+
         <div className="flex gap-1 overflow-x-auto lg:flex-col">
-          {channels
+          {mergedChannels
             .filter((c) => c.kind !== "dm")
             .map((ch) => (
               <button
@@ -488,7 +1329,7 @@ export function ChatView({
           Agent DMs
         </p>
         <div className="mt-1 hidden flex-col gap-1 lg:flex">
-          {channels
+          {mergedChannels
             .filter((c) => c.kind === "dm")
             .map((ch) => (
               <button
@@ -521,12 +1362,24 @@ export function ChatView({
                     {activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}
                   </h2>
                   {activeChannel.kind === "private" && <Badge tone="neutral">Private</Badge>}
+                  {activeChannel.archived && (
+                    <Badge tone="warning">
+                      <Archive className="size-3" aria-hidden="true" />
+                      Archived
+                    </Badge>
+                  )}
+                  {channelWsState === "connected" && (
+                    <Badge tone="success">
+                      <Radio className="size-3" aria-hidden="true" />
+                      Live
+                    </Badge>
+                  )}
                   {pinnedCount > 0 && (
                     <button
                       type="button"
                       onClick={() => setShowPinnedOnly((v) => !v)}
                       className={cn(
-                        "inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                        "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
                         showPinnedOnly
                           ? "border-primary/35 bg-accent text-primary"
                           : "border-border bg-muted/60 text-muted-foreground hover:text-foreground",
@@ -542,9 +1395,48 @@ export function ChatView({
                   )}
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{activeChannel.topic}</p>
+                {activeChannel.description && (
+                  <p className="truncate text-[11px] text-muted-foreground/85">
+                    {activeChannel.description}
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => setInviteOpen(true)}>
+                {activeChannel.kind !== "dm" && (
+                  <Button
+                    variant={membersOpen ? "secondary" : "outline"}
+                    size="sm"
+                    className="min-h-11"
+                    onClick={() => {
+                      setMembersOpen((open) => {
+                        const next = !open;
+                        if (next) setActiveThreadRootId(null);
+                        return next;
+                      });
+                    }}
+                  >
+                    <Users className="size-3.5" aria-hidden="true" />
+                    <span>Members</span>
+                  </Button>
+                )}
+                {activeChannel.kind !== "dm" && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="min-h-11"
+                    aria-label="Channel settings"
+                    onClick={() => openChannelSettingsModal(activeChannel)}
+                  >
+                    <Settings2 className="size-3.5" aria-hidden="true" />
+                    <span>Settings</span>
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() => setInviteOpen(true)}
+                >
                   <UserPlus className="size-3.5" aria-hidden="true" />
                   <span>Add Agent</span>
                 </Button>
@@ -552,6 +1444,7 @@ export function ChatView({
                   <Button
                     variant="primary"
                     size="sm"
+                    className="min-h-11"
                     onClick={() => {
                       if (activeChannel.activeHuddleId) {
                         onJoinMeeting(activeChannel.activeHuddleId);
@@ -565,6 +1458,7 @@ export function ChatView({
                   <Button
                     variant="secondary"
                     size="sm"
+                    className="min-h-11"
                     onClick={() => void onStartHuddle(activeChannel)}
                   >
                     <Headphones className="size-3.5" aria-hidden="true" />
@@ -636,9 +1530,12 @@ export function ChatView({
                 visibleMessages.map((msg) => {
                   const reactions = getMessageReactions(msg);
                   const replyCount = getDisplayedReplyCount(msg);
-                  const isPinned = isMessagePinned(msg as ChatMessageWithPin, pinnedMessageIds);
+                  const isPinned = isMessagePinned(msg, pinnedMessageIds);
                   const isThreadOpen = activeThreadRootId === msg.id;
                   const isPickerOpen = pickerMessageId === msg.id;
+                  const isEditing = editingMessageId === msg.id;
+                  const allowEdit = canEditMessage(msg);
+                  const allowDelete = canDeleteMessage(msg);
 
                   return (
                     <article
@@ -689,6 +1586,9 @@ export function ChatView({
                                 minute: "2-digit",
                               })}
                             </span>
+                            {msg.editedAt && (
+                              <span className="text-[11px] text-muted-foreground">(edited)</span>
+                            )}
                           </div>
 
                           {/* Compact Message Quick Actions */}
@@ -702,15 +1602,18 @@ export function ChatView({
                               }
                               aria-label="Add reaction"
                               aria-expanded={isPickerOpen}
-                              className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+                              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
                             >
                               <SmilePlus className="size-3.5" aria-hidden="true" />
                               <span>+ React</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => setActiveThreadRootId(msg.id)}
-                              className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+                              onClick={() => {
+                                setMembersOpen(false);
+                                setActiveThreadRootId(msg.id);
+                              }}
+                              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
                             >
                               <MessageSquare className="size-3.5" aria-hidden="true" />
                               <span>Reply in thread</span>
@@ -719,9 +1622,9 @@ export function ChatView({
                               type="button"
                               aria-pressed={isPinned}
                               aria-label={isPinned ? "Unpin message" : "Pin message"}
-                              onClick={() => void handleTogglePin(msg as ChatMessageWithPin)}
+                              onClick={() => void handleTogglePin(msg)}
                               className={cn(
-                                "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                                "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
                                 isPinned
                                   ? "border-primary/35 bg-accent text-primary"
                                   : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -730,12 +1633,78 @@ export function ChatView({
                               <Pin className="size-3.5" aria-hidden="true" />
                               <span>{isPinned ? "Pinned" : "Pin"}</span>
                             </button>
+                            {allowEdit && (
+                              <button
+                                type="button"
+                                aria-label="Edit message"
+                                onClick={() => startEditMessage(msg)}
+                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+                              >
+                                <Edit3 className="size-3.5" aria-hidden="true" />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            {allowDelete && (
+                              <button
+                                type="button"
+                                aria-label="Delete message"
+                                disabled={deletingMessageId === msg.id}
+                                onClick={() => void handleDeleteMessage(msg)}
+                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50"
+                              >
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                                <span>Delete</span>
+                              </button>
+                            )}
                           </div>
                         </div>
 
-                        <p className="mt-1 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                          {renderFormattedBody(msg.body)}
-                        </p>
+                        {isEditing ? (
+                          <div className="mt-2 space-y-2">
+                            <input
+                              type="text"
+                              value={editingDraft}
+                              aria-label="Edit message body"
+                              onChange={(e) => setEditingDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  cancelEditMessage();
+                                } else if (e.key === "Enter" && !e.shiftKey) {
+                                  e.preventDefault();
+                                  void saveEditMessage(msg);
+                                }
+                              }}
+                              className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground focus:border-ring focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="sm"
+                                className="min-h-11"
+                                disabled={editingSaving || !editingDraft.trim()}
+                                onClick={() => void saveEditMessage(msg)}
+                              >
+                                <Check className="size-3.5" aria-hidden="true" />
+                                <span>{editingSaving ? "Saving…" : "Save"}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="min-h-11"
+                                disabled={editingSaving}
+                                onClick={cancelEditMessage}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-1 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                            {renderFormattedBody(msg.body)}
+                          </p>
+                        )}
 
                         {/* Quick Emoji Picker */}
                         {isPickerOpen && (
@@ -750,7 +1719,7 @@ export function ChatView({
                                 type="button"
                                 aria-label={`React with ${emoji}`}
                                 onClick={() => void handleToggleReaction(msg, emoji)}
-                                className="inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent"
+                                className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent"
                               >
                                 {emoji}
                               </button>
@@ -769,7 +1738,7 @@ export function ChatView({
                                 aria-label={`Toggle ${r.emoji} reaction (${r.count})`}
                                 onClick={() => void handleToggleReaction(msg, r.emoji)}
                                 className={cn(
-                                  "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                                  "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
                                   r.reactedByMe
                                     ? "border-primary/40 bg-accent text-primary"
                                     : "border-border bg-muted/60 text-foreground hover:bg-muted",
@@ -783,7 +1752,7 @@ export function ChatView({
                               <button
                                 type="button"
                                 onClick={() => setActiveThreadRootId(msg.id)}
-                                className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
+                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
                               >
                                 <MessageSquare className="size-3.5" aria-hidden="true" />
                                 <span>
@@ -802,25 +1771,36 @@ export function ChatView({
 
             {/* Composer */}
             <form onSubmit={handleSubmit} className="border-t border-border p-3">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`} (mention @triage-bot to wake an agent)...`}
-                  aria-label="Message input"
-                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="touch"
-                  disabled={!draft.trim() || sending}
-                >
-                  <Send className="size-4" aria-hidden="true" />
-                  <span>Send</span>
-                </Button>
-              </div>
+              {activeChannel.archived ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+                  <span className="flex items-center gap-2">
+                    <Archive className="size-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      This channel is archived. Unarchive it in Settings to post messages.
+                    </span>
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`} (mention @triage-bot to wake an agent)...`}
+                    aria-label="Message input"
+                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    disabled={!draft.trim() || sending}
+                  >
+                    <Send className="size-4" aria-hidden="true" />
+                    <span>Send</span>
+                  </Button>
+                </div>
+              )}
             </form>
           </section>
 
@@ -869,6 +1849,7 @@ export function ChatView({
                           hour: "numeric",
                           minute: "2-digit",
                         })}
+                        {activeThreadRoot.editedAt ? " (edited)" : ""}
                       </span>
                     </div>
                     <p className="mt-1.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
@@ -894,6 +1875,7 @@ export function ChatView({
                     <div className="space-y-3">
                       {activeThreadReplies.map((reply) => {
                         const replyReactions = getMessageReactions(reply);
+                        const isReplyEditing = editingMessageId === reply.id;
                         return (
                           <article key={reply.id} className="flex items-start gap-2.5">
                             <div
@@ -911,20 +1893,90 @@ export function ChatView({
                               )}
                             </div>
                             <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-xs font-semibold text-foreground">
-                                  {reply.authorName}
-                                </span>
-                                <span className="text-[11px] text-muted-foreground">
-                                  {new Date(reply.createdAt).toLocaleTimeString([], {
-                                    hour: "numeric",
-                                    minute: "2-digit",
-                                  })}
-                                </span>
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-foreground">
+                                    {reply.authorName}
+                                  </span>
+                                  <span className="text-[11px] text-muted-foreground">
+                                    {new Date(reply.createdAt).toLocaleTimeString([], {
+                                      hour: "numeric",
+                                      minute: "2-digit",
+                                    })}
+                                  </span>
+                                  {reply.editedAt && (
+                                    <span className="text-[10px] text-muted-foreground">
+                                      (edited)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  {canEditMessage(reply) && (
+                                    <button
+                                      type="button"
+                                      aria-label="Edit thread reply"
+                                      onClick={() => startEditMessage(reply)}
+                                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      <Edit3 className="size-3" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                  {canDeleteMessage(reply) && (
+                                    <button
+                                      type="button"
+                                      aria-label="Delete thread reply"
+                                      disabled={deletingMessageId === reply.id}
+                                      onClick={() => void handleDeleteMessage(reply)}
+                                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-destructive hover:bg-destructive/10"
+                                    >
+                                      <Trash2 className="size-3" aria-hidden="true" />
+                                    </button>
+                                  )}
+                                </div>
                               </div>
-                              <p className="mt-0.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                                {renderFormattedBody(reply.body)}
-                              </p>
+
+                              {isReplyEditing ? (
+                                <div className="mt-1.5 space-y-1.5">
+                                  <input
+                                    type="text"
+                                    value={editingDraft}
+                                    aria-label="Edit reply body"
+                                    onChange={(e) => setEditingDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Escape") cancelEditMessage();
+                                      if (e.key === "Enter" && !e.shiftKey) {
+                                        e.preventDefault();
+                                        void saveEditMessage(reply);
+                                      }
+                                    }}
+                                    className="min-h-10 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                                  />
+                                  <div className="flex gap-1.5">
+                                    <Button
+                                      type="button"
+                                      variant="primary"
+                                      size="sm"
+                                      disabled={editingSaving || !editingDraft.trim()}
+                                      onClick={() => void saveEditMessage(reply)}
+                                    >
+                                      Save
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={cancelEditMessage}
+                                    >
+                                      Cancel
+                                    </Button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <p className="mt-0.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                                  {renderFormattedBody(reply.body)}
+                                </p>
+                              )}
+
                               {replyReactions.length > 0 && (
                                 <div className="mt-1.5 flex flex-wrap gap-1">
                                   {replyReactions.map((r) => (
@@ -934,7 +1986,7 @@ export function ChatView({
                                       aria-pressed={r.reactedByMe}
                                       onClick={() => void handleToggleReaction(reply, r.emoji)}
                                       className={cn(
-                                        "inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-xs transition-colors duration-150",
+                                        "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-xs transition-colors duration-150",
                                         r.reactedByMe
                                           ? "border-primary/40 bg-accent text-primary"
                                           : "border-border bg-muted/60 text-foreground",
@@ -978,6 +2030,251 @@ export function ChatView({
               </aside>
             </div>
           )}
+
+          {/* Human Channel Members Side-Panel */}
+          {membersOpen && activeChannel.kind !== "dm" && (
+            <div className="fixed inset-0 z-40 flex justify-end xl:static xl:z-auto xl:w-96 xl:shrink-0">
+              <button
+                type="button"
+                aria-label="Close members panel"
+                onClick={() => setMembersOpen(false)}
+                className="fixed inset-0 cursor-default bg-black/45 xl:hidden"
+              />
+              <aside
+                aria-label="Channel members"
+                className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+                  <div className="min-w-0">
+                    <h3 className="truncate text-sm font-semibold text-foreground">
+                      Channel Members
+                    </h3>
+                    <p className="truncate text-xs text-muted-foreground">
+                      #{activeChannel.name} · {channelMembers.length} human{" "}
+                      {channelMembers.length === 1 ? "member" : "members"}
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="icon-touch"
+                    aria-label="Close members panel"
+                    onClick={() => setMembersOpen(false)}
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </Button>
+                </div>
+
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
+                  {membersError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                    >
+                      {membersError}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={handleAddChannelMember}
+                    className="space-y-3 rounded-xl border border-border bg-muted/35 p-3"
+                  >
+                    <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      Add Human Member
+                    </p>
+                    {directoryUsers.length > 0 && (
+                      <Select
+                        label="Workspace directory"
+                        value={
+                          directoryUsers.some((u) => u.id === newMemberUserId)
+                            ? newMemberUserId
+                            : ""
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) setNewMemberUserId(e.target.value);
+                        }}
+                      >
+                        <option value="">Choose a user or enter ID below…</option>
+                        {directoryUsers
+                          .filter((u) => !channelMembers.some((m) => m.userId === u.id))
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.displayName} ({u.email})
+                            </option>
+                          ))}
+                      </Select>
+                    )}
+                    <Input
+                      label="User ID"
+                      placeholder="usr_..."
+                      value={newMemberUserId}
+                      onChange={(e) => setNewMemberUserId(e.target.value)}
+                    />
+                    <Select
+                      label="Channel role"
+                      value={newMemberRole}
+                      onChange={(e) =>
+                        setNewMemberRole(e.target.value as "member" | "moderator" | "owner")
+                      }
+                    >
+                      <option value="member">Member</option>
+                      <option value="moderator">Moderator</option>
+                      <option value="owner">Owner</option>
+                    </Select>
+                    <div className="flex justify-end">
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="touch"
+                        disabled={addingMember || !newMemberUserId.trim()}
+                      >
+                        <UserPlus className="size-4" aria-hidden="true" />
+                        <span>{addingMember ? "Adding…" : "Add Member"}</span>
+                      </Button>
+                    </div>
+                  </form>
+
+                  <div className="space-y-2">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      Members
+                    </h4>
+                    {membersLoading && channelMembers.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">Loading channel members…</p>
+                    ) : channelMembers.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        No explicit members listed yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {channelMembers.map((member) => (
+                          <div
+                            key={member.userId}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-secondary text-[11px] font-semibold text-secondary-foreground">
+                                {getInitials(member.displayName || member.email)}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate text-xs font-semibold text-foreground">
+                                    {member.displayName}
+                                  </span>
+                                  <Badge tone={member.role === "member" ? "neutral" : "primary"}>
+                                    {member.role}
+                                  </Badge>
+                                </div>
+                                <p className="truncate text-[11px] text-muted-foreground">
+                                  {member.email}
+                                </p>
+                              </div>
+                            </div>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="min-h-11 shrink-0 text-destructive"
+                              aria-label={`Remove ${member.displayName} from channel`}
+                              disabled={removingMemberId === member.userId}
+                              onClick={() => void handleRemoveChannelMember(member.userId)}
+                            >
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>
+                                {removingMemberId === member.userId ? "Removing…" : "Remove"}
+                              </span>
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </aside>
+            </div>
+          )}
+
+          {/* Channel Settings / Edit & Archive Modal */}
+          <Modal
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            title={`Channel Settings · #${activeChannel.name}`}
+            description="Update channel name, topic, description, posting permissions, or archive state."
+            size="sm"
+            footer={
+              <>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  onClick={() => setSettingsOpen(false)}
+                  disabled={settingsSaving}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  form="channel-settings-form"
+                  variant="primary"
+                  size="touch"
+                  disabled={settingsSaving}
+                >
+                  <span>{settingsSaving ? "Saving…" : "Save Settings"}</span>
+                </Button>
+              </>
+            }
+          >
+            <form
+              id="channel-settings-form"
+              onSubmit={handleSaveChannelSettings}
+              className="space-y-3"
+            >
+              {settingsError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                >
+                  {settingsError}
+                </div>
+              )}
+
+              <Input
+                label="Channel name"
+                required
+                value={settingsName}
+                onChange={(e) => setSettingsName(e.target.value)}
+              />
+
+              <Input
+                label="Topic"
+                placeholder="Short summary shown in the channel header…"
+                value={settingsTopic}
+                onChange={(e) => setSettingsTopic(e.target.value)}
+              />
+
+              <Textarea
+                label="Description"
+                rows={3}
+                placeholder="Detailed purpose, guidelines, or escalation instructions…"
+                value={settingsDescription}
+                onChange={(e) => setSettingsDescription(e.target.value)}
+              />
+
+              <Select
+                label="Posting policy"
+                value={settingsPostingPolicy}
+                onChange={(e) => setSettingsPostingPolicy(e.target.value as "all" | "moderators")}
+              >
+                <option value="all">All channel members can post</option>
+                <option value="moderators">Moderators and admins only</option>
+              </Select>
+
+              <div className="rounded-lg border border-border bg-muted/35 p-3">
+                <Switch
+                  checked={settingsArchived}
+                  onCheckedChange={setSettingsArchived}
+                  label="Archive channel"
+                  description="Archived channels remain readable in history but prevent new messages."
+                />
+              </div>
+            </form>
+          </Modal>
 
           {/* Add Agent Modal */}
           <Modal
@@ -1031,6 +2328,91 @@ export function ChatView({
           </Modal>
         </div>
       )}
+
+      {/* Create Channel Modal */}
+      <Modal
+        open={createChannelOpen}
+        onClose={() => setCreateChannelOpen(false)}
+        title="Create Channel"
+        description="Start a new public channel, private room, or direct message space."
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="touch"
+              onClick={() => setCreateChannelOpen(false)}
+              disabled={creatingChannel}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="create-channel-form"
+              variant="primary"
+              size="touch"
+              disabled={creatingChannel}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>{creatingChannel ? "Creating…" : "Create Channel"}</span>
+            </Button>
+          </>
+        }
+      >
+        <form id="create-channel-form" onSubmit={handleCreateChannel} className="space-y-3">
+          {createChannelError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {createChannelError}
+            </div>
+          )}
+
+          <Input
+            label="Channel name"
+            required
+            placeholder="e.g. Incident Response"
+            value={newChannelName}
+            onChange={(e) => {
+              const val = e.target.value;
+              setNewChannelName(val);
+              if (!slugManuallyEdited) {
+                setNewChannelSlug(slugifyChannelName(val));
+              }
+            }}
+          />
+
+          <Input
+            label="Slug"
+            required
+            placeholder="incident-response"
+            hint="Lowercase letters, numbers, and hyphens only."
+            value={newChannelSlug}
+            onChange={(e) => {
+              setSlugManuallyEdited(true);
+              setNewChannelSlug(e.target.value.toLowerCase());
+            }}
+          />
+
+          <Select
+            label="Channel type"
+            value={newChannelKind}
+            onChange={(e) => setNewChannelKind(e.target.value as ChatChannelKind)}
+          >
+            <option value="public">Public channel (workspace members can join)</option>
+            <option value="private">Private channel (invite only)</option>
+            <option value="dm">Direct message</option>
+          </Select>
+
+          <Input
+            label="Topic"
+            placeholder="Optional channel purpose or guidelines…"
+            value={newChannelTopic}
+            onChange={(e) => setNewChannelTopic(e.target.value)}
+          />
+        </form>
+      </Modal>
     </div>
   );
 }

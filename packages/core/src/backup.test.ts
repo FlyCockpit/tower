@@ -99,7 +99,8 @@ describe("@tower/core encrypted backups & deletion ledger replay", () => {
     const tamperedChunk = structuredClone(bundle);
     const firstChunk = tamperedChunk.chunks[0];
     if (firstChunk) {
-      firstChunk.envelope.ct = `A${firstChunk.envelope.ct.slice(1)}`;
+      const replacementChar = firstChunk.envelope.ct.startsWith("A") ? "B" : "A";
+      firstChunk.envelope.ct = `${replacementChar}${firstChunk.envelope.ct.slice(1)}`;
     }
     const tamperedChunkResult = await verifyEncryptedBackupBundle(tamperedChunk, dek);
     expect(tamperedChunkResult.verified).toBe(false);

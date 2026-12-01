@@ -1,12 +1,12 @@
 # =============================================================================
-# STRICTLY OPTIONAL — Cockpit Tower Legacy IMAP / SMTP Sidecar Gateways
+# STRICTLY OPTIONAL — Cockpit Tower Single-Binary Rust IMAP / SMTP Gateway
 #
 # IMPORTANT:
 #   Core Cockpit Tower runs 100% serverless on Cloudflare (Workers, D1, R2,
 #   Queues, Durable Objects, Cloudflare Realtime) with ZERO VPS or VPN.
 #
 #   Use this Compose file ONLY on an operator-managed VPS/VPN host if you
-#   explicitly want legacy IMAP4rev1 (993/143) or SMTP submission (587/465)
+#   explicitly want legacy IMAP4rev1/rev2 (993/143) or SMTP submission (465/587)
 #   support for desktop/mobile clients.
 #
 #   Start explicitly via profile:
@@ -16,11 +16,11 @@
 name: tower-optional-gateways
 
 services:
-  imap-gateway:
+  tower-gateway:
     profiles: ["optional-gateways"]
     build:
-      context: .
-      dockerfile: Dockerfile.imap
+      context: ./rust
+      dockerfile: Dockerfile
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
@@ -31,47 +31,23 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
     pids_limit: 64
-    mem_limit: 256m
+    mem_limit: 128m
     cpus: 0.5
+    # Submission-only SMTP ports 465/587 and IMAP ports 993/143. Port 25 inbound is never exposed.
     ports:
       - "993:993"
       - "143:143"
-    environment:
-      TOWER_EXPERIMENTAL_GATEWAY: "true"
-      TOWER_WORKER_URL: ${TOWER_WORKER_URL:?Set TOWER_WORKER_URL to your HTTPS Worker URL}
-      TOWER_GATEWAY_ID: ${TOWER_IMAP_GATEWAY_ID:-imap-sidecar-1}
-      TOWER_GATEWAY_HMAC_SECRET: ${TOWER_GATEWAY_HMAC_SECRET:?Set shared 32-byte HMAC secret}
-      TLS_CERT_PATH: /certs/fullchain.pem
-      TLS_KEY_PATH: /certs/privkey.pem
-    volumes:
-      - ${TOWER_TLS_CERT_DIR:-./certs}:/certs:ro
-
-  smtp-gateway:
-    profiles: ["optional-gateways"]
-    build:
-      context: .
-      dockerfile: Dockerfile.smtp
-    restart: unless-stopped
-    user: "10001:10001"
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
-    pids_limit: 64
-    mem_limit: 256m
-    cpus: 0.5
-    # Submission-only ports 587 (STARTTLS) and 465 (SMTPS). Port 25 inbound is never exposed.
-    ports:
-      - "587:587"
       - "465:465"
+      - "587:587"
     environment:
       TOWER_EXPERIMENTAL_GATEWAY: "true"
-      TOWER_WORKER_URL: ${TOWER_WORKER_URL:?Set TOWER_WORKER_URL to your HTTPS Worker URL}
-      TOWER_GATEWAY_ID: ${TOWER_SMTP_GATEWAY_ID:-smtp-sidecar-1}
-      TOWER_GATEWAY_HMAC_SECRET: ${TOWER_GATEWAY_HMAC_SECRET:?Set shared 32-byte HMAC secret}
+      TOWER_UPSTREAM_URL: ${TOWER_UPSTREAM_URL:-${TOWER_WORKER_URL:?Set TOWER_UPSTREAM_URL to your HTTPS Tower URL}}
+      GATEWAY_HMAC_SECRET: ${GATEWAY_HMAC_SECRET:-${TOWER_GATEWAY_HMAC_SECRET:-}}
+      IMAP_TLS_ADDR: "0.0.0.0:993"
+      IMAP_STARTTLS_ADDR: "0.0.0.0:143"
+      SMTP_TLS_ADDR: "0.0.0.0:465"
+      SMTP_STARTTLS_ADDR: "0.0.0.0:587"
+      HEALTH_ADDR: "127.0.0.1:8080"
       TLS_CERT_PATH: /certs/fullchain.pem
       TLS_KEY_PATH: /certs/privkey.pem
     volumes:

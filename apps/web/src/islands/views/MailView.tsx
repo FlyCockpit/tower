@@ -1,21 +1,41 @@
-import type { BulkMailActionType, MailFolderSummary, MailMessageView } from "@tower/contracts";
+import type {
+  BulkMailActionType,
+  MailFolderSummary,
+  MailLabelView,
+  MailMessageView,
+} from "@tower/contracts";
 import { Badge, Button, cn, Modal } from "@tower/ui";
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
+  Ban,
+  Calendar,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
+  FileCode2,
   FileText,
   Folder,
+  FolderInput,
   Forward,
   Inbox,
+  Keyboard,
+  Loader2,
   Mail,
   MailCheck,
   MailOpen,
+  MapPin,
+  MessagesSquare,
   Paperclip,
   PenSquare,
+  Plus,
   Reply,
   ReplyAll,
   Search,
@@ -23,19 +43,76 @@ import {
   ShieldAlert,
   ShieldCheck,
   Star,
+  Tag,
   Trash2,
+  Undo2,
+  User,
+  UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-interface MailViewProps {
+export interface ComposePrefill {
+  to?: string;
+  cc?: string;
+  bcc?: string;
+  subject?: string;
+  text?: string;
+  html?: string;
+  fromAddress?: string;
+  inReplyTo?: string;
+  references?: string[];
+  draftId?: string;
+  draftVersion?: number;
+  attachmentIds?: string[];
+  scheduledAt?: string;
+}
+
+export interface PendingSendJob {
+  jobId: string;
+  messageId?: string;
+  subject: string;
+  to: string[];
+  scheduledAt?: string | null;
+  status: "pending" | "scheduled";
+}
+
+export interface MailViewProps {
   folders: MailFolderSummary[];
   messages: MailMessageView[];
   activeFolder: string;
+  activeMailboxId?: string;
   onSelectFolder: (folderId: string) => void;
-  onOpenCompose: (prefill?: { to?: string; subject?: string }) => void;
+  onOpenCompose: (prefill?: ComposePrefill) => void;
   onUpdateMessage: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  onRefreshMail?: () => Promise<void>;
   onNotify?: (message: string, tone?: "success" | "error" | "info" | "warning") => void;
+  dark?: boolean;
+  conversationViewEnabled?: boolean;
+  keyboardShortcutsEnabled?: boolean;
+  onToggleConversationView?: (enabled: boolean) => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => Promise<void> | void;
+  pendingSendJobs?: PendingSendJob[];
+  onSendJobCancelled?: (jobId: string, draftId?: string) => void;
+}
+
+type MailMessageWithJob = MailMessageView & {
+  sendJobId?: string | null;
+  jobId?: string | null;
+};
+
+interface MailCalendarInvite {
+  uid: string;
+  summary: string;
+  description: string;
+  startsAt: string;
+  endsAt: string;
+  organizer: { name?: string; email: string } | null;
+  location: string;
+  method: string;
+  currentStatus: "accepted" | "tentative" | "declined" | "pending";
 }
 
 type MailAttachmentItem = MailMessageView["attachments"][number] & {
@@ -43,6 +120,38 @@ type MailAttachmentItem = MailMessageView["attachments"][number] & {
   objectKey?: string;
   key?: string;
 };
+
+interface SavedDraftItem {
+  id: string;
+  mailboxId: string;
+  fromAddress?: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  textBody?: string;
+  text?: string;
+  htmlBody?: string | null;
+  html?: string;
+  inReplyTo?: string | null;
+  references?: string[];
+  attachmentIds?: string[];
+  scheduledAt?: string | null;
+  version?: number;
+  revision?: number;
+  updatedAt: string;
+}
+
+const SEARCH_OPERATORS = [
+  "from:",
+  "to:",
+  "subject:",
+  "is:unread",
+  "has:attachment",
+  "after:",
+  "before:",
+  "-term",
+] as const;
 
 const SAFE_PREVIEW_IMAGE_MIMES = new Set([
   "image/png",
@@ -52,6 +161,13 @@ const SAFE_PREVIEW_IMAGE_MIMES = new Set([
   "image/webp",
   "image/avif",
 ]);
+
+const SAFE_RASTER_DATA_URI_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+function isSafeRasterDataUri(uri: string): boolean {
+  return SAFE_RASTER_DATA_URI_RE.test(uri.trim());
+}
 
 function getAttachmentKey(att: MailAttachmentItem): string {
   return att.r2Key || att.objectKey || att.key || att.id;
@@ -78,6 +194,15 @@ function escapeHtmlAttrValue(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
 
+function escapeHtmlText(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 /**
  * Extracts remote HTTPS image URLs from sanitized inbound HTML (`data-tower-remote-src="https://..."`)
  * as well as legacy `data-remote-src` or raw `src="https://..."` attributes (SEC-14).
@@ -101,45 +226,361 @@ export function extractRemoteImageUrls(htmlBody?: string): string[] {
 }
 
 /**
+ * Strips `srcset`, `background`, and `poster` attributes and neutralizes CSS `url(...)`,
+ * `image-set(...)`, and `@import` rules so no unconsented network requests can fire from HTML mail.
+ */
+function stripRemoteMediaAttributesAndCssUrls(htmlBody: string): string {
+  if (!htmlBody) return "";
+  let sanitized = htmlBody.replace(
+    /<([a-z][a-z0-9-]*)\b([^>]*)>/gi,
+    (_full, tag: string, attrs: string) => {
+      const cleanedAttrs = attrs
+        .replace(/\s+(?:srcset|background|poster)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, "")
+        .replace(
+          /(\sstyle\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
+          (_styleFull, prefix: string, dq?: string, sq?: string) => {
+            const rawCss = dq ?? sq ?? "";
+            const safeCss = rawCss
+              .replace(/\b(?:url|image-set)\s*\([^)]*\)/gi, "none")
+              .replace(/@import\b[^;]*(?:;|$)/gi, "");
+            return `${prefix}"${escapeHtmlAttrValue(safeCss)}"`;
+          },
+        );
+      return `<${tag}${cleanedAttrs}>`;
+    },
+  );
+  sanitized = sanitized.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+    (_full, open: string, css: string, close: string) => {
+      const safeCss = css
+        .replace(/\b(?:url|image-set)\s*\([^)]*\)/gi, "none")
+        .replace(/@import\b[^;]*(?:;|$)/gi, "");
+      return `${open}${safeCss}${close}`;
+    },
+  );
+  return sanitized;
+}
+
+/**
  * Rewrites blocked `data-tower-remote-src` (and `data-remote-src` / raw `src="https://..."`)
  * image tags into `src="/api/v1/mail/remote-image?url=..."` when the user opts in (SEC-14).
  */
 export function rewriteRemoteImagesForProxy(htmlBody: string): string {
   if (!htmlBody) return "";
-  return htmlBody.replace(/<img\b([^>]*)>/gi, (full, rawAttrs: string) => {
-    const match =
-      /(?:^|\s)(?:data-tower-remote-src|data-remote-src|src)\s*=\s*(?:"(https:\/\/[^"'\s<>]+)"|'(https:\/\/[^"'\s<>]+)')/i.exec(
-        rawAttrs,
-      );
-    const rawUrl = decodeHtmlAmpersands((match?.[1] ?? match?.[2] ?? "").trim());
-    if (!rawUrl) return full;
+  return stripRemoteMediaAttributesAndCssUrls(htmlBody).replace(
+    /<img\b([^>]*)>/gi,
+    (full, rawAttrs: string) => {
+      const match =
+        /(?:^|\s)(?:data-tower-remote-src|data-remote-src|src)\s*=\s*(?:"(https:\/\/[^"'\s<>]+)"|'(https:\/\/[^"'\s<>]+)')/i.exec(
+          rawAttrs,
+        );
+      const rawUrl = decodeHtmlAmpersands((match?.[1] ?? match?.[2] ?? "").trim());
+      if (!rawUrl) return full;
 
-    const cleanedAttrs = rawAttrs
-      .replace(/\s*\/\s*$/, "")
-      .replace(
-        /(?:^|\s)(?:data-blocked-remote-src|data-tower-remote-src|data-remote-src|src)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi,
-        "",
-      );
-    const proxiedSrc = escapeHtmlAttrValue(buildRemoteImageProxyUrl(rawUrl));
-    return `<img${cleanedAttrs} src="${proxiedSrc}" referrerpolicy="no-referrer" loading="lazy">`;
+      const cleanedAttrs = rawAttrs
+        .replace(/\s*\/\s*$/, "")
+        .replace(
+          /(?:^|\s)(?:data-blocked-remote-src|data-tower-remote-src|data-remote-src|src|srcset)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi,
+          "",
+        );
+      const proxiedSrc = escapeHtmlAttrValue(buildRemoteImageProxyUrl(rawUrl));
+      return `<img${cleanedAttrs} src="${proxiedSrc}" referrerpolicy="no-referrer" loading="lazy">`;
+    },
+  );
+}
+
+function extractImgAttrValue(rawAttrs: string, attrName: string): string {
+  const re = new RegExp(
+    `(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\\x60]+))`,
+    "i",
+  );
+  const m = re.exec(rawAttrs);
+  return decodeHtmlAmpersands((m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim());
+}
+
+function isTrashFolder(folderId: string): boolean {
+  return folderId === "trashed" || folderId === "trash";
+}
+
+function isArchiveFolder(folderId: string): boolean {
+  return folderId === "archived" || folderId === "archive";
+}
+
+function normalizeContentId(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/^cid:/i, "")
+    .replace(/^<+|>+$/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function extractCidReferences(htmlBody?: string): string[] {
+  if (!htmlBody) return [];
+  const cids: string[] = [];
+  const seen = new Set<string>();
+  const pattern =
+    /<img\b[^>]*\bsrc\s*=\s*(?:"(cid:[^"'\s<>]+)"|'(cid:[^"'\s<>]+)'|(cid:[^\s"'=<>`]+))/gi;
+  let match = pattern.exec(htmlBody);
+  while (match !== null && cids.length < 24) {
+    const raw = decodeHtmlAmpersands((match[1] ?? match[2] ?? match[3] ?? "").trim());
+    const normalized = normalizeContentId(raw);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      cids.push(normalized);
+    }
+    match = pattern.exec(htmlBody);
+  }
+  return cids;
+}
+
+function hasCalendarAttachment(msg: MailMessageView): boolean {
+  return msg.attachments.some((att) => {
+    const mime = att.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+    const name = att.filename.trim().toLowerCase();
+    return mime === "text/calendar" || mime === "application/ics" || name.endsWith(".ics");
   });
 }
 
-function extractProxiedImageSrcs(proxiedHtml: string): string[] {
-  if (!proxiedHtml) return [];
-  const srcs: string[] = [];
-  const seen = new Set<string>();
-  const pattern = /<img\b[^>]*\bsrc\s*=\s*"(\/api\/v1\/mail\/remote-image\?url=[^"'\s<>]+)"/gi;
-  let match = pattern.exec(proxiedHtml);
-  while (match !== null && srcs.length < 12) {
-    const candidate = decodeHtmlAmpersands((match[1] ?? "").trim());
-    if (candidate && !seen.has(candidate)) {
-      seen.add(candidate);
-      srcs.push(candidate);
-    }
-    match = pattern.exec(proxiedHtml);
+function formatInviteRange(startsAt: string, endsAt: string): string {
+  const start = new Date(startsAt);
+  const end = new Date(endsAt);
+  if (Number.isNaN(start.getTime())) return startsAt;
+  const datePart = start.toLocaleDateString([], {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  const startTime = start.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (Number.isNaN(end.getTime())) return `${datePart} · ${startTime}`;
+  const sameDay = start.toDateString() === end.toDateString();
+  const endTime = end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (sameDay) {
+    return `${datePart} · ${startTime} – ${endTime}`;
   }
-  return srcs;
+  const endDate = end.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+  return `${datePart} ${startTime} – ${endDate} ${endTime}`;
+}
+
+function inlineProxiedImageDataUris(
+  htmlBody: string,
+  dataUriByRemoteUrl: Record<string, string>,
+  cidDataUriById: Record<string, string>,
+): string {
+  if (!htmlBody) return "";
+  return htmlBody.replace(/<img\b([^>]*)>/gi, (_full, rawAttrs: string) => {
+    const existingSrc = extractImgAttrValue(rawAttrs, "src");
+    const remoteMatch =
+      /(?:^|\s)(?:data-tower-remote-src|data-remote-src|src)\s*=\s*(?:"(https:\/\/[^"'\s<>]+)"|'(https:\/\/[^"'\s<>]+)')/i.exec(
+        rawAttrs,
+      );
+    const rawUrl = decodeHtmlAmpersands((remoteMatch?.[1] ?? remoteMatch?.[2] ?? "").trim());
+    const cleanedAttrs = rawAttrs
+      .replace(/\s*\/\s*$/, "")
+      .replace(
+        /(?:^|\s)(?:data-blocked-remote-src|data-tower-remote-src|data-remote-src|src|srcset)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi,
+        "",
+      );
+
+    if (existingSrc && /^cid:/i.test(existingSrc)) {
+      const cidKey = normalizeContentId(existingSrc);
+      const cidDataUri = cidDataUriById[cidKey];
+      if (cidDataUri && isSafeRasterDataUri(cidDataUri)) {
+        return `<img${cleanedAttrs} src="${escapeHtmlAttrValue(cidDataUri)}" loading="lazy">`;
+      }
+      return `<img${cleanedAttrs} alt="[Inline image]">`;
+    }
+
+    if (rawUrl) {
+      const candidateDataUri = dataUriByRemoteUrl[rawUrl];
+      if (candidateDataUri && isSafeRasterDataUri(candidateDataUri)) {
+        return `<img${cleanedAttrs} src="${escapeHtmlAttrValue(candidateDataUri)}" referrerpolicy="no-referrer" loading="lazy">`;
+      }
+      return `<img${cleanedAttrs} alt="[Loading proxied image]">`;
+    }
+
+    if (existingSrc && isSafeRasterDataUri(existingSrc)) {
+      return `<img${cleanedAttrs} src="${escapeHtmlAttrValue(existingSrc)}" loading="lazy">`;
+    }
+    return `<img${cleanedAttrs} alt="[Image blocked]">`;
+  });
+}
+
+function stripUnloadedRemoteImgSrcs(
+  htmlBody: string,
+  cidDataUriById: Record<string, string>,
+): string {
+  if (!htmlBody) return "";
+  return htmlBody.replace(/<img\b([^>]*)>/gi, (_full, rawAttrs: string) => {
+    const existingSrc = extractImgAttrValue(rawAttrs, "src");
+    const cleaned = rawAttrs
+      .replace(/\s*\/\s*$/, "")
+      .replace(/(?:^|\s)(?:src|srcset)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, "");
+    if (existingSrc && /^cid:/i.test(existingSrc)) {
+      const cidKey = normalizeContentId(existingSrc);
+      const cidDataUri = cidDataUriById[cidKey];
+      if (cidDataUri && isSafeRasterDataUri(cidDataUri)) {
+        return `<img${cleaned} src="${escapeHtmlAttrValue(cidDataUri)}" loading="lazy">`;
+      }
+      return `<img${cleaned} alt="[Inline image]">`;
+    }
+    if (existingSrc && isSafeRasterDataUri(existingSrc)) {
+      return `<img${cleaned} src="${escapeHtmlAttrValue(existingSrc)}">`;
+    }
+    return `<img${cleaned} alt="[Remote image blocked]">`;
+  });
+}
+
+/**
+ * Wraps quoted <blockquote> sections in native zero-JS <details> disclosures so quoted threads
+ * stay collapsible inside a script-free sandboxed iframe.
+ */
+function wrapCollapsibleHtmlQuotes(htmlBody: string): string {
+  return htmlBody.replace(
+    /<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi,
+    (match) =>
+      `<details class="tower-quote"><summary class="tower-quote-summary">Show quoted text</summary>${match}</details>`,
+  );
+}
+
+function buildSandboxedEmailSrcDoc(
+  htmlBody: string,
+  options: {
+    dark: boolean;
+    allowRemoteImages: boolean;
+    dataUriByRemoteUrl: Record<string, string>;
+    cidDataUriById?: Record<string, string>;
+  },
+): string {
+  const scrubbedHtml = stripRemoteMediaAttributesAndCssUrls(htmlBody);
+  const cidMap = options.cidDataUriById ?? {};
+  const withImages = options.allowRemoteImages
+    ? inlineProxiedImageDataUris(scrubbedHtml, options.dataUriByRemoteUrl, cidMap)
+    : stripUnloadedRemoteImgSrcs(scrubbedHtml, cidMap);
+  const processedBody = wrapCollapsibleHtmlQuotes(withImages);
+
+  const bg = options.dark ? "#0e131a" : "#ffffff";
+  const fg = options.dark ? "#e6edf3" : "#111827";
+  const muted = options.dark ? "#94a3b8" : "#4b5563";
+  const border = options.dark ? "#243041" : "#e5e7eb";
+  const link = options.dark ? "#60a5fa" : "#2563eb";
+  const quoteBg = options.dark ? "#131b26" : "#f8fafc";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<base target="_blank">
+<style>
+  :root { color-scheme: ${options.dark ? "dark" : "light"}; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: ${bg};
+    color: ${fg};
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  body { padding: 14px 16px; }
+  a { color: ${link}; text-decoration: underline; }
+  img { max-width: 100%; height: auto; border-radius: 6px; }
+  table { max-width: 100%; border-collapse: collapse; }
+  pre, code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    white-space: pre-wrap;
+  }
+  blockquote {
+    margin: 8px 0;
+    padding: 6px 12px;
+    border-left: 3px solid ${border};
+    color: ${muted};
+    background: ${quoteBg};
+    border-radius: 0 6px 6px 0;
+  }
+  details.tower-quote {
+    margin: 12px 0 4px;
+    border: 1px solid ${border};
+    border-radius: 8px;
+    padding: 4px 10px;
+    background: ${quoteBg};
+  }
+  summary.tower-quote-summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: ${muted};
+    user-select: none;
+    padding: 4px 0;
+  }
+  hr { border: 0; border-top: 1px solid ${border}; margin: 12px 0; }
+</style>
+</head>
+<body>${processedBody}</body>
+</html>`;
+}
+
+function splitPlainTextQuotes(text: string): { mainText: string; quotedText: string | null } {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    const isQuoteLead =
+      /^On .+ wrote:$/i.test(trimmed) ||
+      /^-{3,}\s*Original Message\s*-{3,}$/i.test(trimmed) ||
+      /^-{3,}\s*Forwarded message\s*-{3,}$/i.test(trimmed);
+    if (isQuoteLead && i > 0) {
+      return {
+        mainText: lines.slice(0, i).join("\n").trimEnd(),
+        quotedText: lines.slice(i).join("\n"),
+      };
+    }
+    if (trimmed.startsWith(">") && i > 0) {
+      const remaining = lines.slice(i);
+      const mostlyQuoted = remaining.filter(
+        (l) => l.trim().startsWith(">") || l.trim() === "",
+      ).length;
+      if (mostlyQuoted >= Math.max(1, Math.floor(remaining.length * 0.7))) {
+        return {
+          mainText: lines.slice(0, i).join("\n").trimEnd(),
+          quotedText: remaining.join("\n"),
+        };
+      }
+    }
+  }
+  return { mainText: text, quotedText: null };
+}
+
+function extractUnsubscribeUrl(header?: string | null): string | null {
+  if (!header) return null;
+  const matches = header.match(/<([^>]+)>/g);
+  const candidates = matches
+    ? matches.map((m) => m.slice(1, -1).trim())
+    : header.split(",").map((s) => s.trim());
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch {
+      // ignore invalid entries
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate.toLowerCase().startsWith("mailto:")) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function parseFilenameFromDisposition(header: string | null): string | null {
@@ -191,7 +632,7 @@ function buildRfc5322Eml(msg: MailMessageView): string {
     ...(ccHeader ? [`Cc: ${ccHeader}`] : []),
     `Date: ${dateHeader}`,
     `Subject: ${subjectHeader}`,
-    `Message-ID: <${sanitizeHeaderValue(msg.id)}@tower.local>`,
+    `Message-ID: ${msg.rfcMessageId ? sanitizeHeaderValue(msg.rfcMessageId) : `<${sanitizeHeaderValue(msg.id)}@tower.local>`}`,
     "MIME-Version: 1.0",
     'Content-Type: text/plain; charset="UTF-8"',
     "Content-Transfer-Encoding: 8bit",
@@ -210,34 +651,171 @@ function toSafeFilename(subject: string, fallbackId: string): string {
   return `${slug || fallbackId}.eml`;
 }
 
-function uniqueReplyAllRecipients(msg: MailMessageView): string {
-  const seen = new Set<string>();
-  const list: string[] = [];
-  for (const addr of [msg.fromAddress, ...msg.to, ...msg.cc]) {
+function uniqueReplyAllRecipients(msg: MailMessageView): { to: string; cc: string } {
+  const toList = [msg.fromAddress.trim()].filter(Boolean);
+  const seen = new Set(toList.map((a) => a.toLowerCase()));
+  const ccList: string[] = [];
+  for (const addr of [...msg.to, ...msg.cc]) {
     const trimmed = addr.trim();
     const key = trimmed.toLowerCase();
     if (trimmed && !seen.has(key)) {
       seen.add(key);
-      list.push(trimmed);
+      ccList.push(trimmed);
     }
   }
-  return list.join(", ");
+  return { to: toList.join(", "), cc: ccList.join(", ") };
+}
+
+function buildReplyReferences(msg: MailMessageView): {
+  inReplyTo?: string;
+  references: string[];
+} {
+  const refs = new Set<string>(msg.references ?? []);
+  if (msg.rfcMessageId) {
+    refs.add(msg.rfcMessageId);
+  }
+  return {
+    ...(msg.rfcMessageId ? { inReplyTo: msg.rfcMessageId } : {}),
+    references: Array.from(refs),
+  };
+}
+
+function buildReplyQuote(msg: MailMessageView): { text: string; html: string } {
+  const dateLabel = new Date(msg.receivedAt).toLocaleString();
+  const bodyText = msg.textBody || msg.snippet || "";
+  const quotedLines = bodyText
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  const text = `\n\nOn ${dateLabel}, ${msg.fromName} <${msg.fromAddress}> wrote:\n${quotedLines}`;
+  const html = `<p></p><blockquote><p>On ${escapeHtmlText(dateLabel)}, ${escapeHtmlText(msg.fromName)} &lt;${escapeHtmlText(msg.fromAddress)}&gt; wrote:</p><p>${escapeHtmlText(bodyText).replaceAll("\n", "<br>")}</p></blockquote>`;
+  return { text, html };
+}
+
+function buildForwardQuote(msg: MailMessageView): { text: string; html: string } {
+  const dateLabel = new Date(msg.receivedAt).toLocaleString();
+  const bodyText = msg.textBody || msg.snippet || "";
+  const text = [
+    "",
+    "",
+    "---------- Forwarded message ----------",
+    `From: ${msg.fromName} <${msg.fromAddress}>`,
+    `Date: ${dateLabel}`,
+    `Subject: ${msg.subject}`,
+    `To: ${msg.to.join(", ")}`,
+    "",
+    bodyText,
+  ].join("\n");
+  const html = `<p></p><blockquote><p><strong>---------- Forwarded message ----------</strong><br>From: ${escapeHtmlText(msg.fromName)} &lt;${escapeHtmlText(msg.fromAddress)}&gt;<br>Date: ${escapeHtmlText(dateLabel)}<br>Subject: ${escapeHtmlText(msg.subject)}<br>To: ${escapeHtmlText(msg.to.join(", "))}</p><p>${escapeHtmlText(bodyText).replaceAll("\n", "<br>")}</p></blockquote>`;
+  return { text, html };
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === "string") resolve(reader.result);
+      else reject(new Error("Failed to encode blob"));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader error"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function estimateIframeHeight(html: string, expanded: boolean): number {
+  if (expanded) return 680;
+  const approxLines = Math.max(8, Math.ceil(html.length / 95));
+  return Math.min(540, Math.max(260, approxLines * 18));
 }
 
 export function MailView({
   folders,
   messages,
   activeFolder,
+  activeMailboxId,
   onSelectFolder,
   onOpenCompose,
   onUpdateMessage,
+  onRefreshMail,
   onNotify,
+  dark,
+  conversationViewEnabled,
+  keyboardShortcutsEnabled = true,
+  onToggleConversationView,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  pendingSendJobs = [],
+  onSendJobCancelled,
 }: MailViewProps) {
+  const resolvedMailboxId = activeMailboxId || messages[0]?.mailboxId || "mb_primary";
   const [search, setSearch] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [searchResults, setSearchResults] = useState<MailMessageView[] | null>(null);
+  const [searchNextCursor, setSearchNextCursor] = useState<string | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchLoadingMore, setSearchLoadingMore] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+
   const [selectedId, setSelectedId] = useState<string | null>(messages[0]?.id ?? null);
   const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
   const [bulkPending, setBulkPending] = useState(false);
+  const [bulkFolderTarget, setBulkFolderTarget] = useState("");
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [purgeTargetIds, setPurgeTargetIds] = useState<string[] | null>(null);
+  const [purgingSingleId, setPurgingSingleId] = useState<string | null>(null);
+  const [legalHoldWarning, setLegalHoldWarning] = useState<string | null>(null);
+
   const [showRemoteImagesFor, setShowRemoteImagesFor] = useState<Record<string, boolean>>({});
+  const [proxiedDataUrisByMsg, setProxiedDataUrisByMsg] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [cidDataUrisByMsg, setCidDataUrisByMsg] = useState<Record<string, Record<string, string>>>(
+    {},
+  );
+  const [viewModeByMsg, setViewModeByMsg] = useState<Record<string, "html" | "text">>({});
+  const [expandedPlainQuotes, setExpandedPlainQuotes] = useState<Record<string, boolean>>({});
+  const [expandedReaderIframe, setExpandedReaderIframe] = useState<Record<string, boolean>>({});
+
+  const [conversationMode, setConversationMode] = useState(conversationViewEnabled ?? false);
+  const [threadMessages, setThreadMessages] = useState<MailMessageView[] | null>(null);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [expandedThreadIds, setExpandedThreadIds] = useState<Record<string, boolean>>({});
+
+  const [drafts, setDrafts] = useState<SavedDraftItem[]>([]);
+  const [draftsLoading, setDraftsLoading] = useState(false);
+  const [selectedDraftId, setSelectedDraftId] = useState<string | null>(null);
+  const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
+
+  const [spamPanelOpen, setSpamPanelOpen] = useState(false);
+  const [unsubscribeModalUrl, setUnsubscribeModalUrl] = useState<string | null>(null);
+  const [blockedSenders, setBlockedSenders] = useState<Record<string, boolean>>({});
+  const [blockingSender, setBlockingSender] = useState(false);
+
+  const [labelPopoverOpen, setLabelPopoverOpen] = useState(false);
+  const [mailboxLabels, setMailboxLabels] = useState<MailLabelView[]>([]);
+  const [newLabelInput, setNewLabelInput] = useState("");
+
+  // Inline Sender Contact Popover state
+  const [senderPopoverMsgId, setSenderPopoverMsgId] = useState<string | null>(null);
+  const [addingSenderContact, setAddingSenderContact] = useState(false);
+  const [addedContactEmails, setAddedContactEmails] = useState<Record<string, boolean>>({});
+
+  // Calendar Invite RSVP state
+  const [rsvpByMessageId, setRsvpByMessageId] = useState<Record<string, MailCalendarInvite | null>>(
+    {},
+  );
+  const [rsvpLoadingMsgId, setRsvpLoadingMsgId] = useState<string | null>(null);
+  const [rsvpSubmittingStatus, setRsvpSubmittingStatus] = useState<
+    "accepted" | "tentative" | "declined" | null
+  >(null);
+
+  // Cancel Scheduled / Pending Send state
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+
   const [snoozedUntilById, setSnoozedUntilById] = useState<Record<string, string>>({});
   const [mobileShowReader, setMobileShowReader] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<{
@@ -246,6 +824,7 @@ export function MailView({
     attachment: MailAttachmentItem;
   } | null>(null);
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewTextContent, setPreviewTextContent] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [downloadingAttachmentKey, setDownloadingAttachmentKey] = useState<string | null>(null);
@@ -257,15 +836,216 @@ export function MailView({
         textBody: string;
         htmlBody?: string;
         attachments?: MailMessageView["attachments"];
+        spamReasons?: string[];
+        listUnsubscribe?: string | null;
+        rfcMessageId?: string | null;
+        references?: string[];
       }
     >
   >({});
   const [loadingBodyId, setLoadingBodyId] = useState<string | null>(null);
   const fetchedBodyIdsRef = useRef<Set<string>>(new Set());
+  const attemptedRemoteImagesRef = useRef<Set<string>>(new Set());
+  const attemptedCidImagesRef = useRef<Set<string>>(new Set());
+  const fetchedRsvpIdsRef = useRef<Set<string>>(new Set());
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (typeof conversationViewEnabled === "boolean") {
+      setConversationMode(conversationViewEnabled);
+    }
+  }, [conversationViewEnabled]);
+
+  const isDarkTheme =
+    dark ??
+    (typeof document !== "undefined" && document.documentElement.classList.contains("dark"));
+
+  const isMessageSnoozed = useCallback(
+    (m: MailMessageView): boolean => {
+      const until = snoozedUntilById[m.id] ?? m.snoozedUntil;
+      if (!until) return false;
+      const ts = Date.parse(until);
+      return Number.isFinite(ts) && ts > Date.now();
+    },
+    [snoozedUntilById],
+  );
+
+  // Ensure Starred and Snoozed pills always appear in the folder rail with live counts
+  const displayFolders = useMemo(() => {
+    const result = [...folders];
+    const hasStarred = result.some((f) => f.id === "starred");
+    const hasSnoozed = result.some((f) => f.id === "snoozed");
+    if (!hasStarred || !hasSnoozed) {
+      const inboxIdx = result.findIndex((f) => f.id === "inbox");
+      let insertAt = inboxIdx >= 0 ? inboxIdx + 1 : 0;
+      if (!hasStarred) {
+        const starredMsgs = messages.filter((m) => m.starred && m.status !== "trashed");
+        result.splice(insertAt, 0, {
+          id: "starred",
+          name: "Starred",
+          kind: "system",
+          unreadCount: starredMsgs.filter((m) => !m.read).length,
+          totalCount: starredMsgs.length,
+        });
+        insertAt += 1;
+      } else {
+        const starredIdx = result.findIndex((f) => f.id === "starred");
+        if (starredIdx >= 0) insertAt = starredIdx + 1;
+      }
+      if (!hasSnoozed) {
+        const snoozedMsgs = messages.filter((m) => m.status !== "trashed" && isMessageSnoozed(m));
+        result.splice(insertAt, 0, {
+          id: "snoozed",
+          name: "Snoozed",
+          kind: "system",
+          unreadCount: snoozedMsgs.filter((m) => !m.read).length,
+          totalCount: snoozedMsgs.length,
+        });
+      }
+    }
+    return result;
+  }, [folders, messages, isMessageSnoozed]);
+
+  const customFolders = useMemo(() => folders.filter((f) => f.kind === "custom"), [folders]);
+
+  // Live FTS5 Search (debounced 250ms)
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setSearchResults(null);
+      setSearchNextCursor(null);
+      setSearchLoading(false);
+      setSearchError(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setSearchLoading(true);
+    setSearchError(false);
+
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        mailboxId: resolvedMailboxId,
+        q: trimmed,
+        includeBody: "false",
+        limit: "50",
+      });
+      void fetch(`/api/v1/mail/messages?${params.toString()}`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = (await res.json()) as {
+            messages?: MailMessageView[];
+            nextCursor?: string | null;
+          };
+          if (!controller.signal.aborted) {
+            setSearchResults(Array.isArray(data.messages) ? data.messages : []);
+            setSearchNextCursor(typeof data.nextCursor === "string" ? data.nextCursor : null);
+            setSearchError(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSearchError(true);
+            setSearchResults(null);
+            setSearchNextCursor(null);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setSearchLoading(false);
+          }
+        });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [search, resolvedMailboxId]);
+
+  const handleLoadMoreSearch = useCallback(async () => {
+    const trimmed = search.trim();
+    if (!trimmed || !searchNextCursor || searchLoadingMore) return;
+    setSearchLoadingMore(true);
+    try {
+      const params = new URLSearchParams({
+        mailboxId: resolvedMailboxId,
+        q: trimmed,
+        includeBody: "false",
+        limit: "50",
+        cursor: searchNextCursor,
+      });
+      const res = await fetch(`/api/v1/mail/messages?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        messages?: MailMessageView[];
+        nextCursor?: string | null;
+      };
+      const incoming = Array.isArray(data.messages) ? data.messages : [];
+      setSearchResults((prev) => {
+        const base = prev ?? [];
+        const seen = new Set(base.map((m) => m.id));
+        return [...base, ...incoming.filter((m) => !seen.has(m.id))];
+      });
+      setSearchNextCursor(typeof data.nextCursor === "string" ? data.nextCursor : null);
+    } finally {
+      setSearchLoadingMore(false);
+    }
+  }, [search, searchNextCursor, searchLoadingMore, resolvedMailboxId]);
+
+  // Fetch saved drafts when Drafts folder is selected
+  const fetchDrafts = useCallback(async () => {
+    setDraftsLoading(true);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/drafts?mailboxId=${encodeURIComponent(resolvedMailboxId)}`,
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as { drafts?: SavedDraftItem[] };
+      const list = Array.isArray(data.drafts) ? data.drafts : [];
+      setDrafts(list);
+      setSelectedDraftId((curr) =>
+        curr && list.some((d) => d.id === curr) ? curr : (list[0]?.id ?? null),
+      );
+    } catch {
+      // offline fallback
+    } finally {
+      setDraftsLoading(false);
+    }
+  }, [resolvedMailboxId]);
+
+  useEffect(() => {
+    if (activeFolder !== "drafts") return;
+    void fetchDrafts();
+  }, [activeFolder, fetchDrafts]);
+
+  // Fetch mailbox labels for Label Tagger popover
+  useEffect(() => {
+    if (!labelPopoverOpen) return;
+    const controller = new AbortController();
+    void fetch(`/api/v1/mail/labels?mailboxId=${encodeURIComponent(resolvedMailboxId)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as { labels?: MailLabelView[] };
+        if (Array.isArray(data.labels)) {
+          setMailboxLabels(data.labels);
+        }
+      })
+      .catch(() => {
+        // graceful fallback to labels on existing messages
+      });
+    return () => controller.abort();
+  }, [labelPopoverOpen, resolvedMailboxId]);
+
+  // Sandboxed attachment preview (raster images, PDF, plain text)
   useEffect(() => {
     if (!previewAttachment) {
       setPreviewBlobUrl(null);
+      setPreviewPdfUrl(null);
       setPreviewTextContent(null);
       setPreviewLoading(false);
       return;
@@ -274,10 +1054,13 @@ export function MailView({
     const { attachment, mailboxId } = previewAttachment;
     const baseMime = attachment.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
     const isSafeRaster = SAFE_PREVIEW_IMAGE_MIMES.has(baseMime);
-    const isPlainText = baseMime === "text/plain";
+    const isPdf = baseMime === "application/pdf";
+    const isPlainText =
+      baseMime === "text/plain" || baseMime === "text/csv" || baseMime === "application/json";
 
-    if (!isSafeRaster && !isPlainText) {
+    if (!isSafeRaster && !isPdf && !isPlainText) {
       setPreviewBlobUrl(null);
+      setPreviewPdfUrl(null);
       setPreviewTextContent(null);
       setPreviewLoading(false);
       return;
@@ -287,6 +1070,7 @@ export function MailView({
     let createdObjectUrl: string | null = null;
     setPreviewLoading(true);
     setPreviewBlobUrl(null);
+    setPreviewPdfUrl(null);
     setPreviewTextContent(null);
 
     void fetch(buildAttachmentUrl(attachment, mailboxId, false), {
@@ -299,6 +1083,12 @@ export function MailView({
           if (controller.signal.aborted) return;
           createdObjectUrl = URL.createObjectURL(blob);
           setPreviewBlobUrl(createdObjectUrl);
+        } else if (isPdf) {
+          const rawBlob = await res.blob();
+          if (controller.signal.aborted) return;
+          const pdfBlob = new Blob([rawBlob], { type: "application/pdf" });
+          createdObjectUrl = URL.createObjectURL(pdfBlob);
+          setPreviewPdfUrl(createdObjectUrl);
         } else if (isPlainText) {
           const text = await res.text();
           if (controller.signal.aborted) return;
@@ -322,40 +1112,61 @@ export function MailView({
     };
   }, [previewAttachment]);
 
-  const filtered = messages.filter((m) => {
-    const folderMatch =
-      activeFolder === "inbox"
-        ? m.status === "received" && m.folderId === null
-        : activeFolder === "starred"
-          ? m.starred && m.status !== "trashed"
-          : activeFolder === "sent"
-            ? m.status === "sent" || m.status === "queued"
-            : activeFolder === "drafts"
-              ? m.status === "draft"
-              : activeFolder === "archived"
-                ? m.status === "archived"
-                : activeFolder === "spam"
-                  ? m.status === "spam"
-                  : activeFolder === "trash"
-                    ? m.status === "trashed"
-                    : m.folderId === activeFolder && m.status !== "trashed";
-    if (!folderMatch) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    if (q.startsWith("label:")) {
-      const target = q.slice(6).trim();
-      return m.labels.some((l) => l.toLowerCase() === target);
+  const isDraftsView = activeFolder === "drafts" && search.trim().length === 0;
+
+  const filtered = useMemo(() => {
+    const q = search.trim();
+    if (q.length > 0 && searchResults !== null && !searchError) {
+      return searchResults;
     }
-    const cachedText = loadedBodiesById[m.id]?.textBody ?? "";
-    return (
-      m.subject.toLowerCase().includes(q) ||
-      m.fromName.toLowerCase().includes(q) ||
-      m.fromAddress.toLowerCase().includes(q) ||
-      m.snippet.toLowerCase().includes(q) ||
-      m.textBody.toLowerCase().includes(q) ||
-      cachedText.toLowerCase().includes(q)
-    );
-  });
+
+    return messages.filter((m) => {
+      const folderMatch =
+        q.length > 0
+          ? true
+          : activeFolder === "inbox"
+            ? m.status === "received" && m.folderId === null && !isMessageSnoozed(m)
+            : activeFolder === "starred"
+              ? m.starred && m.status !== "trashed"
+              : activeFolder === "snoozed"
+                ? m.status !== "trashed" && isMessageSnoozed(m)
+                : activeFolder === "sent"
+                  ? m.status === "sent" || m.status === "queued"
+                  : activeFolder === "drafts"
+                    ? m.status === "draft"
+                    : isArchiveFolder(activeFolder)
+                      ? m.status === "archived"
+                      : activeFolder === "spam"
+                        ? m.status === "spam"
+                        : isTrashFolder(activeFolder)
+                          ? m.status === "trashed"
+                          : m.folderId === activeFolder && m.status !== "trashed";
+      if (!folderMatch) return false;
+      const lowerQ = q.toLowerCase();
+      if (!lowerQ) return true;
+      if (lowerQ.startsWith("label:")) {
+        const target = lowerQ.slice(6).trim();
+        return m.labels.some((l) => l.toLowerCase() === target);
+      }
+      const cachedText = loadedBodiesById[m.id]?.textBody ?? "";
+      return (
+        m.subject.toLowerCase().includes(lowerQ) ||
+        m.fromName.toLowerCase().includes(lowerQ) ||
+        m.fromAddress.toLowerCase().includes(lowerQ) ||
+        m.snippet.toLowerCase().includes(lowerQ) ||
+        m.textBody.toLowerCase().includes(lowerQ) ||
+        cachedText.toLowerCase().includes(lowerQ)
+      );
+    });
+  }, [
+    messages,
+    activeFolder,
+    search,
+    searchResults,
+    searchError,
+    loadedBodiesById,
+    isMessageSnoozed,
+  ]);
 
   const rawActiveMessage = filtered.find((m) => m.id === selectedId) ?? filtered[0] ?? null;
   const cachedActiveBody = rawActiveMessage ? loadedBodiesById[rawActiveMessage.id] : undefined;
@@ -364,12 +1175,21 @@ export function MailView({
         ...rawActiveMessage,
         textBody: rawActiveMessage.textBody || cachedActiveBody?.textBody || "",
         htmlBody: rawActiveMessage.htmlBody ?? cachedActiveBody?.htmlBody,
+        spamReasons: rawActiveMessage.spamReasons ?? cachedActiveBody?.spamReasons,
+        listUnsubscribe: rawActiveMessage.listUnsubscribe ?? cachedActiveBody?.listUnsubscribe,
+        rfcMessageId: rawActiveMessage.rfcMessageId ?? cachedActiveBody?.rfcMessageId,
+        references: rawActiveMessage.references ?? cachedActiveBody?.references,
         attachments:
           rawActiveMessage.attachments.length > 0
             ? rawActiveMessage.attachments
             : (cachedActiveBody?.attachments ?? rawActiveMessage.attachments),
       }
     : null;
+
+  const activeDraft = useMemo(
+    () => drafts.find((d) => d.id === selectedDraftId) ?? drafts[0] ?? null,
+    [drafts, selectedDraftId],
+  );
 
   // Lazy-load full message body once per message ID when workspace returned header-only summaries.
   useEffect(() => {
@@ -406,11 +1226,16 @@ export function MailView({
             textBody,
             ...(htmlBody ? { htmlBody } : {}),
             ...(Array.isArray(full.attachments) ? { attachments: full.attachments } : {}),
+            ...(Array.isArray(full.spamReasons) ? { spamReasons: full.spamReasons } : {}),
+            ...(full.listUnsubscribe !== undefined
+              ? { listUnsubscribe: full.listUnsubscribe }
+              : {}),
+            ...(full.rfcMessageId !== undefined ? { rfcMessageId: full.rfcMessageId } : {}),
+            ...(Array.isArray(full.references) ? { references: full.references } : {}),
           },
         }));
       })
       .catch(() => {
-        // Allow retry on transient network abort; offline preview gracefully falls back to snippet.
         if (controller.signal.aborted) {
           fetchedBodyIdsRef.current.delete(messageId);
         }
@@ -425,6 +1250,352 @@ export function MailView({
       controller.abort();
     };
   }, [rawActiveMessage, loadedBodiesById]);
+
+  // Fetch conversation thread messages when Conversation View is enabled
+  useEffect(() => {
+    if (!conversationMode || !activeMessage?.threadId || isDraftsView) {
+      setThreadMessages(null);
+      setThreadLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setThreadLoading(true);
+    const params = new URLSearchParams();
+    if (activeMessage.mailboxId) params.set("mailboxId", activeMessage.mailboxId);
+    const url = `/api/v1/mail/threads/${encodeURIComponent(activeMessage.threadId)}?${params.toString()}`;
+
+    void fetch(url, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as { messages?: MailMessageView[] };
+        if (Array.isArray(data.messages) && !controller.signal.aborted) {
+          const sorted = [...data.messages].sort(
+            (a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt),
+          );
+          setThreadMessages(sorted);
+          const latest = sorted[sorted.length - 1];
+          if (latest) {
+            setExpandedThreadIds({ [latest.id]: true, [activeMessage.id]: true });
+          }
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setThreadMessages(null);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setThreadLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [
+    conversationMode,
+    activeMessage?.id,
+    activeMessage?.threadId,
+    activeMessage?.mailboxId,
+    isDraftsView,
+  ]);
+
+  // Fetch opted-in remote images via authenticated Tower SSRF-safe raster proxy and inline as validated raster data: URIs
+  useEffect(() => {
+    if (!activeMessage) return;
+    if (!showRemoteImagesFor[activeMessage.id] || !activeMessage.htmlBody) return;
+    const remoteUrls = extractRemoteImageUrls(activeMessage.htmlBody);
+    if (remoteUrls.length === 0) return;
+
+    const existingMap = proxiedDataUrisByMsg[activeMessage.id] ?? {};
+    const pendingUrls = remoteUrls.filter(
+      (u) => !existingMap[u] && !attemptedRemoteImagesRef.current.has(`${activeMessage.id}:${u}`),
+    );
+    if (pendingUrls.length === 0) return;
+
+    for (const u of pendingUrls) {
+      attemptedRemoteImagesRef.current.add(`${activeMessage.id}:${u}`);
+    }
+
+    const controller = new AbortController();
+    void Promise.all(
+      pendingUrls.map(async (rawUrl) => {
+        try {
+          const res = await fetch(buildRemoteImageProxyUrl(rawUrl), {
+            signal: controller.signal,
+          });
+          if (!res.ok || controller.signal.aborted) return null;
+          const contentType =
+            res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+          if (!SAFE_PREVIEW_IMAGE_MIMES.has(contentType)) return null;
+          const rawBlob = await res.blob();
+          const typedBlob = new Blob([rawBlob], { type: contentType });
+          const dataUrl = await blobToDataUrl(typedBlob);
+          if (!isSafeRasterDataUri(dataUrl)) return null;
+          return [rawUrl, dataUrl] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (controller.signal.aborted) return;
+      const resolved = entries.filter((e): e is readonly [string, string] => e !== null);
+      if (resolved.length === 0) return;
+      setProxiedDataUrisByMsg((prev) => ({
+        ...prev,
+        [activeMessage.id]: {
+          ...(prev[activeMessage.id] ?? {}),
+          ...Object.fromEntries(resolved),
+        },
+      }));
+    });
+
+    return () => controller.abort();
+  }, [activeMessage, showRemoteImagesFor, proxiedDataUrisByMsg]);
+
+  // Resolve cid:<contentId> inline images from authenticated attachment downloads into validated raster data: URIs
+  useEffect(() => {
+    const candidateMessages: MailMessageView[] = [];
+    if (activeMessage) candidateMessages.push(activeMessage);
+    if (conversationMode && threadMessages) {
+      for (const tm of threadMessages) {
+        if (!candidateMessages.some((m) => m.id === tm.id)) {
+          candidateMessages.push(tm);
+        }
+      }
+    }
+    if (candidateMessages.length === 0) return;
+
+    const workItems: Array<{
+      msgId: string;
+      mailboxId: string;
+      cid: string;
+      attachment: MailAttachmentItem;
+    }> = [];
+
+    for (const msg of candidateMessages) {
+      if (!msg.htmlBody || msg.attachments.length === 0) continue;
+      const cids = extractCidReferences(msg.htmlBody);
+      if (cids.length === 0) continue;
+      const existingCidMap = cidDataUrisByMsg[msg.id] ?? {};
+
+      for (const cid of cids) {
+        const attemptKey = `${msg.id}:${cid}`;
+        if (existingCidMap[cid] || attemptedCidImagesRef.current.has(attemptKey)) continue;
+        const matchedAtt = (msg.attachments as MailAttachmentItem[]).find((att) => {
+          const attCid = normalizeContentId(att.contentId);
+          return (
+            (attCid && attCid === cid) ||
+            att.id.toLowerCase() === cid ||
+            att.filename.toLowerCase() === cid
+          );
+        });
+        if (!matchedAtt) continue;
+        const baseMime = matchedAtt.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+        if (baseMime && !SAFE_PREVIEW_IMAGE_MIMES.has(baseMime)) continue;
+        attemptedCidImagesRef.current.add(attemptKey);
+        workItems.push({
+          msgId: msg.id,
+          mailboxId: msg.mailboxId || resolvedMailboxId,
+          cid,
+          attachment: matchedAtt,
+        });
+      }
+    }
+
+    if (workItems.length === 0) return;
+
+    const controller = new AbortController();
+    void Promise.all(
+      workItems.map(async (item) => {
+        try {
+          let res = await fetch(buildAttachmentUrl(item.attachment, item.mailboxId, false), {
+            signal: controller.signal,
+            credentials: "include",
+          });
+          if (!res.ok && !controller.signal.aborted) {
+            res = await fetch(
+              `/api/v1/mail/messages/${encodeURIComponent(item.msgId)}/attachments/${encodeURIComponent(item.attachment.id)}?inline=1`,
+              { signal: controller.signal, credentials: "include" },
+            );
+          }
+          if (!res.ok || controller.signal.aborted) return null;
+          const contentType =
+            res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ??
+            item.attachment.mimeType.split(";")[0]?.trim().toLowerCase() ??
+            "";
+          if (!SAFE_PREVIEW_IMAGE_MIMES.has(contentType)) return null;
+          const rawBlob = await res.blob();
+          const typedBlob = new Blob([rawBlob], { type: contentType });
+          const dataUrl = await blobToDataUrl(typedBlob);
+          if (!isSafeRasterDataUri(dataUrl)) return null;
+          return { msgId: item.msgId, cid: item.cid, dataUrl };
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (controller.signal.aborted) return;
+      const resolved = results.filter(
+        (r): r is { msgId: string; cid: string; dataUrl: string } => r !== null,
+      );
+      if (resolved.length === 0) return;
+      setCidDataUrisByMsg((prev) => {
+        const next = { ...prev };
+        for (const entry of resolved) {
+          next[entry.msgId] = {
+            ...(next[entry.msgId] ?? {}),
+            [entry.cid]: entry.dataUrl,
+          };
+        }
+        return next;
+      });
+    });
+
+    return () => controller.abort();
+  }, [activeMessage, conversationMode, threadMessages, cidDataUrisByMsg, resolvedMailboxId]);
+
+  // Fetch interactive Calendar Invite / RSVP metadata for the active message
+  useEffect(() => {
+    setSenderPopoverMsgId(null);
+    if (!activeMessage || isDraftsView) return;
+    const messageId = activeMessage.id;
+    if (fetchedRsvpIdsRef.current.has(messageId)) return;
+
+    fetchedRsvpIdsRef.current.add(messageId);
+    const controller = new AbortController();
+    const looksLikeInvite = hasCalendarAttachment(activeMessage);
+    if (looksLikeInvite) setRsvpLoadingMsgId(messageId);
+
+    const params = new URLSearchParams();
+    if (activeMessage.mailboxId) params.set("mailboxId", activeMessage.mailboxId);
+    const qs = params.toString();
+
+    void fetch(`/api/v1/mail/messages/${encodeURIComponent(messageId)}/rsvp${qs ? `?${qs}` : ""}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          setRsvpByMessageId((prev) => ({ ...prev, [messageId]: null }));
+          return;
+        }
+        const data = (await res.json()) as Partial<MailCalendarInvite>;
+        if (data.uid && data.summary) {
+          setRsvpByMessageId((prev) => ({
+            ...prev,
+            [messageId]: {
+              uid: data.uid as string,
+              summary: data.summary as string,
+              description: data.description ?? "",
+              startsAt: data.startsAt ?? "",
+              endsAt: data.endsAt ?? "",
+              organizer: data.organizer ?? null,
+              location: data.location ?? "",
+              method: data.method ?? "REQUEST",
+              currentStatus: data.currentStatus ?? "pending",
+            },
+          }));
+        } else {
+          setRsvpByMessageId((prev) => ({ ...prev, [messageId]: null }));
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted) {
+          fetchedRsvpIdsRef.current.delete(messageId);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setRsvpLoadingMsgId((curr) => (curr === messageId ? null : curr));
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeMessage, isDraftsView]);
+
+  // Keyboard shortcuts: J / K (next/prev message), / (focus search), ? (shortcuts help modal)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSenderPopoverMsgId(null);
+        setLabelPopoverOpen(false);
+        return;
+      }
+      if (!keyboardShortcutsEnabled) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (inEditable) return;
+
+      if (e.key === "/") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutsModalOpen((open) => !open);
+        return;
+      }
+
+      if (e.key === "j" || e.key === "J") {
+        if (isDraftsView) {
+          if (drafts.length === 0) return;
+          e.preventDefault();
+          const idx = drafts.findIndex((d) => d.id === activeDraft?.id);
+          const next = drafts[Math.min(drafts.length - 1, idx + 1)];
+          if (next) setSelectedDraftId(next.id);
+          return;
+        }
+        if (filtered.length === 0) return;
+        e.preventDefault();
+        const idx = filtered.findIndex((m) => m.id === activeMessage?.id);
+        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
+        if (next) {
+          setSelectedId(next.id);
+          if (!next.read) void onUpdateMessage(next.id, { read: true });
+        }
+        return;
+      }
+
+      if (e.key === "k" || e.key === "K") {
+        if (isDraftsView) {
+          if (drafts.length === 0) return;
+          e.preventDefault();
+          const idx = drafts.findIndex((d) => d.id === activeDraft?.id);
+          const prev = drafts[Math.max(0, idx - 1)];
+          if (prev) setSelectedDraftId(prev.id);
+          return;
+        }
+        if (filtered.length === 0) return;
+        e.preventDefault();
+        const idx = filtered.findIndex((m) => m.id === activeMessage?.id);
+        const prev = filtered[Math.max(0, idx - 1)];
+        if (prev) {
+          setSelectedId(prev.id);
+          if (!prev.read) void onUpdateMessage(prev.id, { read: true });
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    filtered,
+    activeMessage,
+    drafts,
+    activeDraft,
+    isDraftsView,
+    onUpdateMessage,
+    keyboardShortcutsEnabled,
+  ]);
 
   const visibleIdSet = new Set(filtered.map((m) => m.id));
   const activeBulkIds = selectedBulkIds.filter((id) => visibleIdSet.has(id));
@@ -452,39 +1623,56 @@ export function MailView({
     }
   }
 
+  function showLegalHoldAlert(detail?: string) {
+    const msg =
+      detail && /legal hold/i.test(detail)
+        ? detail
+        : "Protected by an active Legal Hold — this message cannot be permanently deleted or purged.";
+    setLegalHoldWarning(msg);
+    onNotify?.(msg, "warning");
+  }
+
   async function runBulkAction(
-    action: Extract<BulkMailActionType, "read" | "archive" | "spam" | "trash">,
+    action: Extract<
+      BulkMailActionType,
+      "read" | "unread" | "archive" | "spam" | "trash" | "inbox" | "folder" | "purge"
+    >,
+    targetFolderId?: string,
+    overrideIds?: string[],
   ) {
-    if (activeBulkIds.length === 0 || bulkPending) return;
+    const targetIds = overrideIds && overrideIds.length > 0 ? [...overrideIds] : [...activeBulkIds];
+    if (targetIds.length === 0 || bulkPending) return;
+    if (action === "folder" && !targetFolderId) return;
     setBulkPending(true);
 
-    const patchByAction: Record<
-      Extract<BulkMailActionType, "read" | "archive" | "spam" | "trash">,
-      Record<string, unknown>
-    > = {
+    const patchByAction: Record<string, Record<string, unknown> | null> = {
       read: { read: true },
+      unread: { read: false },
       archive: { status: "archived" },
       spam: { status: "spam" },
       trash: { status: "trashed" },
+      inbox: { status: "received", folderId: null },
+      folder: targetFolderId ? { status: "received", folderId: targetFolderId } : null,
+      purge: null,
     };
 
-    const labelByAction: Record<
-      Extract<BulkMailActionType, "read" | "archive" | "spam" | "trash">,
-      string
-    > = {
+    const labelByAction: Record<string, string> = {
       read: "Marked read",
+      unread: "Marked unread",
       archive: "Archived",
       spam: "Marked as spam",
       trash: "Moved to trash",
+      inbox: "Moved to inbox",
+      folder: "Moved to folder",
+      purge: "Permanently purged",
     };
 
-    const patch = patchByAction[action];
-    const targetIds = [...activeBulkIds];
     const firstMsg = filtered.find((m) => m.id === targetIds[0]);
-    const mailboxId = firstMsg?.mailboxId ?? "mb_primary";
+    const mailboxId = firstMsg?.mailboxId ?? resolvedMailboxId;
 
     try {
       let bulkSucceeded = false;
+      let bulkFailedMessage: string | null = null;
       try {
         const res = await fetch("/api/v1/mail/messages/bulk", {
           method: "POST",
@@ -493,28 +1681,256 @@ export function MailView({
             mailboxId,
             action,
             messageIds: targetIds,
+            ...(action === "folder" && targetFolderId ? { targetFolderId } : {}),
           }),
         });
+        if (res.status === 422) {
+          const errBody = (await res.json().catch(() => null)) as {
+            error?: string;
+            code?: string;
+          } | null;
+          if (!errBody?.code || errBody.code === "LEGAL_HOLD_ACTIVE") {
+            showLegalHoldAlert(errBody?.error);
+            return;
+          }
+        }
         bulkSucceeded = res.ok;
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+          bulkFailedMessage = errBody?.error ?? null;
+        }
       } catch {
         bulkSucceeded = false;
       }
 
       if (bulkSucceeded) {
-        const lastId = targetIds[targetIds.length - 1];
-        if (lastId) {
-          await onUpdateMessage(lastId, patch);
+        setLegalHoldWarning(null);
+        if (onRefreshMail) {
+          await onRefreshMail();
+        } else {
+          const patch = patchByAction[action];
+          const lastId = targetIds[targetIds.length - 1];
+          if (patch && lastId) {
+            await onUpdateMessage(lastId, patch);
+          }
         }
       } else {
-        for (const id of targetIds) {
-          await onUpdateMessage(id, patch);
+        const patch = patchByAction[action];
+        if (patch) {
+          for (const id of targetIds) {
+            await onUpdateMessage(id, patch);
+          }
+        } else {
+          const errMsg = bulkFailedMessage ?? "Could not permanently purge selected messages.";
+          showBriefNotice(errMsg);
+          onNotify?.(errMsg, "error");
+          return;
         }
       }
 
       setSelectedBulkIds([]);
-      showBriefNotice(`${labelByAction[action]} (${targetIds.length})`);
+      setBulkFolderTarget("");
+      const summary = `${labelByAction[action]} (${targetIds.length})`;
+      showBriefNotice(summary);
+      onNotify?.(summary, action === "purge" ? "warning" : "success");
     } finally {
       setBulkPending(false);
+    }
+  }
+
+  async function handlePurgeMessage(msg: MailMessageView) {
+    if (purgingSingleId === msg.id) return;
+    setPurgingSingleId(msg.id);
+    try {
+      const params = new URLSearchParams();
+      if (msg.mailboxId || resolvedMailboxId) {
+        params.set("mailboxId", msg.mailboxId || resolvedMailboxId);
+      }
+      const res = await fetch(
+        `/api/v1/mail/messages/${encodeURIComponent(msg.id)}?${params.toString()}`,
+        { method: "DELETE" },
+      );
+      if (res.status === 422) {
+        const errBody = (await res.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+        } | null;
+        if (!errBody?.code || errBody.code === "LEGAL_HOLD_ACTIVE") {
+          showLegalHoldAlert(errBody?.error);
+          return;
+        }
+      }
+      if (res.ok) {
+        setLegalHoldWarning(null);
+        if (onRefreshMail) await onRefreshMail();
+        showBriefNotice("Message permanently purged");
+        onNotify?.("Message permanently purged", "warning");
+      } else {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        const errMsg = errBody?.error ?? "Could not permanently purge message.";
+        showBriefNotice(errMsg);
+        onNotify?.(errMsg, "error");
+      }
+    } catch {
+      onNotify?.("Could not permanently purge message while offline.", "error");
+    } finally {
+      setPurgingSingleId((curr) => (curr === msg.id ? null : curr));
+    }
+  }
+
+  async function handleCancelSendJob(jobId: string) {
+    if (!jobId || cancellingJobId === jobId) return;
+    setCancellingJobId(jobId);
+    try {
+      const res = await fetch(`/api/v1/mail/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          draftId?: string;
+        };
+        onSendJobCancelled?.(jobId, data.draftId);
+        const notice = "Send cancelled and restored to Drafts";
+        showBriefNotice(notice);
+        onNotify?.(notice, "success");
+        if (onRefreshMail) {
+          void onRefreshMail();
+        }
+        if (activeFolder === "drafts") {
+          void fetchDrafts();
+        }
+      } else if (res.status === 409) {
+        onSendJobCancelled?.(jobId);
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        const notice = err?.error ?? "Message has already been dispatched and cannot be cancelled.";
+        showBriefNotice(notice);
+        onNotify?.(notice, "warning");
+      } else {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        const notice = err?.error ?? "Could not cancel scheduled send.";
+        showBriefNotice(notice);
+        onNotify?.(notice, "error");
+      }
+    } catch {
+      onNotify?.("Could not cancel scheduled send while offline.", "error");
+    } finally {
+      setCancellingJobId((curr) => (curr === jobId ? null : curr));
+    }
+  }
+
+  async function handleRsvpSubmit(
+    msg: MailMessageView,
+    status: "accepted" | "tentative" | "declined",
+  ) {
+    if (rsvpSubmittingStatus) return;
+    setRsvpSubmittingStatus(status);
+    try {
+      const params = new URLSearchParams();
+      if (msg.mailboxId || resolvedMailboxId) {
+        params.set("mailboxId", msg.mailboxId || resolvedMailboxId);
+      }
+      const res = await fetch(
+        `/api/v1/mail/messages/${encodeURIComponent(msg.id)}/rsvp?${params.toString()}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status }),
+        },
+      );
+      if (res.ok) {
+        setRsvpByMessageId((prev) => {
+          const existing = prev[msg.id];
+          if (!existing) return prev;
+          return { ...prev, [msg.id]: { ...existing, currentStatus: status } };
+        });
+        const label =
+          status === "accepted" ? "Accepted" : status === "tentative" ? "Tentative" : "Declined";
+        const notice = `RSVP sent: ${label}`;
+        showBriefNotice(notice);
+        onNotify?.(notice, "success");
+      } else {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        const notice = err?.error ?? "Could not send RSVP response.";
+        showBriefNotice(notice);
+        onNotify?.(notice, "error");
+      }
+    } catch {
+      onNotify?.("Could not send RSVP response while offline.", "error");
+    } finally {
+      setRsvpSubmittingStatus(null);
+    }
+  }
+
+  async function handleCopySenderAddress(email: string) {
+    try {
+      await navigator.clipboard.writeText(email);
+      showBriefNotice(`Copied ${email}`);
+      onNotify?.(`Copied ${email}`, "success");
+    } catch {
+      showBriefNotice(`Sender address: ${email}`);
+    }
+  }
+
+  async function handleAddSenderToContacts(msg: MailMessageView) {
+    if (addingSenderContact) return;
+    setAddingSenderContact(true);
+    try {
+      let bookId: string | null = null;
+      const booksRes = await fetch("/api/v1/contacts/books");
+      if (booksRes.ok) {
+        const booksData = (await booksRes.json()) as {
+          books?: Array<{ id: string; name?: string }>;
+        };
+        bookId = booksData.books?.[0]?.id ?? null;
+      }
+      if (!bookId) {
+        const createBookRes = await fetch("/api/v1/contacts/books", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mailboxId: msg.mailboxId || resolvedMailboxId,
+            name: "Personal",
+          }),
+        });
+        if (createBookRes.ok) {
+          const created = (await createBookRes.json()) as {
+            book?: { id: string };
+            id?: string;
+          };
+          bookId = created.book?.id ?? created.id ?? null;
+        }
+      }
+      if (!bookId) {
+        onNotify?.("Could not locate an address book to save this contact.", "error");
+        return;
+      }
+
+      const cardRes = await fetch(`/api/v1/contacts/books/${encodeURIComponent(bookId)}/cards`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullName: msg.fromName?.trim() || msg.fromAddress,
+          emails: [msg.fromAddress],
+        }),
+      });
+      if (cardRes.ok) {
+        setAddedContactEmails((prev) => ({
+          ...prev,
+          [msg.fromAddress.toLowerCase()]: true,
+        }));
+        const notice = `Added ${msg.fromName || msg.fromAddress} to Contacts`;
+        showBriefNotice(notice);
+        onNotify?.(notice, "success");
+      } else {
+        const err = (await cardRes.json().catch(() => null)) as { error?: string } | null;
+        onNotify?.(err?.error ?? "Could not add sender to Contacts.", "error");
+      }
+    } catch {
+      onNotify?.("Could not add sender to Contacts while offline.", "error");
+    } finally {
+      setAddingSenderContact(false);
     }
   }
 
@@ -530,6 +1946,137 @@ export function MailView({
         minute: "2-digit",
       })}`,
     );
+  }
+
+  async function handleBlockSender(msg: MailMessageView) {
+    if (blockingSender) return;
+    setBlockingSender(true);
+    try {
+      const res = await fetch("/api/v1/contacts/block", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mailboxId: msg.mailboxId || resolvedMailboxId,
+          addressOrDomain: msg.fromAddress,
+        }),
+      });
+      if (res.ok) {
+        setBlockedSenders((prev) => ({ ...prev, [msg.fromAddress.toLowerCase()]: true }));
+        const notice = `Blocked sender ${msg.fromAddress}`;
+        showBriefNotice(notice);
+        onNotify?.(notice, "warning");
+      } else {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        const notice = err?.error ?? `Could not block ${msg.fromAddress}.`;
+        showBriefNotice(notice);
+        onNotify?.(notice, "error");
+      }
+    } catch {
+      const notice = `Could not block ${msg.fromAddress} while offline.`;
+      showBriefNotice(notice);
+      onNotify?.(notice, "error");
+    } finally {
+      setBlockingSender(false);
+    }
+  }
+
+  async function handleToggleMessageLabel(msg: MailMessageView, labelName: string) {
+    const trimmed = labelName.trim();
+    if (!trimmed) return;
+    const exists = msg.labels.some((l) => l.toLowerCase() === trimmed.toLowerCase());
+    const nextLabels = exists
+      ? msg.labels.filter((l) => l.toLowerCase() !== trimmed.toLowerCase())
+      : [...msg.labels, trimmed];
+    await onUpdateMessage(msg.id, { labels: nextLabels });
+    showBriefNotice(exists ? `Removed label "${trimmed}"` : `Added label "${trimmed}"`);
+  }
+
+  async function handleDeleteDraft(draft: SavedDraftItem) {
+    if (deletingDraftId === draft.id) return;
+    setDeletingDraftId(draft.id);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/drafts/${encodeURIComponent(draft.id)}?mailboxId=${encodeURIComponent(draft.mailboxId || resolvedMailboxId)}`,
+        { method: "DELETE" },
+      );
+      if (res.status === 422) {
+        const errBody = (await res.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+        } | null;
+        if (!errBody?.code || errBody.code === "LEGAL_HOLD_ACTIVE") {
+          showLegalHoldAlert(errBody?.error);
+          return;
+        }
+      }
+      if (res.ok) {
+        setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
+        if (selectedDraftId === draft.id) {
+          setSelectedDraftId(null);
+        }
+        showBriefNotice("Draft deleted");
+        onNotify?.("Draft deleted", "success");
+      } else {
+        onNotify?.("Could not delete draft.", "error");
+      }
+    } catch {
+      onNotify?.("Could not delete draft while offline.", "error");
+    } finally {
+      setDeletingDraftId(null);
+    }
+  }
+
+  function handleResumeDraft(draft: SavedDraftItem) {
+    onOpenCompose({
+      draftId: draft.id,
+      draftVersion: draft.version ?? draft.revision ?? 1,
+      fromAddress: draft.fromAddress,
+      to: draft.to.join(", "),
+      cc: draft.cc.join(", "),
+      bcc: draft.bcc.join(", "),
+      subject: draft.subject,
+      text: draft.textBody ?? draft.text ?? "",
+      html: draft.htmlBody ?? draft.html ?? undefined,
+      inReplyTo: draft.inReplyTo ?? undefined,
+      references: draft.references ?? [],
+      attachmentIds: draft.attachmentIds ?? [],
+      scheduledAt: draft.scheduledAt ?? undefined,
+    });
+  }
+
+  function openReply(msg: MailMessageView, replyAll: boolean) {
+    const quote = buildReplyQuote(msg);
+    const refs = buildReplyReferences(msg);
+    const subject = /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`;
+    if (replyAll) {
+      const recips = uniqueReplyAllRecipients(msg);
+      onOpenCompose({
+        to: recips.to,
+        cc: recips.cc,
+        subject,
+        text: quote.text,
+        html: quote.html,
+        ...refs,
+      });
+    } else {
+      onOpenCompose({
+        to: msg.fromAddress,
+        subject,
+        text: quote.text,
+        html: quote.html,
+        ...refs,
+      });
+    }
+  }
+
+  function openForward(msg: MailMessageView) {
+    const quote = buildForwardQuote(msg);
+    const subject = /^fwd:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`;
+    onOpenCompose({
+      subject,
+      text: quote.text,
+      html: quote.html,
+    });
   }
 
   async function handleDownloadEml(msg: MailMessageView) {
@@ -607,13 +2154,315 @@ export function MailView({
     }
   }
 
+  function renderMessageBody(msg: MailMessageView) {
+    const hasHtml = Boolean(msg.htmlBody && msg.htmlBody.trim().length > 0);
+    const activeView = viewModeByMsg[msg.id] ?? (hasHtml ? "html" : "text");
+    const allowRemote = Boolean(showRemoteImagesFor[msg.id]);
+    const hasBlockedRemoteImages =
+      msg.hasRemoteImages || extractRemoteImageUrls(msg.htmlBody).length > 0;
+    const isExpandedIframe = Boolean(expandedReaderIframe[msg.id]);
+    const plainBody = msg.textBody || msg.snippet || "";
+    const { mainText, quotedText } = splitPlainTextQuotes(plainBody);
+    const showPlainQuote = Boolean(expandedPlainQuotes[msg.id]);
+
+    return (
+      <div className="space-y-3">
+        {hasHtml && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewModeByMsg((prev) => ({ ...prev, [msg.id]: "html" }))}
+                className={cn(
+                  "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors duration-150",
+                  activeView === "html"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <FileCode2 className="size-3.5" aria-hidden="true" />
+                <span>Rich HTML</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewModeByMsg((prev) => ({ ...prev, [msg.id]: "text" }))}
+                className={cn(
+                  "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors duration-150",
+                  activeView === "text"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <FileText className="size-3.5" aria-hidden="true" />
+                <span>Plain Text</span>
+              </button>
+            </div>
+            {activeView === "html" && (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedReaderIframe((prev) => ({ ...prev, [msg.id]: !isExpandedIframe }))
+                }
+                className="cursor-pointer text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+              >
+                {isExpandedIframe ? "Compact frame" : "Expand frame"}
+              </button>
+            )}
+          </div>
+        )}
+
+        {hasBlockedRemoteImages &&
+          (!allowRemote ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-info/30 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground">
+              <span>
+                Remote images are blocked by default to prevent tracking pixels. Load via Tower
+                SSRF-safe raster proxy?
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setShowRemoteImagesFor((prev) => ({
+                    ...prev,
+                    [msg.id]: true,
+                  }))
+                }
+              >
+                Load remote images via Tower proxy
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-success/30 bg-state-success-bg px-3.5 py-2 text-xs text-state-success">
+              <span className="flex items-center gap-2">
+                <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Remote images proxied via{" "}
+                  <code className="font-mono">/api/v1/mail/remote-image</code> with no cookies or
+                  referrer leaked.
+                </span>
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  setShowRemoteImagesFor((prev) => ({
+                    ...prev,
+                    [msg.id]: false,
+                  }))
+                }
+              >
+                Block images
+              </Button>
+            </div>
+          ))}
+
+        {loadingBodyId === msg.id && !msg.textBody && !msg.htmlBody ? (
+          <div className="py-4 text-sm text-muted-foreground">Loading message body…</div>
+        ) : hasHtml && activeView === "html" && msg.htmlBody ? (
+          <div className="relative overflow-hidden rounded-lg border border-border bg-card">
+            <div className="sr-only">{plainBody}</div>
+            <iframe
+              sandbox="allow-popups allow-popups-to-escape-sandbox"
+              title={`HTML email content: ${msg.subject}`}
+              srcDoc={buildSandboxedEmailSrcDoc(msg.htmlBody, {
+                dark: isDarkTheme,
+                allowRemoteImages: allowRemote,
+                dataUriByRemoteUrl: proxiedDataUrisByMsg[msg.id] ?? {},
+                cidDataUriById: cidDataUrisByMsg[msg.id] ?? {},
+              })}
+              style={{ height: `${estimateIframeHeight(msg.htmlBody, isExpandedIframe)}px` }}
+              className="block w-full border-0 bg-background"
+            />
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+              {mainText}
+            </div>
+            {quotedText && (
+              <div className="rounded-lg border border-border bg-muted/30">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedPlainQuotes((prev) => ({ ...prev, [msg.id]: !showPlainQuote }))
+                  }
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                >
+                  {showPlainQuote ? (
+                    <ChevronDown className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="size-3.5" aria-hidden="true" />
+                  )}
+                  <span>{showPlainQuote ? "Hide quoted text" : "Show quoted text"}</span>
+                </button>
+                {showPlainQuote && (
+                  <div className="border-t border-border px-3 py-2.5 break-words whitespace-pre-wrap font-mono text-xs text-muted-foreground">
+                    {quotedText}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const allAvailableLabelNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const lbl of mailboxLabels) names.add(lbl.name);
+    for (const m of messages) {
+      for (const lbl of m.labels) names.add(lbl);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [mailboxLabels, messages]);
+
+  const activeUnsubscribeUrl = activeMessage
+    ? extractUnsubscribeUrl(activeMessage.listUnsubscribe)
+    : null;
+  const activeSenderBlocked = activeMessage
+    ? Boolean(blockedSenders[activeMessage.fromAddress.toLowerCase()])
+    : false;
+  const isCurrentTrash = isTrashFolder(activeFolder);
+  const canPurgeCurrentFolder = isCurrentTrash || activeFolder === "spam";
+  const activeMessagePendingJob = useMemo(() => {
+    if (!activeMessage) return null;
+    const fromQueue = pendingSendJobs.find((j) => j.messageId === activeMessage.id);
+    if (fromQueue) return fromQueue;
+    const msgWithJob = activeMessage as MailMessageWithJob;
+    const jobId = msgWithJob.sendJobId ?? msgWithJob.jobId ?? null;
+    if (jobId && (activeMessage.status === "queued" || Boolean(activeMessage.scheduledAt))) {
+      return {
+        jobId,
+        messageId: activeMessage.id,
+        subject: activeMessage.subject,
+        to: activeMessage.to,
+        scheduledAt: activeMessage.scheduledAt ?? null,
+        status: activeMessage.scheduledAt ? ("scheduled" as const) : ("pending" as const),
+      };
+    }
+    return null;
+  }, [activeMessage, pendingSendJobs]);
+
+  const activeMessageInvite = activeMessage ? (rsvpByMessageId[activeMessage.id] ?? null) : null;
+  const isSearching = search.trim().length > 0;
+  const canLoadMore = isSearching ? Boolean(searchNextCursor) : Boolean(hasMore && onLoadMore);
+  const isCurrentlyLoadingMore = isSearching ? searchLoadingMore : loadingMore;
+  const effectivePurgeIds = purgeTargetIds ?? activeBulkIds;
+
+  function renderSenderTriggerAndPopover(msg: MailMessageView) {
+    const popoverOpen = senderPopoverMsgId === msg.id;
+    const isAdded = Boolean(addedContactEmails[msg.fromAddress.toLowerCase()]);
+    return (
+      <div className="relative inline-block max-w-full">
+        <button
+          type="button"
+          aria-expanded={popoverOpen}
+          aria-haspopup="dialog"
+          onClick={() => setSenderPopoverMsgId((curr) => (curr === msg.id ? null : msg.id))}
+          className="group -mx-1.5 inline-flex min-h-9 max-w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-start text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <span className="break-words">
+            {msg.fromName}{" "}
+            <span className="font-normal text-muted-foreground group-hover:text-foreground">
+              &lt;{msg.fromAddress}&gt;
+            </span>
+          </span>
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        </button>
+
+        {popoverOpen && (
+          <div
+            role="dialog"
+            aria-label="Sender contact actions"
+            className="absolute start-0 top-full z-30 mt-1.5 w-72 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-border pb-2.5">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-foreground">
+                  {msg.fromName || msg.fromAddress}
+                </p>
+                <p className="truncate font-mono text-xs text-muted-foreground">
+                  {msg.fromAddress}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close sender popover"
+                onClick={() => setSenderPopoverMsgId(null)}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="mt-2 flex flex-col gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  void handleCopySenderAddress(msg.fromAddress);
+                  setSenderPopoverMsgId(null);
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+              >
+                <Copy className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <span>Copy Address</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch(`from:${msg.fromAddress}`);
+                  setSenderPopoverMsgId(null);
+                  setMobileShowReader(false);
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+              >
+                <Search className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <span>View All Mail from Sender</span>
+              </button>
+              <button
+                type="button"
+                disabled={addingSenderContact || isAdded}
+                onClick={() => void handleAddSenderToContacts(msg)}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isAdded ? (
+                  <Check className="size-3.5 text-state-success" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                )}
+                <span>
+                  {addingSenderContact
+                    ? "Adding to Contacts…"
+                    : isAdded
+                      ? "Added to Contacts"
+                      : "Add to Contacts"}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3">
-      {/* Top Folder Pill Bar (visible on mobile + quick filter on desktop) */}
+      {/* Top Folder Pill Bar */}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
-          {folders.map((folder) => {
-            const active = folder.id === activeFolder;
+          {displayFolders.map((folder) => {
+            const active =
+              folder.id === activeFolder ||
+              (isTrashFolder(folder.id) && isTrashFolder(activeFolder)) ||
+              (isArchiveFolder(folder.id) && isArchiveFolder(activeFolder));
+            const showTotalBadge =
+              folder.unreadCount === 0 &&
+              folder.totalCount > 0 &&
+              (folder.id === "starred" ||
+                folder.id === "snoozed" ||
+                folder.id === "drafts" ||
+                isTrashFolder(folder.id) ||
+                folder.id === "spam");
             return (
               <button
                 key={folder.id}
@@ -622,6 +2471,9 @@ export function MailView({
                   onSelectFolder(folder.id);
                   setSelectedBulkIds([]);
                   setMobileShowReader(false);
+                  setSpamPanelOpen(false);
+                  setLabelPopoverOpen(false);
+                  setSenderPopoverMsgId(null);
                 }}
                 className={cn(
                   "inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors duration-150",
@@ -634,28 +2486,127 @@ export function MailView({
                   <Inbox className="size-3.5" aria-hidden="true" />
                 ) : folder.id === "starred" ? (
                   <Star className="size-3.5" aria-hidden="true" />
+                ) : folder.id === "snoozed" ? (
+                  <Clock className="size-3.5" aria-hidden="true" />
                 ) : folder.id === "sent" ? (
                   <Send className="size-3.5" aria-hidden="true" />
+                ) : folder.id === "drafts" ? (
+                  <PenSquare className="size-3.5" aria-hidden="true" />
+                ) : isArchiveFolder(folder.id) ? (
+                  <Archive className="size-3.5" aria-hidden="true" />
+                ) : folder.id === "spam" ? (
+                  <ShieldAlert className="size-3.5" aria-hidden="true" />
+                ) : isTrashFolder(folder.id) ? (
+                  <Trash2 className="size-3.5" aria-hidden="true" />
                 ) : folder.kind === "custom" ? (
                   <Folder className="size-3.5" aria-hidden="true" />
                 ) : (
                   <Mail className="size-3.5" aria-hidden="true" />
                 )}
                 <span>{folder.name}</span>
-                {folder.unreadCount > 0 && (
+                {folder.unreadCount > 0 ? (
                   <span className="rounded-full bg-primary px-1.5 py-0.2 text-[10px] font-semibold text-primary-foreground">
                     {folder.unreadCount}
                   </span>
-                )}
+                ) : showTotalBadge ? (
+                  <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] font-semibold text-muted-foreground">
+                    {folder.totalCount}
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </div>
-        <Button variant="primary" size="touch" onClick={() => onOpenCompose()}>
-          <PenSquare className="size-4" aria-hidden="true" />
-          <span>Compose</span>
-        </Button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant={conversationMode ? "secondary" : "outline"}
+            size="touch"
+            aria-pressed={conversationMode}
+            title="Toggle conversation thread view"
+            onClick={() => {
+              const next = !conversationMode;
+              setConversationMode(next);
+              onToggleConversationView?.(next);
+            }}
+          >
+            <MessagesSquare className="size-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Threads</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-touch"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+            onClick={() => setShortcutsModalOpen(true)}
+          >
+            <Keyboard className="size-4" aria-hidden="true" />
+          </Button>
+          <Button variant="primary" size="touch" onClick={() => onOpenCompose()}>
+            <PenSquare className="size-4" aria-hidden="true" />
+            <span>Compose</span>
+          </Button>
+        </div>
       </div>
+
+      {/* Legal Hold Active Warning Banner (HTTP 422) */}
+      {legalHoldWarning && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-warning/40 bg-state-warning-bg px-3.5 py-2.5 text-xs font-medium text-foreground"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0 text-state-warning" aria-hidden="true" />
+            <span>{legalHoldWarning}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss legal hold warning"
+            onClick={() => setLegalHoldWarning(null)}
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Pending / Scheduled Send Jobs Undo Bar */}
+      {pendingSendJobs.length > 0 && (
+        <div className="space-y-1.5">
+          {pendingSendJobs.map((job) => (
+            <div
+              key={job.jobId}
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-info/35 bg-state-info-bg px-3.5 py-2 text-xs text-foreground"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Clock className="size-3.5 shrink-0 text-state-info" aria-hidden="true" />
+                <span className="truncate">
+                  {job.status === "scheduled" && job.scheduledAt ? (
+                    <>
+                      Scheduled <strong>{job.subject || "(No subject)"}</strong> for{" "}
+                      {new Date(job.scheduledAt).toLocaleString()}
+                    </>
+                  ) : (
+                    <>
+                      Sending <strong>{job.subject || "(No subject)"}</strong> to{" "}
+                      {job.to.join(", ") || "recipient"}…
+                    </>
+                  )}
+                </span>
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={cancellingJobId === job.jobId}
+                onClick={() => void handleCancelSendJob(job.jobId)}
+              >
+                <Undo2 className="size-3.5" aria-hidden="true" />
+                <span>{cancellingJobId === job.jobId ? "Cancelling…" : "Cancel Send"}</span>
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Transient Mail Action Notice */}
       {statusNotice && (
@@ -680,7 +2631,7 @@ export function MailView({
 
       {/* Split-Pane Mail Surface */}
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-[minmax(300px,380px)_1fr]">
-        {/* Message List */}
+        {/* Message / Drafts List */}
         <section
           aria-label="Message list"
           className={cn(
@@ -695,46 +2646,93 @@ export function MailView({
                 aria-hidden="true"
               />
               <input
+                ref={searchInputRef}
                 type="search"
                 value={search}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => window.setTimeout(() => setSearchFocused(false), 180)}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search mail or label:clients..."
+                placeholder="Search FTS5 (from:, is:unread, has:attachment)…"
                 aria-label="Search mail"
                 className="min-h-11 w-full rounded-lg border border-input bg-background ps-9 pe-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
               />
             </label>
 
-            {/* Select All Visible Row */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
-                <input
-                  type="checkbox"
-                  checked={allVisibleSelected}
-                  disabled={filtered.length === 0}
-                  onChange={toggleSelectAllVisible}
-                  aria-label="Select all visible messages"
-                  className="size-4 cursor-pointer rounded border-input accent-primary"
-                />
-                <span>
-                  {activeBulkIds.length > 0
-                    ? `${activeBulkIds.length} of ${filtered.length} selected`
-                    : `Select all visible (${filtered.length})`}
-                </span>
-              </label>
-              {activeBulkIds.length > 0 && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelectedBulkIds([])}
-                  disabled={bulkPending}
-                >
-                  Clear
-                </Button>
-              )}
-            </div>
+            {/* FTS5 Operator Hints */}
+            {(searchFocused || search.trim().length > 0) && (
+              <div className="flex flex-wrap items-center gap-1">
+                {SEARCH_OPERATORS.map((op) => (
+                  <button
+                    key={op}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      const next = search.trim() ? `${search.trim()} ${op}` : op;
+                      setSearch(next);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="cursor-pointer rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:bg-accent hover:text-foreground"
+                  >
+                    {op}
+                  </button>
+                ))}
+                {search.trim().length > 0 && (
+                  <span className="ms-auto text-[11px] text-muted-foreground">
+                    {searchLoading ? "Searching…" : `${filtered.length} hit(s)`}
+                  </span>
+                )}
+              </div>
+            )}
 
-            {/* Bulk Action Toolbar */}
-            {activeBulkIds.length > 0 && (
+            {/* Select All Visible Row (hidden in Drafts view) */}
+            {!isDraftsView && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    disabled={filtered.length === 0}
+                    onChange={toggleSelectAllVisible}
+                    aria-label="Select all visible messages"
+                    className="size-4 cursor-pointer rounded border-input accent-primary"
+                  />
+                  <span>
+                    {activeBulkIds.length > 0
+                      ? `${activeBulkIds.length} of ${filtered.length} selected`
+                      : `Select all visible (${filtered.length})`}
+                  </span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  {isCurrentTrash && filtered.length > 0 && (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={bulkPending}
+                      onClick={() => {
+                        setPurgeTargetIds(filtered.map((m) => m.id));
+                        setPurgeConfirmOpen(true);
+                      }}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>Empty Trash</span>
+                    </Button>
+                  )}
+                  {activeBulkIds.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSelectedBulkIds([])}
+                      disabled={bulkPending}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Complete Bulk Action Toolbar */}
+            {!isDraftsView && activeBulkIds.length > 0 && (
               <div
                 role="toolbar"
                 aria-label="Bulk message actions"
@@ -753,10 +2751,28 @@ export function MailView({
                   variant="outline"
                   size="sm"
                   disabled={bulkPending}
+                  onClick={() => void runBulkAction("unread")}
+                >
+                  <Mail className="size-3.5" aria-hidden="true" />
+                  <span>Unread</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkPending}
                   onClick={() => void runBulkAction("archive")}
                 >
                   <Archive className="size-3.5" aria-hidden="true" />
                   <span>Archive</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkPending}
+                  onClick={() => void runBulkAction("inbox")}
+                >
+                  <Inbox className="size-3.5" aria-hidden="true" />
+                  <span>Inbox</span>
                 </Button>
                 <Button
                   variant="outline"
@@ -776,12 +2792,128 @@ export function MailView({
                   <Trash2 className="size-3.5" aria-hidden="true" />
                   <span>Trash</span>
                 </Button>
+                {customFolders.length > 0 && (
+                  <select
+                    aria-label="Move selected to custom folder"
+                    value={bulkFolderTarget}
+                    disabled={bulkPending}
+                    onChange={(e) => {
+                      const nextFolder = e.target.value;
+                      setBulkFolderTarget(nextFolder);
+                      if (nextFolder) {
+                        void runBulkAction("folder", nextFolder);
+                      }
+                    }}
+                    className="min-h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  >
+                    <option value="">Move to folder…</option>
+                    {customFolders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {canPurgeCurrentFolder && (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={bulkPending}
+                    onClick={() => {
+                      setPurgeTargetIds(null);
+                      setPurgeConfirmOpen(true);
+                    }}
+                  >
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                    <span>Purge</span>
+                  </Button>
+                )}
               </div>
             )}
           </div>
 
           <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto overscroll-contain">
-            {filtered.length === 0 ? (
+            {isDraftsView ? (
+              draftsLoading ? (
+                <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-xs text-muted-foreground">
+                  Loading saved drafts…
+                </div>
+              ) : drafts.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center">
+                  <PenSquare className="size-8 text-muted-foreground" aria-hidden="true" />
+                  <p className="text-sm font-medium text-foreground">No saved drafts</p>
+                  <p className="text-xs text-muted-foreground">
+                    Drafts autosave automatically while you compose.
+                  </p>
+                </div>
+              ) : (
+                drafts.map((draft) => {
+                  const isSelected = activeDraft?.id === draft.id;
+                  const snippet = (draft.textBody ?? draft.text ?? "").slice(0, 120);
+                  return (
+                    <div
+                      key={draft.id}
+                      className={cn(
+                        "flex w-full min-w-0 items-start gap-2 p-3 transition-colors duration-150",
+                        isSelected ? "bg-accent/70" : "hover:bg-muted/60",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDraftId(draft.id);
+                          setMobileShowReader(true);
+                        }}
+                        className="min-w-0 flex-1 cursor-pointer text-start"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-semibold text-foreground">
+                            {draft.to.length > 0 ? `To: ${draft.to.join(", ")}` : "(No recipients)"}
+                          </span>
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {formatTime(draft.updatedAt)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-sm text-foreground/90">
+                          {draft.subject || "(No subject)"}
+                        </p>
+                        <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+                          {snippet || "Empty draft"}
+                        </p>
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <Badge tone="neutral">
+                            Draft v{draft.version ?? draft.revision ?? 1}
+                          </Badge>
+                          {(draft.attachmentIds?.length ?? 0) > 0 && (
+                            <Badge tone="info">
+                              <Paperclip className="size-3" aria-hidden="true" />
+                              {draft.attachmentIds?.length}
+                            </Badge>
+                          )}
+                        </div>
+                      </button>
+                      <div className="flex shrink-0 flex-col gap-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleResumeDraft(draft)}
+                        >
+                          Resume
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={deletingDraftId === draft.id}
+                          onClick={() => void handleDeleteDraft(draft)}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })
+              )
+            ) : filtered.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center">
                 <MailOpen className="size-8 text-muted-foreground" aria-hidden="true" />
                 <p className="text-sm font-medium text-foreground">No messages in this view</p>
@@ -793,7 +2925,7 @@ export function MailView({
               filtered.map((msg) => {
                 const isSelected = activeMessage?.id === msg.id;
                 const isChecked = selectedBulkSet.has(msg.id);
-                const snoozedUntil = snoozedUntilById[msg.id];
+                const snoozedUntil = snoozedUntilById[msg.id] ?? msg.snoozedUntil;
                 return (
                   <div
                     key={msg.id}
@@ -834,6 +2966,9 @@ export function MailView({
                       onClick={() => {
                         setSelectedId(msg.id);
                         setMobileShowReader(true);
+                        setSpamPanelOpen(false);
+                        setLabelPopoverOpen(false);
+                        setSenderPopoverMsgId(null);
                         if (!msg.read) void onUpdateMessage(msg.id, { read: true });
                       }}
                       className="min-w-0 flex-1 cursor-pointer py-1 pe-1 text-start"
@@ -890,18 +3025,107 @@ export function MailView({
                 );
               })
             )}
+
+            {/* Cursor Pagination Load More Button */}
+            {!isDraftsView && canLoadMore && (
+              <div className="p-3">
+                <Button
+                  variant="outline"
+                  size="touch"
+                  disabled={isCurrentlyLoadingMore}
+                  onClick={() => {
+                    if (isSearching) {
+                      void handleLoadMoreSearch();
+                    } else {
+                      void onLoadMore?.();
+                    }
+                  }}
+                  className="w-full justify-center"
+                >
+                  {isCurrentlyLoadingMore ? (
+                    <>
+                      <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                      <span>Loading more…</span>
+                    </>
+                  ) : (
+                    <span>Load More</span>
+                  )}
+                </Button>
+              </div>
+            )}
           </div>
         </section>
 
-        {/* Message Reader */}
+        {/* Message / Draft Reader */}
         <section
           aria-label="Message reader"
           className={cn(
-            "flex min-h-0 min-w-0 flex-col bg-background/40",
+            "relative flex min-h-0 min-w-0 flex-col bg-background/40",
             !mobileShowReader && "hidden lg:flex",
           )}
         >
-          {!activeMessage ? (
+          {isDraftsView ? (
+            !activeDraft ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                <PenSquare className="size-10 text-muted-foreground" aria-hidden="true" />
+                <p className="mt-3 text-sm font-medium text-foreground">
+                  Select a draft to resume or compose a new message
+                </p>
+              </div>
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="ghost"
+                      size="icon-touch"
+                      className="lg:hidden"
+                      aria-label="Back to message list"
+                      onClick={() => setMobileShowReader(false)}
+                    >
+                      <ArrowLeft className="size-4" aria-hidden="true" />
+                    </Button>
+                    <Badge tone="info">
+                      Draft v{activeDraft.version ?? activeDraft.revision ?? 1}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="touch"
+                      onClick={() => handleResumeDraft(activeDraft)}
+                    >
+                      <PenSquare className="size-4" aria-hidden="true" />
+                      <span>Resume Draft</span>
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="touch"
+                      disabled={deletingDraftId === activeDraft.id}
+                      onClick={() => void handleDeleteDraft(activeDraft)}
+                    >
+                      <Trash2 className="size-4" aria-hidden="true" />
+                      <span>Delete Draft</span>
+                    </Button>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
+                  <h2 className="break-words text-lg font-semibold text-foreground">
+                    {activeDraft.subject || "(No subject)"}
+                  </h2>
+                  <div className="mt-3 space-y-1 rounded-lg border border-border bg-card p-3 text-xs text-muted-foreground">
+                    <p>To: {activeDraft.to.join(", ") || "(None)"}</p>
+                    {activeDraft.cc.length > 0 && <p>Cc: {activeDraft.cc.join(", ")}</p>}
+                    {activeDraft.bcc.length > 0 && <p>Bcc: {activeDraft.bcc.join(", ")}</p>}
+                    <p>Last saved: {new Date(activeDraft.updatedAt).toLocaleString()}</p>
+                  </div>
+                  <div className="mt-4 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                    {activeDraft.textBody ?? activeDraft.text ?? "(Empty draft)"}
+                  </div>
+                </div>
+              </div>
+            )
+          ) : !activeMessage ? (
             <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
               <img
                 src="/logos/mail.webp"
@@ -914,6 +3138,7 @@ export function MailView({
             </div>
           ) : (
             <>
+              {/* Reader Action Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -928,14 +3153,7 @@ export function MailView({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() =>
-                      onOpenCompose({
-                        to: activeMessage.fromAddress,
-                        subject: activeMessage.subject.startsWith("Re:")
-                          ? activeMessage.subject
-                          : `Re: ${activeMessage.subject}`,
-                      })
-                    }
+                    onClick={() => openReply(activeMessage, false)}
                   >
                     <Reply className="size-3.5" aria-hidden="true" />
                     <span>Reply</span>
@@ -943,32 +3161,170 @@ export function MailView({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() =>
-                      onOpenCompose({
-                        to: uniqueReplyAllRecipients(activeMessage),
-                        subject: activeMessage.subject.startsWith("Re:")
-                          ? activeMessage.subject
-                          : `Re: ${activeMessage.subject}`,
-                      })
-                    }
+                    onClick={() => openReply(activeMessage, true)}
                   >
                     <ReplyAll className="size-3.5" aria-hidden="true" />
                     <span>Reply All</span>
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() =>
-                      onOpenCompose({
-                        subject: activeMessage.subject.startsWith("Fwd:")
-                          ? activeMessage.subject
-                          : `Fwd: ${activeMessage.subject}`,
-                      })
-                    }
-                  >
+                  <Button variant="outline" size="sm" onClick={() => openForward(activeMessage)}>
                     <Forward className="size-3.5" aria-hidden="true" />
                     <span>Forward</span>
                   </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      void onUpdateMessage(activeMessage.id, { read: !activeMessage.read })
+                    }
+                  >
+                    {activeMessage.read ? (
+                      <Mail className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <MailCheck className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>{activeMessage.read ? "Mark Unread" : "Mark Read"}</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      void onUpdateMessage(activeMessage.id, {
+                        status: activeMessage.status === "spam" ? "received" : "spam",
+                      })
+                    }
+                  >
+                    <ShieldAlert className="size-3.5" aria-hidden="true" />
+                    <span>{activeMessage.status === "spam" ? "Not Spam" : "Report Spam"}</span>
+                  </Button>
+
+                  {/* Move to Folder Dropdown */}
+                  <div className="relative inline-flex items-center">
+                    <FolderInput
+                      className="pointer-events-none absolute start-2 size-3.5 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <select
+                      aria-label="Move message to folder"
+                      value=""
+                      onChange={(e) => {
+                        const target = e.target.value;
+                        if (!target) return;
+                        if (target === "__inbox") {
+                          void onUpdateMessage(activeMessage.id, {
+                            status: "received",
+                            folderId: null,
+                          });
+                        } else if (target === "__archive") {
+                          void onUpdateMessage(activeMessage.id, { status: "archived" });
+                        } else if (target === "__trash") {
+                          void onUpdateMessage(activeMessage.id, { status: "trashed" });
+                        } else {
+                          void onUpdateMessage(activeMessage.id, {
+                            status: "received",
+                            folderId: target,
+                          });
+                        }
+                      }}
+                      className="min-h-8 cursor-pointer rounded-md border border-border bg-background ps-7 pe-2 text-xs text-foreground transition-colors duration-150 hover:bg-muted"
+                    >
+                      <option value="">Move to…</option>
+                      <option value="__inbox">Inbox</option>
+                      <option value="__archive">Archive</option>
+                      <option value="__trash">Trash</option>
+                      {customFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Label Tagger Popover */}
+                  <div className="relative">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-expanded={labelPopoverOpen}
+                      onClick={() => setLabelPopoverOpen((v) => !v)}
+                    >
+                      <Tag className="size-3.5" aria-hidden="true" />
+                      <span>Labels</span>
+                    </Button>
+                    {labelPopoverOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Manage message labels"
+                        className="absolute start-0 top-full z-30 mt-1 w-60 rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+                      >
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-semibold">Apply Labels</span>
+                          <button
+                            type="button"
+                            aria-label="Close labels popover"
+                            onClick={() => setLabelPopoverOpen(false)}
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <X className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                        <div className="max-h-40 space-y-1 overflow-y-auto">
+                          {allAvailableLabelNames.length === 0 ? (
+                            <p className="py-1 text-xs text-muted-foreground">No labels yet.</p>
+                          ) : (
+                            allAvailableLabelNames.map((labelName) => {
+                              const applied = activeMessage.labels.some(
+                                (l) => l.toLowerCase() === labelName.toLowerCase(),
+                              );
+                              return (
+                                <button
+                                  key={labelName}
+                                  type="button"
+                                  onClick={() =>
+                                    void handleToggleMessageLabel(activeMessage, labelName)
+                                  }
+                                  className="flex min-h-9 w-full cursor-pointer items-center justify-between rounded-md px-2 text-xs text-foreground transition-colors duration-150 hover:bg-accent"
+                                >
+                                  <span className="truncate">{labelName}</span>
+                                  {applied && (
+                                    <Check
+                                      className="size-3.5 shrink-0 text-primary"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!newLabelInput.trim()) return;
+                            void handleToggleMessageLabel(activeMessage, newLabelInput);
+                            setNewLabelInput("");
+                          }}
+                          className="mt-2 flex items-center gap-1 border-t border-border pt-2"
+                        >
+                          <input
+                            type="text"
+                            value={newLabelInput}
+                            onChange={(e) => setNewLabelInput(e.target.value)}
+                            placeholder="Add label…"
+                            aria-label="New label name"
+                            className="min-h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Add label"
+                            className="inline-flex min-h-8 min-w-8 cursor-pointer items-center justify-center rounded-md bg-primary text-primary-foreground"
+                          >
+                            <Plus className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </form>
+                      </div>
+                    )}
+                  </div>
+
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1001,7 +3357,24 @@ export function MailView({
                     <Trash2 className="size-3.5" aria-hidden="true" />
                     <span>Trash</span>
                   </Button>
+                  {(canPurgeCurrentFolder ||
+                    activeMessage.status === "trashed" ||
+                    activeMessage.status === "spam") && (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={purgingSingleId === activeMessage.id}
+                      onClick={() => void handlePurgeMessage(activeMessage)}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>
+                        {purgingSingleId === activeMessage.id ? "Purging…" : "Purge Permanently"}
+                      </span>
+                    </Button>
+                  )}
                 </div>
+
+                {/* Safety & Spam Analysis Badges */}
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={activeMessage.authSummary.dmarc === "pass" ? "success" : "warning"}>
                     {activeMessage.authSummary.dmarc === "pass" ? (
@@ -1011,39 +3384,125 @@ export function MailView({
                     )}
                     <span>SPF / DKIM / DMARC {activeMessage.authSummary.dmarc}</span>
                   </Badge>
-                  <Badge tone="neutral">Spam {activeMessage.spamScore}/100</Badge>
+                  <button
+                    type="button"
+                    aria-expanded={spamPanelOpen}
+                    onClick={() => setSpamPanelOpen((v) => !v)}
+                    className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-border bg-muted/50 px-2.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-muted"
+                  >
+                    <span>
+                      Spam {activeMessage.spamScore}/100 ({activeMessage.spamVerdict})
+                    </span>
+                    {spamPanelOpen ? (
+                      <ChevronDown className="size-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="size-3" aria-hidden="true" />
+                    )}
+                  </button>
                 </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
-                <h2 className="break-words text-lg font-semibold tracking-tight text-foreground">
-                  {activeMessage.subject}
-                </h2>
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
-                  <div className="min-w-0">
-                    <p className="break-words text-sm font-medium text-foreground">
-                      {activeMessage.fromName}{" "}
-                      <span className="font-normal text-muted-foreground">
-                        &lt;{activeMessage.fromAddress}&gt;
-                      </span>
-                    </p>
-                    <p className="break-words text-xs text-muted-foreground">
-                      To: {activeMessage.to.join(", ")}
-                      {activeMessage.cc.length > 0 ? ` · Cc: ${activeMessage.cc.join(", ")}` : ""}
-                    </p>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <h2 className="min-w-0 flex-1 break-words text-lg font-semibold tracking-tight text-foreground">
+                    {activeMessage.subject}
+                  </h2>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {activeUnsubscribeUrl && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setUnsubscribeModalUrl(activeUnsubscribeUrl)}
+                      >
+                        <ExternalLink className="size-3.5" aria-hidden="true" />
+                        <span>Unsubscribe</span>
+                      </Button>
+                    )}
+                    {activeMessage.direction === "inbound" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={blockingSender || activeSenderBlocked}
+                        onClick={() => void handleBlockSender(activeMessage)}
+                      >
+                        <Ban className="size-3.5" aria-hidden="true" />
+                        <span>{activeSenderBlocked ? "Sender Blocked" : "Block Sender"}</span>
+                      </Button>
+                    )}
                   </div>
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(activeMessage.receivedAt).toLocaleString()}
-                  </span>
                 </div>
 
-                {snoozedUntilById[activeMessage.id] && (
+                {/* Expandable Spam Analysis Panel */}
+                {spamPanelOpen && (
+                  <section
+                    aria-label="Spam analysis details"
+                    className="mt-3 space-y-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-foreground">
+                        Spam Analysis · Score {activeMessage.spamScore}/100 · Verdict:{" "}
+                        <span className="uppercase">{activeMessage.spamVerdict}</span>
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge
+                          tone={activeMessage.authSummary.spf === "pass" ? "success" : "warning"}
+                        >
+                          SPF: {activeMessage.authSummary.spf}
+                        </Badge>
+                        <Badge
+                          tone={activeMessage.authSummary.dkim === "pass" ? "success" : "warning"}
+                        >
+                          DKIM: {activeMessage.authSummary.dkim}
+                        </Badge>
+                        <Badge
+                          tone={activeMessage.authSummary.dmarc === "pass" ? "success" : "warning"}
+                        >
+                          DMARC: {activeMessage.authSummary.dmarc}
+                        </Badge>
+                      </div>
+                    </div>
+                    {activeMessage.spamReasons && activeMessage.spamReasons.length > 0 ? (
+                      <ul className="list-disc space-y-0.5 ps-5 text-muted-foreground">
+                        {activeMessage.spamReasons.map((reason) => (
+                          <li key={reason}>{reason}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-muted-foreground">
+                        No itemized spam risk signals recorded for this message.
+                      </p>
+                    )}
+                  </section>
+                )}
+
+                {/* Active Labels Row */}
+                {activeMessage.labels.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {activeMessage.labels.map((lbl) => (
+                      <Badge key={lbl} tone="primary">
+                        <span>{lbl}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove label ${lbl}`}
+                          onClick={() => void handleToggleMessageLabel(activeMessage, lbl)}
+                          className="ms-1 cursor-pointer opacity-75 hover:opacity-100"
+                        >
+                          <X className="size-3" aria-hidden="true" />
+                        </button>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+
+                {(snoozedUntilById[activeMessage.id] || activeMessage.snoozedUntil) && (
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-info/30 bg-state-info-bg px-3.5 py-2 text-xs text-foreground">
                     <span className="flex items-center gap-1.5">
                       <Clock className="size-3.5 text-state-info" aria-hidden="true" />
                       <span>
                         Snoozed until{" "}
-                        {new Date(snoozedUntilById[activeMessage.id] ?? "").toLocaleString()}
+                        {new Date(
+                          snoozedUntilById[activeMessage.id] ?? activeMessage.snoozedUntil ?? "",
+                        ).toLocaleString()}
                       </span>
                     </span>
                     <Button
@@ -1063,89 +3522,265 @@ export function MailView({
                   </div>
                 )}
 
-                {(() => {
-                  const hasBlockedRemoteImages =
-                    activeMessage.hasRemoteImages ||
-                    extractRemoteImageUrls(activeMessage.htmlBody).length > 0;
-                  if (!hasBlockedRemoteImages) return null;
+                {/* Scheduled / Pending Send Cancel Bar inside Reader */}
+                {activeMessagePendingJob && (
+                  <div
+                    role="status"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-warning/35 bg-state-warning-bg px-3.5 py-2.5 text-xs text-foreground"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Clock className="size-4 shrink-0 text-state-warning" aria-hidden="true" />
+                      <span>
+                        {activeMessagePendingJob.scheduledAt
+                          ? `Scheduled to send on ${new Date(activeMessagePendingJob.scheduledAt).toLocaleString()}`
+                          : "Queued for delivery — undo send available"}
+                      </span>
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={cancellingJobId === activeMessagePendingJob.jobId}
+                      onClick={() => void handleCancelSendJob(activeMessagePendingJob.jobId)}
+                    >
+                      <Undo2 className="size-3.5" aria-hidden="true" />
+                      <span>
+                        {cancellingJobId === activeMessagePendingJob.jobId
+                          ? "Cancelling…"
+                          : "Cancel Send"}
+                      </span>
+                    </Button>
+                  </div>
+                )}
 
-                  if (!showRemoteImagesFor[activeMessage.id]) {
-                    return (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-info/30 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground">
-                        <span>
-                          Remote images are blocked by default to prevent tracking pixels. Load via
-                          Tower SSRF-safe raster proxy?
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            setShowRemoteImagesFor((prev) => ({
-                              ...prev,
-                              [activeMessage.id]: true,
-                            }))
-                          }
-                        >
-                          Load remote images via Tower proxy
-                        </Button>
-                      </div>
-                    );
-                  }
-
-                  const proxiedHtml = activeMessage.htmlBody
-                    ? rewriteRemoteImagesForProxy(activeMessage.htmlBody)
-                    : "";
-                  const proxiedSrcs = extractProxiedImageSrcs(proxiedHtml);
-
-                  return (
-                    <div className="mt-3 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-success/30 bg-state-success-bg px-3.5 py-2 text-xs text-state-success">
-                        <span className="flex items-center gap-2">
-                          <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />
-                          <span>
-                            Remote images proxied via{" "}
-                            <code className="font-mono">/api/v1/mail/remote-image</code> with no
-                            cookies or referrer leaked.
-                          </span>
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() =>
-                            setShowRemoteImagesFor((prev) => ({
-                              ...prev,
-                              [activeMessage.id]: false,
-                            }))
-                          }
-                        >
-                          Block images
-                        </Button>
-                      </div>
-                      {proxiedSrcs.length > 0 && (
-                        <div className="flex flex-wrap gap-2 rounded-lg border border-border bg-card p-3">
-                          {proxiedSrcs.map((proxiedSrc) => (
-                            <img
-                              key={proxiedSrc}
-                              src={proxiedSrc}
-                              alt="Proxied remote message content"
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                              className="max-h-60 max-w-full rounded-md border border-border object-contain"
-                            />
-                          ))}
+                {/* Interactive In-Mail Calendar Invite Preview & RSVP Card */}
+                {rsvpLoadingMsgId === activeMessage.id && !activeMessageInvite ? (
+                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin text-primary" aria-hidden="true" />
+                    <span>Loading calendar invitation details…</span>
+                  </div>
+                ) : activeMessageInvite ? (
+                  <section
+                    aria-label="Calendar invitation"
+                    className="mt-3 rounded-xl border border-primary/25 bg-card p-4 shadow-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent text-primary">
+                          <Calendar className="size-4" aria-hidden="true" />
                         </div>
-                      )}
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="break-words text-sm font-semibold text-foreground">
+                              {activeMessageInvite.summary}
+                            </h3>
+                            <Badge
+                              tone={
+                                activeMessageInvite.currentStatus === "accepted"
+                                  ? "success"
+                                  : activeMessageInvite.currentStatus === "declined"
+                                    ? "destructive"
+                                    : activeMessageInvite.currentStatus === "tentative"
+                                      ? "warning"
+                                      : "info"
+                              }
+                            >
+                              {activeMessageInvite.currentStatus === "accepted"
+                                ? "Accepted"
+                                : activeMessageInvite.currentStatus === "tentative"
+                                  ? "Tentative"
+                                  : activeMessageInvite.currentStatus === "declined"
+                                    ? "Declined"
+                                    : "Pending RSVP"}
+                            </Badge>
+                          </div>
+                          {activeMessageInvite.startsAt && (
+                            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {formatInviteRange(
+                                  activeMessageInvite.startsAt,
+                                  activeMessageInvite.endsAt,
+                                )}
+                              </span>
+                            </p>
+                          )}
+                          {activeMessageInvite.location && (
+                            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <MapPin className="size-3.5 shrink-0" aria-hidden="true" />
+                              <span className="break-words">{activeMessageInvite.location}</span>
+                            </p>
+                          )}
+                          {activeMessageInvite.organizer?.email && (
+                            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <User className="size-3.5 shrink-0" aria-hidden="true" />
+                              <span className="break-words">
+                                Organizer:{" "}
+                                {activeMessageInvite.organizer.name
+                                  ? `${activeMessageInvite.organizer.name} <${activeMessageInvite.organizer.email}>`
+                                  : activeMessageInvite.organizer.email}
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          variant={
+                            activeMessageInvite.currentStatus === "accepted" ? "primary" : "outline"
+                          }
+                          size="touch"
+                          disabled={rsvpSubmittingStatus !== null}
+                          onClick={() => void handleRsvpSubmit(activeMessage, "accepted")}
+                        >
+                          <Check className="size-3.5" aria-hidden="true" />
+                          <span>{rsvpSubmittingStatus === "accepted" ? "Sending…" : "Accept"}</span>
+                        </Button>
+                        <Button
+                          variant={
+                            activeMessageInvite.currentStatus === "tentative"
+                              ? "secondary"
+                              : "outline"
+                          }
+                          size="touch"
+                          disabled={rsvpSubmittingStatus !== null}
+                          onClick={() => void handleRsvpSubmit(activeMessage, "tentative")}
+                        >
+                          <span>
+                            {rsvpSubmittingStatus === "tentative" ? "Sending…" : "Tentative"}
+                          </span>
+                        </Button>
+                        <Button
+                          variant={
+                            activeMessageInvite.currentStatus === "declined"
+                              ? "destructive"
+                              : "outline"
+                          }
+                          size="touch"
+                          disabled={rsvpSubmittingStatus !== null}
+                          onClick={() => void handleRsvpSubmit(activeMessage, "declined")}
+                        >
+                          <X className="size-3.5" aria-hidden="true" />
+                          <span>
+                            {rsvpSubmittingStatus === "declined" ? "Sending…" : "Decline"}
+                          </span>
+                        </Button>
+                      </div>
                     </div>
-                  );
-                })()}
+                  </section>
+                ) : null}
 
-                <div className="mt-5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                  {loadingBodyId === activeMessage.id && !activeMessage.textBody ? (
-                    <span className="text-muted-foreground">Loading message body…</span>
-                  ) : (
-                    activeMessage.textBody || activeMessage.snippet
-                  )}
-                </div>
+                {/* Conversation Thread View OR Single Message View */}
+                {conversationMode && threadLoading ? (
+                  <div className="mt-4 text-xs text-muted-foreground">
+                    Loading conversation thread…
+                  </div>
+                ) : conversationMode && threadMessages && threadMessages.length > 0 ? (
+                  <section className="mt-4 space-y-3" aria-label="Conversation thread">
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <span>
+                        {threadMessages.length} message{threadMessages.length === 1 ? "" : "s"} in
+                        conversation
+                      </span>
+                    </div>
+                    {threadMessages.map((threadMsg, idx) => {
+                      const isExpanded =
+                        expandedThreadIds[threadMsg.id] ?? idx === threadMessages.length - 1;
+                      return (
+                        <article
+                          key={threadMsg.id}
+                          className="rounded-xl border border-border bg-card"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedThreadIds((prev) => ({
+                                ...prev,
+                                [threadMsg.id]: !isExpanded,
+                              }))
+                            }
+                            className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-start transition-colors duration-150 hover:bg-muted/40"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm font-medium text-foreground">
+                                {threadMsg.fromName}{" "}
+                                <span className="font-normal text-muted-foreground">
+                                  &lt;{threadMsg.fromAddress}&gt;
+                                </span>
+                              </p>
+                              {!isExpanded && (
+                                <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                  {threadMsg.snippet}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                              <span>{new Date(threadMsg.receivedAt).toLocaleString()}</span>
+                              {isExpanded ? (
+                                <ChevronDown className="size-4" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="size-4" aria-hidden="true" />
+                              )}
+                            </div>
+                          </button>
+
+                          {isExpanded && (
+                            <div className="space-y-3 border-t border-border px-4 py-3.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                                <div className="min-w-0 space-y-0.5">
+                                  <div>{renderSenderTriggerAndPopover(threadMsg)}</div>
+                                  <p className="break-words">
+                                    To: {threadMsg.to.join(", ")}
+                                    {threadMsg.cc.length > 0
+                                      ? ` · Cc: ${threadMsg.cc.join(", ")}`
+                                      : ""}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => openReply(threadMsg, false)}
+                                  >
+                                    <Reply className="size-3.5" aria-hidden="true" />
+                                    <span>Reply</span>
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => openForward(threadMsg)}
+                                  >
+                                    <Forward className="size-3.5" aria-hidden="true" />
+                                    <span>Forward</span>
+                                  </Button>
+                                </div>
+                              </div>
+                              {renderMessageBody(threadMsg)}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </section>
+                ) : (
+                  <>
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
+                      <div className="min-w-0">
+                        {renderSenderTriggerAndPopover(activeMessage)}
+                        <p className="break-words text-xs text-muted-foreground">
+                          To: {activeMessage.to.join(", ")}
+                          {activeMessage.cc.length > 0
+                            ? ` · Cc: ${activeMessage.cc.join(", ")}`
+                            : ""}
+                        </p>
+                      </div>
+                      <span className="text-xs text-muted-foreground">
+                        {new Date(activeMessage.receivedAt).toLocaleString()}
+                      </span>
+                    </div>
+
+                    <div className="mt-4">{renderMessageBody(activeMessage)}</div>
+                  </>
+                )}
 
                 {activeMessage.attachments.length > 0 && (
                   <div className="mt-6 border-t border-border pt-4">
@@ -1210,7 +3845,7 @@ export function MailView({
         </section>
       </div>
 
-      {/* Sandboxed Attachment Preview Modal */}
+      {/* Sandboxed Attachment Preview Modal (Images, PDF, Plain Text) */}
       <Modal
         open={previewAttachment !== null}
         onClose={() => setPreviewAttachment(null)}
@@ -1307,6 +3942,14 @@ export function MailView({
                   className="max-h-72 max-w-full rounded-lg border border-border object-contain"
                 />
               </div>
+            ) : previewPdfUrl ? (
+              <div className="overflow-hidden rounded-xl border border-border bg-background">
+                <iframe
+                  src={previewPdfUrl}
+                  title={`PDF preview: ${previewAttachment.attachment.filename}`}
+                  className="h-[440px] w-full border-0"
+                />
+              </div>
             ) : previewTextContent !== null ? (
               <pre className="max-h-72 overflow-auto rounded-xl border border-border bg-muted/30 p-3.5 font-mono text-xs whitespace-pre-wrap text-foreground">
                 {previewTextContent}
@@ -1330,6 +3973,127 @@ export function MailView({
             )}
           </div>
         )}
+      </Modal>
+
+      {/* List-Unsubscribe Confirmation Modal */}
+      <Modal
+        open={unsubscribeModalUrl !== null}
+        onClose={() => setUnsubscribeModalUrl(null)}
+        title="Confirm Unsubscribe Link"
+        description="Verify the target destination before opening an external unsubscribe URL."
+        footer={
+          <>
+            <Button
+              variant="primary"
+              size="touch"
+              onClick={() => {
+                if (unsubscribeModalUrl) {
+                  window.open(unsubscribeModalUrl, "_blank", "noopener,noreferrer");
+                }
+                setUnsubscribeModalUrl(null);
+              }}
+            >
+              <ExternalLink className="size-4" aria-hidden="true" />
+              <span>Open in New Tab</span>
+            </Button>
+            <Button variant="outline" size="touch" onClick={() => setUnsubscribeModalUrl(null)}>
+              Cancel
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-muted-foreground">
+            This message includes a <code className="font-mono">List-Unsubscribe</code> header.
+            Opening the link below will navigate in a new tab with no referrer leaked:
+          </p>
+          <div className="break-all rounded-lg border border-border bg-muted/40 p-3 font-mono text-foreground">
+            {unsubscribeModalUrl}
+          </div>
+        </div>
+      </Modal>
+
+      {/* Bulk Purge / Empty Trash Confirmation Modal */}
+      <Modal
+        open={purgeConfirmOpen}
+        onClose={() => {
+          setPurgeConfirmOpen(false);
+          setPurgeTargetIds(null);
+        }}
+        title={purgeTargetIds ? "Empty Trash Permanently?" : "Permanently Purge Messages?"}
+        description="This action permanently deletes the selected messages and cannot be undone."
+        footer={
+          <>
+            <Button
+              variant="destructive"
+              size="touch"
+              disabled={bulkPending || effectivePurgeIds.length === 0}
+              onClick={() => {
+                const idsToPurge = effectivePurgeIds;
+                setPurgeConfirmOpen(false);
+                setPurgeTargetIds(null);
+                void runBulkAction("purge", undefined, idsToPurge);
+              }}
+            >
+              <Trash2 className="size-4" aria-hidden="true" />
+              <span>
+                {purgeTargetIds
+                  ? `Empty Trash (${effectivePurgeIds.length})`
+                  : `Purge ${effectivePurgeIds.length} Message(s)`}
+              </span>
+            </Button>
+            <Button
+              variant="outline"
+              size="touch"
+              onClick={() => {
+                setPurgeConfirmOpen(false);
+                setPurgeTargetIds(null);
+              }}
+            >
+              Cancel
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-muted-foreground">
+          You are about to permanently remove <strong>{effectivePurgeIds.length}</strong> message(s)
+          from {activeFolder === "spam" ? "Spam" : "Trash"}. Any messages under active legal hold
+          will be protected and return a legal hold warning.
+        </p>
+      </Modal>
+
+      {/* Keyboard Shortcuts Help Modal */}
+      <Modal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+        title="Mail Keyboard Shortcuts"
+        description="Active whenever focus is outside text inputs and editors."
+        footer={
+          <Button variant="outline" size="touch" onClick={() => setShortcutsModalOpen(false)}>
+            Close
+          </Button>
+        }
+      >
+        <dl className="divide-y divide-border text-sm">
+          {[
+            { key: "J", desc: "Select next message" },
+            { key: "K", desc: "Select previous message" },
+            { key: "/", desc: "Focus FTS5 mail search" },
+            { key: "C", desc: "Open new message composer" },
+            { key: "⌘K / Ctrl+K", desc: "Open quick jump command palette" },
+            { key: "?", desc: "Toggle this shortcuts guide" },
+            { key: "Esc", desc: "Close open dialogs" },
+          ].map((item) => (
+            <div key={item.key} className="flex items-center justify-between py-2.5">
+              <dt className="text-muted-foreground">{item.desc}</dt>
+              <dd>
+                <kbd className="rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-xs font-semibold text-foreground">
+                  {item.key}
+                </kbd>
+              </dd>
+            </div>
+          ))}
+        </dl>
       </Modal>
     </div>
   );

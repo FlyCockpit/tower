@@ -71,6 +71,18 @@
         "queue": "tower-webhooks",
         "dead_letter_queue": "tower-webhooks-dlq",
         "max_retries": 5
+      },
+      {
+        "queue": "tower-outbound-mail-dlq",
+        "max_retries": 1
+      },
+      {
+        "queue": "tower-web-push-dlq",
+        "max_retries": 1
+      },
+      {
+        "queue": "tower-webhooks-dlq",
+        "max_retries": 1
       }
     ]
   }

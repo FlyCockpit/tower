@@ -5,49 +5,84 @@ import { isSafeWebhookUrl, MAIL_LIMITS, type PushSubscriptionInput } from "@towe
 import {
   type AwsSesV2Config,
   assertTransition,
+  type BackupChunkSummary,
+  buildOutboundMimeWithAttachments,
   type CloudflareEdgeConfig,
   type CloudflareEmailBinding,
   composeMimeMessage,
+  type DomainRule,
+  evaluateAnomalyThreshold,
+  evaluateDomainRules,
+  evaluateMailboxRules,
+  extractDmarcXmlFromAttachment,
+  extractTopmostAuthenticationResultsHeader,
+  finalizeChunkedBackupManifest,
+  formatSiemNdjsonBatch,
+  generateAuditCheckpointKeypair,
+  importBackupAesKey,
+  isExcludedBackupTable,
+  MAX_BACKUP_CHUNK_PLAINTEXT_BYTES,
+  type MailboxRule,
   MimeError,
+  type NaiveBayesModel,
   OUTBOUND_MAIL_MACHINE,
   type OutboundMailEvent,
   type OutboundMailState,
   type OutboundSendPayload,
   type OutboundSendResult,
   openAesGcmText,
+  parseDmarcAggregateXml,
+  parseIcalendar,
+  parseInboundFeedbackReport,
   parseMimeMessage,
   parseTrustedAuthResults,
   type ResendTransportConfig,
+  type ResolvedKekRing,
+  type RuleOperator,
+  resolveKekRing,
   type SealedEnvelope,
   sanitizeEmailHtml,
   scoreSpam,
   sealAesGcm,
+  sealBackupChunk,
   sendViaAwsSesV2,
   sendViaCloudflareEdge,
   sendViaResend,
   sendWebPush,
   sha256Hex,
+  signAuditCheckpoint,
+  signBackupManifest,
+  signSiemBatch,
   signWebhookPayload,
-  toBase64Url,
+  toBase64,
+  tokenizeForBayes,
   transition,
+  verifyAuditCheckpoint,
   type WebhookSecretRing,
   type WebPushPayload,
 } from "@tower/core";
 import {
   AuthRepository,
+  CalendarMeetingRepository,
   createId,
   createTowerObjectStores,
+  type DomainRuleRecord,
   generateStorageDek,
   IdpOpsRepository,
   MailRepository,
   normalizeCollisionKey,
   nowIso,
   type PutEncryptedObjectResult,
+  sanitizeDlqPayloadValue,
   type TowerEnvBindings,
+  WormOverwriteForbiddenError,
 } from "@tower/db";
 import { getSharedTowerApi } from "./lib/tower-api-instance.ts";
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+const SAFE_SQLITE_TABLE_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 const OUTBOUND_WEBHOOK_TIMEOUT_MS = 10_000;
 const MIN_RETRY_DELAY_SECONDS = 5;
@@ -63,6 +98,11 @@ const SESSION_COOKIE_NAME = "tower_session";
 const HOST_SESSION_COOKIE_NAME = "__Host-tower_session";
 const MAX_WS_FRAME_BYTES = 16 * 1024;
 const WS_CLOSE_SESSION_EXPIRED = 4001;
+const WS_CLOSE_REMOVED_FROM_CHANNEL = 4003;
+const MAX_INBOUND_FORWARDS_PER_MESSAGE = 25;
+const R2_CLEANUP_OUTBOX_DRAIN_LIMIT = 50;
+const MAX_INBOUND_FANOUT_MAILBOXES = 100;
+const MAX_AUTO_COLLECT_CORRESPONDENTS = 20;
 const SCHEDULED_PRUNE_TABLES = [
   "sessions",
   "email_otp_challenges",
@@ -71,7 +111,22 @@ const SCHEDULED_PRUNE_TABLES = [
   "login_tickets",
   "passkey_challenges",
   "saml_pending_requests",
+  "upstream_sso_states",
+  "password_reset_tokens",
+  "step_up_challenges",
 ] as const;
+
+const READ_DELEGATION_PERMISSIONS = new Set<string>([
+  "read",
+  "read_only",
+  "read_write",
+  "write",
+  "manage",
+  "full",
+  "full_access",
+  "admin",
+  "owner",
+]);
 
 const OUTBOUND_MAIL_STATES_SET = new Set<string>(OUTBOUND_MAIL_MACHINE.states);
 const CLAIMED_OUTBOUND_STATE = assertTransition(OUTBOUND_MAIL_MACHINE, "queued", "CLAIM_DISPATCH");
@@ -133,6 +188,7 @@ interface TowerRuntimeEnv extends TowerEnvBindings {
   DEPLOYMENT_COORDINATOR?: DurableObjectNamespace;
   MEETING_ROOM_HUB?: DurableObjectNamespace;
   TOWER_ENCRYPTION_KEY?: string;
+  TOWER_KEK_PREVIOUS?: string;
   TOWER_BOOTSTRAP_SECRET?: string;
   TOWER_DEV_DEMO?: string;
   TOWER_STRICT_AUTH?: string;
@@ -385,41 +441,193 @@ interface InboundMailboxTarget {
   id: string;
   ownerUserId: string;
   domainId: string;
+  domainHostname: string;
   localPart: string;
   collisionKey: string;
   displayName: string;
   wrappedDekJson: string;
+  storageQuotaBytes: number;
+  storageUsedBytes: number;
+  oooEnabled: boolean;
+  oooSubject: string;
+  oooBody: string;
+  mailboxPreferencesJson: string;
 }
 
-/**
- * Resolves the deployment 256-bit AES-GCM KEK (base64url) from configured secret material
- * using the unified lookup precedence (`TOWER_ENCRYPTION_KEY` || `TOWER_KEK_PRIMARY` || `TOWER_AUTH_SECRET`).
- * Never generates an ephemeral random key when unconfigured.
- */
-async function resolveDeploymentKek(env: TowerRuntimeEnv): Promise<string | null> {
-  const seed =
-    env.TOWER_ENCRYPTION_KEY?.trim() ||
-    env.TOWER_KEK_PRIMARY?.trim() ||
-    env.TOWER_AUTH_SECRET?.trim() ||
-    "";
-  if (seed.length < 16) {
-    return null;
+type InboundMailboxDbRow = {
+  id: string;
+  owner_user_id: string;
+  domain_id: string;
+  domain_hostname: string;
+  local_part: string;
+  collision_key: string;
+  display_name: string;
+  wrapped_dek_json: string;
+  storage_quota_bytes: number;
+  storage_used_bytes: number;
+  ooo_enabled: number;
+  ooo_subject: string;
+  ooo_body: string;
+  mailbox_preferences_json?: string | null;
+};
+
+interface ParsedMailboxPreferences {
+  spamFilterEnabled: boolean;
+  autoMoveHighSpam: boolean;
+  oooStartDate: string | null;
+  oooEndDate: string | null;
+}
+
+function parseMailboxPreferences(raw: string | null | undefined): ParsedMailboxPreferences {
+  let obj: Record<string, unknown> = {};
+  if (raw?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) obj = parsed;
+    } catch {
+      // Ignore malformed JSON preferences
+    }
   }
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", encodeToArrayBufferBytes(seed)),
-  );
-  return toBase64Url(digest);
+  const oooStartRaw = typeof obj.oooStartDate === "string" ? obj.oooStartDate.trim() : "";
+  const oooEndRaw = typeof obj.oooEndDate === "string" ? obj.oooEndDate.trim() : "";
+  return {
+    spamFilterEnabled: obj.spamFilterEnabled !== false,
+    autoMoveHighSpam: obj.autoMoveHighSpam !== false,
+    oooStartDate: oooStartRaw || null,
+    oooEndDate: oooEndRaw || null,
+  };
+}
+
+function isWithinOooDateWindow(prefs: ParsedMailboxPreferences, nowMs: number): boolean {
+  if (prefs.oooStartDate) {
+    const startMs = Date.parse(prefs.oooStartDate);
+    if (Number.isFinite(startMs) && nowMs < startMs) {
+      return false;
+    }
+  }
+  if (prefs.oooEndDate) {
+    const endMs = Date.parse(prefs.oooEndDate);
+    if (Number.isFinite(endMs) && nowMs > endMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasForwardLoopHeader(headers: Record<string, string[]>): boolean {
+  const autoSubmitted = (headers["auto-submitted"]?.[0] ?? "").trim().toLowerCase();
+  if (autoSubmitted && autoSubmitted !== "no") {
+    return true;
+  }
+  if (headers["x-tower-forwarded"] && headers["x-tower-forwarded"].length > 0) {
+    return true;
+  }
+  return false;
+}
+
+async function allocateNextImapUid(db: D1Database, mailboxId: string): Promise<number> {
+  const now = nowIso();
+  const uidValidity = Math.max(1, Math.floor(Date.now() / 1000));
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO mailbox_uid_counters (mailbox_id, uid_validity, next_uid, updated_at)
+         VALUES (?, ?, 1, ?)`,
+      )
+      .bind(mailboxId, uidValidity, now),
+    db
+      .prepare(
+        `UPDATE mailbox_uid_counters
+         SET next_uid = next_uid + 1, updated_at = ?
+         WHERE mailbox_id = ?`,
+      )
+      .bind(now, mailboxId),
+    db
+      .prepare(
+        "SELECT next_uid - 1 AS allocated_uid FROM mailbox_uid_counters WHERE mailbox_id = ?",
+      )
+      .bind(mailboxId),
+  ]);
+  const selectRes = results[2] as D1Result<{ allocated_uid: number }> | undefined;
+  const allocated = selectRes?.results?.[0]?.allocated_uid;
+  return typeof allocated === "number" && Number.isFinite(allocated) && allocated >= 1
+    ? allocated
+    : 1;
+}
+
+function mapInboundMailboxRow(row: InboundMailboxDbRow): InboundMailboxTarget {
+  return {
+    id: row.id,
+    ownerUserId: row.owner_user_id,
+    domainId: row.domain_id,
+    domainHostname: row.domain_hostname,
+    localPart: row.local_part,
+    collisionKey: row.collision_key,
+    displayName: row.display_name,
+    wrappedDekJson: row.wrapped_dek_json,
+    storageQuotaBytes: Number(row.storage_quota_bytes ?? 0),
+    storageUsedBytes: Number(row.storage_used_bytes ?? 0),
+    oooEnabled: Boolean(row.ooo_enabled),
+    oooSubject: row.ooo_subject ?? "",
+    oooBody: row.ooo_body ?? "",
+    mailboxPreferencesJson: row.mailbox_preferences_json ?? "{}",
+  };
 }
 
 /**
- * Unwraps an existing per-mailbox DEK or atomically claims a freshly wrapped DEK in D1.
- * Fails closed if an existing wrapped DEK cannot be decrypted under the configured KEK.
+ * Resolves the unified deployment 256-bit AES-GCM KEK read/write keyring using the exact
+ * precedence (`TOWER_ENCRYPTION_KEY`, `TOWER_KEK_PRIMARY`, `TOWER_KEK_PREVIOUS`, `TOWER_AUTH_SECRET`)
+ * and consistent SHA-256 key derivation (`resolveKekRing` from `@tower/core`).
+ */
+async function resolveDeploymentKekRing(env: TowerRuntimeEnv): Promise<ResolvedKekRing> {
+  return resolveKekRing({
+    TOWER_ENCRYPTION_KEY: env.TOWER_ENCRYPTION_KEY,
+    TOWER_KEK_PRIMARY: env.TOWER_KEK_PRIMARY,
+    TOWER_KEK_PREVIOUS: env.TOWER_KEK_PREVIOUS,
+    TOWER_AUTH_SECRET: env.TOWER_AUTH_SECRET,
+  });
+}
+
+function getCandidateKeks(kekOrRing: ResolvedKekRing | string): {
+  primary: string | null;
+  keys: string[];
+} {
+  if (typeof kekOrRing === "string") {
+    return { primary: kekOrRing, keys: [kekOrRing] };
+  }
+  return kekOrRing;
+}
+
+async function openAesGcmTextWithRing(
+  kekOrRing: ResolvedKekRing | string,
+  envelope: SealedEnvelope,
+  aad: string,
+): Promise<string> {
+  const { keys } = getCandidateKeks(kekOrRing);
+  let lastErr: unknown = null;
+  for (const keyB64 of keys) {
+    try {
+      return await openAesGcmText(keyB64, envelope, aad);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error("Failed to decrypt envelope with configured KEK ring");
+}
+
+/**
+ * Unwraps an existing per-mailbox DEK across the versioned KEK read keyring or atomically
+ * claims a freshly wrapped DEK in D1 sealed under the active primary KEK.
+ * Fails closed if an existing wrapped DEK cannot be decrypted under any configured KEK.
  */
 async function getOrClaimMailboxDek(
   mailRepo: MailRepository,
-  mailbox: InboundMailboxTarget,
-  kekB64: string,
+  mailbox: Pick<InboundMailboxTarget, "id" | "wrappedDekJson">,
+  kekOrRing: ResolvedKekRing | string,
 ): Promise<string> {
+  const { primary } = getCandidateKeks(kekOrRing);
   const aad = `mailbox_dek:${mailbox.id}`;
   const rawWrapped = mailbox.wrappedDekJson?.trim() ?? "";
 
@@ -428,11 +636,14 @@ async function getOrClaimMailboxDek(
     if (!envelope || typeof envelope.ct !== "string" || typeof envelope.iv !== "string") {
       throw new Error("Invalid wrapped mailbox DEK envelope");
     }
-    return openAesGcmText(kekB64, envelope, aad);
+    return openAesGcmTextWithRing(kekOrRing, envelope, aad);
   }
 
+  if (!primary) {
+    throw new Error("Deployment primary encryption key is not configured");
+  }
   const candidateDek = generateStorageDek();
-  const sealed = await sealAesGcm(kekB64, "kek_v1", candidateDek, aad);
+  const sealed = await sealAesGcm(primary, "kek_v1", candidateDek, aad);
   const claim = await mailRepo.claimMailboxDek(mailbox.id, JSON.stringify(sealed));
   if (claim.claimed) {
     return candidateDek;
@@ -441,12 +652,33 @@ async function getOrClaimMailboxDek(
     throw new Error("Failed to claim or load wrapped mailbox DEK");
   }
   const winnerEnvelope = JSON.parse(claim.wrappedDekJson) as SealedEnvelope;
-  return openAesGcmText(kekB64, winnerEnvelope, aad);
+  return openAesGcmTextWithRing(kekOrRing, winnerEnvelope, aad);
+}
+
+async function loadInboundMailboxById(
+  db: D1Database,
+  mailboxId: string,
+): Promise<InboundMailboxTarget | null> {
+  const row = await db
+    .prepare(
+      `SELECT m.id, m.owner_user_id, m.domain_id, d.hostname AS domain_hostname,
+              m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json,
+              m.storage_quota_bytes, m.storage_used_bytes, m.ooo_enabled, m.ooo_subject, m.ooo_body,
+              m.mailbox_preferences_json
+       FROM mailboxes m
+       INNER JOIN domains d ON d.id = m.domain_id
+       WHERE m.id = ? AND m.disabled = 0 AND d.status = 'active' AND d.inbound_enabled = 1
+       LIMIT 1`,
+    )
+    .bind(mailboxId)
+    .first<InboundMailboxDbRow>();
+  return row ? mapInboundMailboxRow(row) : null;
 }
 
 async function resolveInboundMailbox(
   db: D1Database,
   recipientAddress: string,
+  domainIsActiveInbound = false,
 ): Promise<InboundMailboxTarget | null> {
   const trimmed = recipientAddress.trim();
   const at = trimmed.lastIndexOf("@");
@@ -457,53 +689,352 @@ async function resolveInboundMailbox(
   const domain = trimmed.slice(at + 1);
   const collisionKey = normalizeCollisionKey(localPart, domain);
 
-  type MailboxRow = {
-    id: string;
-    owner_user_id: string;
-    domain_id: string;
-    local_part: string;
-    collision_key: string;
-    display_name: string;
-    wrapped_dek_json: string;
-  };
-
   const direct = await db
     .prepare(
-      `SELECT m.id, m.owner_user_id, m.domain_id, m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json
+      `SELECT m.id, m.owner_user_id, m.domain_id, d.hostname AS domain_hostname,
+              m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json,
+              m.storage_quota_bytes, m.storage_used_bytes, m.ooo_enabled, m.ooo_subject, m.ooo_body,
+              m.mailbox_preferences_json
        FROM mailboxes m
        INNER JOIN domains d ON d.id = m.domain_id
        WHERE m.collision_key = ? AND m.disabled = 0 AND d.status = 'active' AND d.inbound_enabled = 1
        LIMIT 1`,
     )
     .bind(collisionKey)
-    .first<MailboxRow>();
+    .first<InboundMailboxDbRow>();
 
-  const matched =
-    direct ??
-    (await db
+  if (direct) {
+    return mapInboundMailboxRow(direct);
+  }
+
+  const aliasMatch = await db
+    .prepare(
+      `SELECT m.id, m.owner_user_id, m.domain_id, d.hostname AS domain_hostname,
+              m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json,
+              m.storage_quota_bytes, m.storage_used_bytes, m.ooo_enabled, m.ooo_subject, m.ooo_body,
+              m.mailbox_preferences_json
+       FROM mailbox_aliases a
+       INNER JOIN mailboxes m ON m.id = a.mailbox_id
+       INNER JOIN domains d ON d.id = a.domain_id
+       WHERE a.collision_key = ? AND m.disabled = 0 AND d.status = 'active' AND d.inbound_enabled = 1
+       LIMIT 1`,
+    )
+    .bind(collisionKey)
+    .first<InboundMailboxDbRow>();
+
+  if (aliasMatch) {
+    return mapInboundMailboxRow(aliasMatch);
+  }
+
+  // Match active mailboxes with mirror_all_domains = 1 across any active inbound domain.
+  if (domainIsActiveInbound) {
+    const mirrorMatch = await db
       .prepare(
-        `SELECT m.id, m.owner_user_id, m.domain_id, m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json
-         FROM mailbox_aliases a
-         INNER JOIN mailboxes m ON m.id = a.mailbox_id
-         INNER JOIN domains d ON d.id = a.domain_id
-         WHERE a.collision_key = ? AND m.disabled = 0 AND d.status = 'active' AND d.inbound_enabled = 1
+        `SELECT m.id, m.owner_user_id, m.domain_id, d.hostname AS domain_hostname,
+                m.local_part, m.collision_key, m.display_name, m.wrapped_dek_json,
+                m.storage_quota_bytes, m.storage_used_bytes, m.ooo_enabled, m.ooo_subject, m.ooo_body,
+                m.mailbox_preferences_json
+         FROM mailboxes m
+         INNER JOIN domains d ON d.id = m.domain_id
+         WHERE lower(m.local_part) = ? AND m.mirror_all_domains = 1 AND m.disabled = 0
+         ORDER BY m.created_at ASC
          LIMIT 1`,
       )
-      .bind(collisionKey)
-      .first<MailboxRow>());
+      .bind(localPart.trim().toLowerCase())
+      .first<InboundMailboxDbRow>();
+    if (mirrorMatch) {
+      return mapInboundMailboxRow(mirrorMatch);
+    }
+  }
 
-  if (!matched) {
+  return null;
+}
+
+function normalizeRuleOperator(op: string): RuleOperator {
+  switch (op) {
+    case "contains":
+    case "exact":
+    case "starts_with":
+    case "ends_with":
+    case "*":
+    case "regex":
+      return op;
+    default:
+      return "contains";
+  }
+}
+
+function mapDomainRuleRecordToCore(rule: DomainRuleRecord): DomainRule {
+  const field: DomainRule["field"] = rule.matchField === "sender" ? "sender" : "recipient";
+  const action: DomainRule["action"] =
+    rule.action === "reject" || rule.action === "forward" || rule.action === "store"
+      ? rule.action
+      : "store";
+  return {
+    id: rule.id,
+    enabled: rule.enabled,
+    priority: rule.priority,
+    field,
+    operator: normalizeRuleOperator(rule.matchOperator),
+    pattern: rule.matchValue,
+    action,
+    ...(rule.rejectReason ? { rejectReason: rule.rejectReason } : {}),
+    ...(action === "forward" && rule.actionTarget ? { forwardTarget: rule.actionTarget } : {}),
+    ...(action === "forward" ? { keepCopy: rule.keepCopy } : {}),
+    ...(action === "store" && rule.actionTarget ? { storeMailboxId: rule.actionTarget } : {}),
+  };
+}
+
+function isAutomatedOrBulkInbound(fromAddress: string, headers: Record<string, string[]>): boolean {
+  const lowerFrom = fromAddress.trim().toLowerCase();
+  if (
+    !lowerFrom ||
+    lowerFrom.startsWith("no-reply@") ||
+    lowerFrom.startsWith("noreply@") ||
+    lowerFrom.startsWith("mailer-daemon@") ||
+    lowerFrom.startsWith("postmaster@") ||
+    lowerFrom.startsWith("bounce") ||
+    lowerFrom.includes("autoreply")
+  ) {
+    return true;
+  }
+  const autoSubmitted = (headers["auto-submitted"]?.[0] ?? "").trim().toLowerCase();
+  if (autoSubmitted && autoSubmitted !== "no") {
+    return true;
+  }
+  const precedence = (headers.precedence?.[0] ?? "").trim().toLowerCase();
+  if (
+    precedence === "bulk" ||
+    precedence === "junk" ||
+    precedence === "list" ||
+    precedence === "auto_reply"
+  ) {
+    return true;
+  }
+  if (headers["list-id"]?.length || headers["x-auto-response-suppress"]?.length) {
+    return true;
+  }
+  return false;
+}
+
+async function unwrapSealedSecretText(
+  rawEnvelopeJson: string,
+  kekOrRing: ResolvedKekRing | string,
+  candidateAads: string[],
+): Promise<string | null> {
+  const trimmed = rawEnvelopeJson.trim();
+  if (!trimmed || trimmed === "{}") return null;
+  let envelope: SealedEnvelope;
+  try {
+    envelope = JSON.parse(trimmed) as SealedEnvelope;
+  } catch {
     return null;
   }
-  return {
-    id: matched.id,
-    ownerUserId: matched.owner_user_id,
-    domainId: matched.domain_id,
-    localPart: matched.local_part,
-    collisionKey: matched.collision_key,
-    displayName: matched.display_name,
-    wrappedDekJson: matched.wrapped_dek_json,
+  if (!envelope || typeof envelope.ct !== "string" || typeof envelope.iv !== "string") {
+    return null;
+  }
+  const { keys } = getCandidateKeks(kekOrRing);
+  for (const keyB64 of keys) {
+    for (const aad of candidateAads) {
+      try {
+        return await openAesGcmText(keyB64, envelope, aad);
+      } catch {
+        // Try next AAD / KEK candidate
+      }
+    }
+  }
+  return null;
+}
+
+function parseIpv4ToUint32Worker(ip: string): number | null {
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc >>> 0;
+}
+
+function parseIpv6ToBigIntWorker(ip: string): bigint | null {
+  let clean = ip.trim().toLowerCase();
+  if (clean.startsWith("[") && clean.endsWith("]")) {
+    clean = clean.slice(1, -1);
+  }
+  const zoneIdx = clean.indexOf("%");
+  if (zoneIdx >= 0) clean = clean.slice(0, zoneIdx);
+  if (!clean?.includes(":")) return null;
+
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegmentList = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4ToUint32Worker(tok);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
   };
+
+  let groups: number[];
+  if (doubleColonParts.length === 1) {
+    const parsed = parseSegmentList(doubleColonParts[0] ?? "");
+    if (parsed?.length !== 8) return null;
+    groups = parsed;
+  } else {
+    const left = parseSegmentList(doubleColonParts[0] ?? "");
+    const right = parseSegmentList(doubleColonParts[1] ?? "");
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+
+  let acc = 0n;
+  for (const g of groups) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+function isIpMatchingEntryWorker(clientIp: string, entry: string): boolean {
+  const trimmedEntry = entry.trim();
+  if (!trimmedEntry) return false;
+
+  const slashIdx = trimmedEntry.indexOf("/");
+  if (slashIdx < 0) {
+    const clientV4 = parseIpv4ToUint32Worker(clientIp);
+    const entryV4 = parseIpv4ToUint32Worker(trimmedEntry);
+    if (clientV4 !== null && entryV4 !== null) {
+      return clientV4 === entryV4;
+    }
+    const clientV6 = parseIpv6ToBigIntWorker(clientIp);
+    const entryV6 = parseIpv6ToBigIntWorker(trimmedEntry);
+    if (clientV6 !== null && entryV6 !== null) {
+      return clientV6 === entryV6;
+    }
+    return false;
+  }
+
+  const baseIp = trimmedEntry.slice(0, slashIdx).trim();
+  const prefixStr = trimmedEntry.slice(slashIdx + 1).trim();
+  if (!/^\d{1,3}$/.test(prefixStr)) return false;
+  const prefix = Number.parseInt(prefixStr, 10);
+
+  const clientV4 = parseIpv4ToUint32Worker(clientIp);
+  const baseV4 = parseIpv4ToUint32Worker(baseIp);
+  if (clientV4 !== null && baseV4 !== null) {
+    if (prefix < 0 || prefix > 32) return false;
+    if (prefix === 0) return true;
+    const mask = (~0 << (32 - prefix)) >>> 0;
+    return (clientV4 & mask) >>> 0 === (baseV4 & mask) >>> 0;
+  }
+
+  const clientV6 = parseIpv6ToBigIntWorker(clientIp);
+  const baseV6 = parseIpv6ToBigIntWorker(baseIp);
+  if (clientV6 !== null && baseV6 !== null) {
+    if (prefix < 0 || prefix > 128) return false;
+    if (prefix === 0) return true;
+    const shift = BigInt(128 - prefix);
+    return clientV6 >> shift === baseV6 >> shift;
+  }
+
+  return false;
+}
+
+function extractTrustedClientIpWorker(request: Request, env: TowerRuntimeEnv): string | null {
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  if (!env.TOWER_DB) {
+    const xff = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (xff) return xff;
+  }
+  return null;
+}
+
+function isClientIpAllowedWorker(clientIp: string | null, allowlist: readonly string[]): boolean {
+  if (allowlist.length === 0) return true;
+  if (!clientIp) return false;
+  return allowlist.some((entry) => isIpMatchingEntryWorker(clientIp, entry));
+}
+
+async function checkWebSocketIpAllowlists(
+  request: Request,
+  env: TowerRuntimeEnv,
+  userRole: string,
+): Promise<Response | null> {
+  if (!env.TOWER_DB) return null;
+  const authRepo = new AuthRepository(env.TOWER_DB);
+  const allRules = await authRepo.listIpAllowlists();
+  if (allRules.length === 0) return null;
+
+  const orgCidrs = allRules.filter((r) => r.enabled && r.scopeType === "org").map((r) => r.cidr);
+  const adminCidrs = allRules
+    .filter((r) => r.enabled && r.scopeType === "admin")
+    .map((r) => r.cidr);
+
+  if (orgCidrs.length === 0 && adminCidrs.length === 0) return null;
+
+  const clientIp = extractTrustedClientIpWorker(request, env);
+  if (orgCidrs.length > 0 && !isClientIpAllowedWorker(clientIp, orgCidrs)) {
+    return Response.json(
+      {
+        error: "Client IP is not permitted by organization IP allowlist",
+        code: "IP_ALLOWLIST_DENIED",
+      },
+      { status: 403 },
+    );
+  }
+
+  const isAdmin = userRole === "super_admin" || userRole === "admin" || userRole === "owner";
+  if (adminCidrs.length > 0 && isAdmin && !isClientIpAllowedWorker(clientIp, adminCidrs)) {
+    return Response.json(
+      {
+        error: "Client IP is not permitted by admin IP allowlist",
+        code: "IP_ALLOWLIST_DENIED",
+      },
+      { status: 403 },
+    );
+  }
+
+  return null;
+}
+
+async function userHasInboundMailboxReadAccess(
+  db: D1Database,
+  userId: string,
+  mailbox: Pick<InboundMailboxTarget, "id" | "ownerUserId">,
+): Promise<boolean> {
+  if (mailbox.ownerUserId === userId) {
+    return true;
+  }
+  const now = nowIso();
+  const { results } = await db
+    .prepare(
+      `SELECT permission FROM mailbox_delegations
+       WHERE mailbox_id = ? AND delegate_user_id = ?
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)`,
+    )
+    .bind(mailbox.id, userId, now)
+    .all<{ permission: string }>();
+  return results.some((row) =>
+    READ_DELEGATION_PERMISSIONS.has(row.permission.trim().toLowerCase()),
+  );
 }
 
 function normalizeAuthStatus(value: string): "pass" | "fail" | "none" {
@@ -514,6 +1045,7 @@ function normalizeAuthStatus(value: string): "pass" | "fail" | "none" {
 
 interface RealtimeSessionIdentity {
   userId: string;
+  userRole: string;
   sessionId: string;
   expiresAt: number;
 }
@@ -522,6 +1054,93 @@ interface UserSocketAttachment {
   userId: string;
   sessionId: string;
   expiresAt: number;
+  channelId?: string;
+}
+
+function isDomainAligned(signedDomain: string, senderDomain: string): boolean {
+  const s = signedDomain
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, "");
+  const f = senderDomain
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, "");
+  if (!s || !f) return false;
+  return s === f || f.endsWith(`.${s}`);
+}
+
+/**
+ * Verifies DKIM/DMARC domain alignment on a trusted topmost Authentication-Results header
+ * for an inbound sender address (`fromAddress` and optional `envelopeFrom`).
+ */
+function isSenderAuthAlignedForItip(
+  authHeader: string | null,
+  auth: { spf: string; dkim: string; dmarc: string; trusted?: boolean },
+  fromAddress: string,
+  envelopeFrom: string,
+): boolean {
+  if (auth.trusted === false) return false;
+  const fromNorm = fromAddress.trim().toLowerCase();
+  const atIdx = fromNorm.lastIndexOf("@");
+  if (atIdx <= 0 || atIdx === fromNorm.length - 1) return false;
+  const fromDomain = fromNorm.slice(atIdx + 1);
+  if (!fromDomain) return false;
+
+  const envNorm = envelopeFrom.trim().toLowerCase();
+  const envAt = envNorm.lastIndexOf("@");
+  const envDomain = envAt > 0 && envAt < envNorm.length - 1 ? envNorm.slice(envAt + 1) : "";
+
+  if (!authHeader) return false;
+  // Split RFC 8601 Authentication-Results into method clauses after authserv-id
+  const clauses = authHeader.split(";").slice(1);
+
+  let dkimAlignedPass = false;
+  let hasDkimPassClause = false;
+  let dmarcAlignedPass = false;
+
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    const lower = clause.toLowerCase();
+
+    if (/^dkim\s*=\s*pass\b/.test(lower)) {
+      hasDkimPassClause = true;
+      const dMatch = /\bheader\.d\s*=\s*([a-z0-9.-]+)/i.exec(clause);
+      const iMatch = /\bheader\.i\s*=\s*[^@\s;]*@([a-z0-9.-]+)/i.exec(clause);
+      const dkimDomain = (dMatch?.[1] ?? iMatch?.[1] ?? "").trim().toLowerCase();
+      if (dkimDomain && isDomainAligned(dkimDomain, fromDomain)) {
+        dkimAlignedPass = true;
+      }
+    }
+
+    if (/^dmarc\s*=\s*pass\b/.test(lower)) {
+      const hfMatch = /\bheader\.from\s*=\s*([a-z0-9.-]+)/i.exec(clause);
+      const headerFromDomain = (hfMatch?.[1] ?? "").trim().toLowerCase();
+      if (!headerFromDomain || isDomainAligned(headerFromDomain, fromDomain)) {
+        dmarcAlignedPass = true;
+      }
+    }
+  }
+
+  // If DMARC passed with trusted authserv-id, verify any explicit DKIM signing domain also aligns
+  // (or at least DMARC itself aligned RFC5322.From)
+  if (auth.dmarc === "pass" && dmarcAlignedPass) {
+    if (hasDkimPassClause && !dkimAlignedPass) {
+      return false;
+    }
+    return true;
+  }
+
+  // Without DMARC pass, require strict DKIM pass aligned with fromDomain AND matching envelopeFrom domain
+  if (auth.dkim === "pass" && dkimAlignedPass) {
+    if (envDomain && !isDomainAligned(envDomain, fromDomain)) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
 }
 
 function isLocalLoopbackHost(hostname: string): boolean {
@@ -602,6 +1221,7 @@ async function resolveRealtimeSession(
     }
     return {
       userId: found.user.id,
+      userRole: found.user.role,
       sessionId: found.session.id,
       expiresAt,
     };
@@ -615,15 +1235,18 @@ async function resolveRealtimeSession(
   // Demo mode is strictly opt-in and only allowed when no invalid cookie was presented.
   if (env.TOWER_DEV_DEMO === "true") {
     let userId = "usr_demo_admin";
+    let userRole = "admin";
     if (env.TOWER_DB) {
       const authRepo = new AuthRepository(env.TOWER_DB);
       const demoAdmin = await authRepo.getUserById("usr_demo_admin");
       if (demoAdmin && !demoAdmin.disabled) {
         userId = demoAdmin.id;
+        userRole = demoAdmin.role;
       }
     }
     return {
       userId,
+      userRole,
       sessionId: "ses_demo",
       expiresAt: Date.now() + 24 * 60 * 60 * 1000,
     };
@@ -685,7 +1308,14 @@ async function handleWebPushJob(
       subject: env.VAPID_SUBJECT,
     });
 
-    if (result.ok || result.stale) {
+    if (result.stale || result.status === 404 || result.status === 410) {
+      if (env.TOWER_DB && job.subscription?.endpoint) {
+        await new IdpOpsRepository(env.TOWER_DB)
+          .prunePushSubscriptionByEndpoint(job.subscription.endpoint)
+          .catch(() => {});
+      }
+      msg.ack();
+    } else if (result.ok) {
       msg.ack();
     } else if (result.status === 429 || result.status >= 500) {
       msg.retry({ delaySeconds: clampRetryDelay(computeBackoffSeconds(msg.attempts)) });
@@ -705,7 +1335,30 @@ async function handleWebPushJob(
 async function handleOutboundWebhookJob(
   msg: Message<unknown>,
   job: OutboundWebhookQueueJob,
+  env: TowerRuntimeEnv,
 ): Promise<void> {
+  const attempts = Math.max(1, msg.attempts ?? 1);
+  const recordAttempt = async (input: {
+    status: "delivered" | "retrying" | "failed";
+    httpStatus?: number | null;
+    lastError?: string | null;
+    nextAttemptAt?: string | null;
+    deliveredAt?: string | null;
+  }): Promise<void> => {
+    if (!env.TOWER_DB || !job.deliveryId) return;
+    await new IdpOpsRepository(env.TOWER_DB)
+      .recordWebhookDeliveryAttempt({
+        deliveryId: job.deliveryId,
+        status: input.status,
+        attempts,
+        httpStatus: input.httpStatus ?? null,
+        lastError: input.lastError ?? null,
+        nextAttemptAt: input.nextAttemptAt ?? null,
+        deliveredAt: input.deliveredAt ?? null,
+      })
+      .catch(() => {});
+  };
+
   if (!isSafeWebhookUrl(job.url)) {
     console.warn(
       JSON.stringify({
@@ -713,6 +1366,11 @@ async function handleOutboundWebhookJob(
         deliveryId: job.deliveryId ?? null,
       }),
     );
+    await recordAttempt({
+      status: "failed",
+      httpStatus: null,
+      lastError: "Blocked unsafe webhook URL",
+    });
     msg.ack();
     return;
   }
@@ -724,6 +1382,11 @@ async function handleOutboundWebhookJob(
   try {
     signed = await signWebhookPayload(payloadBytes, job.secret, job.timestampSeconds);
   } catch {
+    await recordAttempt({
+      status: "failed",
+      httpStatus: null,
+      lastError: "Webhook payload signing failed",
+    });
     msg.ack();
     return;
   }
@@ -765,24 +1428,162 @@ async function handleOutboundWebhookJob(
     });
 
     if (response.ok) {
+      await recordAttempt({
+        status: "delivered",
+        httpStatus: response.status,
+        lastError: null,
+        nextAttemptAt: null,
+        deliveredAt: nowIso(),
+      });
       msg.ack();
     } else if (response.status === 429 || response.status >= 500) {
+      const responseExcerpt = (await response.text().catch(() => "")).trim().slice(0, 300);
       const retryAfter = parseRetryAfterSeconds(response.headers.get("retry-after"));
-      msg.retry({
-        delaySeconds: clampRetryDelay(retryAfter ?? computeBackoffSeconds(msg.attempts)),
+      const delaySeconds = clampRetryDelay(retryAfter ?? computeBackoffSeconds(msg.attempts));
+      const nextAttemptAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+      await recordAttempt({
+        status: "retrying",
+        httpStatus: response.status,
+        lastError: responseExcerpt
+          ? `HTTP ${response.status}: ${responseExcerpt}`
+          : `HTTP ${response.status}`,
+        nextAttemptAt,
+        deliveredAt: null,
       });
+      msg.retry({ delaySeconds });
     } else {
       // Permanent 4xx failure (400/401/403/404/410/422 etc.)
+      const responseExcerpt = (await response.text().catch(() => "")).trim().slice(0, 300);
+      await recordAttempt({
+        status: "failed",
+        httpStatus: response.status,
+        lastError: responseExcerpt
+          ? `HTTP ${response.status}: ${responseExcerpt}`
+          : `HTTP ${response.status}`,
+        nextAttemptAt: null,
+        deliveredAt: null,
+      });
       msg.ack();
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message.toLowerCase() : "";
+    const rawMsg = err instanceof Error ? err.message : "Webhook delivery network error";
+    const message = rawMsg.toLowerCase();
     if (message.includes("redirect")) {
       // Redirects are strictly prohibited for outbound webhooks
+      await recordAttempt({
+        status: "failed",
+        httpStatus: null,
+        lastError: "Redirects are prohibited for outbound webhooks",
+      });
       msg.ack();
     } else {
-      msg.retry({ delaySeconds: clampRetryDelay(computeBackoffSeconds(msg.attempts)) });
+      const delaySeconds = clampRetryDelay(computeBackoffSeconds(msg.attempts));
+      const nextAttemptAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+      await recordAttempt({
+        status: "retrying",
+        httpStatus: null,
+        lastError: rawMsg.slice(0, 300),
+        nextAttemptAt,
+      });
+      msg.retry({ delaySeconds });
     }
+  }
+}
+
+async function enqueueOutboundMailWebhookEvent(
+  env: TowerRuntimeEnv,
+  eventType: "message.failed" | "message.suppressed",
+  mailboxId: string,
+  details: Record<string, unknown>,
+): Promise<void> {
+  if (!env.TOWER_DB || !env.WEBHOOK_QUEUE) return;
+  try {
+    const kekRing = await resolveDeploymentKekRing(env);
+    if (kekRing.keys.length === 0) return;
+
+    const db = env.TOWER_DB;
+    const idpOpsRepo = new IdpOpsRepository(db);
+    const hooks = await idpOpsRepo.listEnabledWebhooksForEvent(
+      eventType,
+      mailboxId !== "org" ? mailboxId : null,
+    );
+    if (hooks.length === 0) return;
+
+    const mailboxTarget =
+      mailboxId !== "org" ? await loadInboundMailboxById(db, mailboxId).catch(() => null) : null;
+
+    for (const hook of hooks) {
+      if (!isSafeWebhookUrl(hook.url)) continue;
+
+      const ownerRow = await db
+        .prepare("SELECT id, role, disabled FROM users WHERE id = ? LIMIT 1")
+        .bind(hook.ownerUserId)
+        .first<{ id: string; role: string; disabled: number }>();
+      if (!ownerRow || ownerRow.disabled === 1) continue;
+
+      if (hook.mailboxId === null) {
+        if (
+          ownerRow.role !== "super_admin" &&
+          ownerRow.role !== "admin" &&
+          ownerRow.role !== "owner"
+        ) {
+          continue;
+        }
+      } else {
+        if (hook.mailboxId !== mailboxId) continue;
+        if (mailboxTarget) {
+          const canRead = await userHasInboundMailboxReadAccess(
+            db,
+            hook.ownerUserId,
+            mailboxTarget,
+          );
+          if (!canRead) continue;
+        }
+      }
+
+      const secretRow = await db
+        .prepare("SELECT secret_envelope_json FROM webhook_subscriptions WHERE id = ? LIMIT 1")
+        .bind(hook.id)
+        .first<{ secret_envelope_json: string }>();
+      if (!secretRow?.secret_envelope_json) continue;
+      const signingSecret = await unwrapSealedSecretText(secretRow.secret_envelope_json, kekRing, [
+        `webhook:${hook.ownerUserId}`,
+        `webhook:${hook.id}`,
+        "",
+      ]);
+      if (!signingSecret) continue;
+
+      const payload: Record<string, unknown> = {
+        event: eventType,
+        mailboxId,
+        occurredAt: nowIso(),
+        ...details,
+      };
+      const delivery = await idpOpsRepo.createWebhookDelivery({
+        subscriptionId: hook.id,
+        eventType,
+        payloadJson: JSON.stringify(payload),
+        status: "pending",
+        attempts: 0,
+      });
+      await env.WEBHOOK_QUEUE.send({
+        type: "outbound_webhook",
+        url: hook.url,
+        event: eventType,
+        deliveryId: delivery.id,
+        payload,
+        secret: signingSecret,
+      });
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "queue.outbound_mail.webhook_emit_error",
+        eventType,
+        mailboxId,
+        error: err instanceof Error ? err.message.slice(0, 200) : "Failed to emit outbound webhook",
+      }),
+    );
   }
 }
 
@@ -832,6 +1633,7 @@ interface HydratedSendJobRow {
   idempotency_key: string | null;
   status: string;
   transport_id: string | null;
+  transactional_account_id: string | null;
   attempts: number;
   max_attempts: number;
 }
@@ -860,6 +1662,7 @@ interface HydratedMailboxRow {
   local_part: string;
   display_name: string;
   disabled: number;
+  wrapped_dek_json: string;
   domain_hostname: string | null;
   default_transport_id: string | null;
 }
@@ -878,13 +1681,13 @@ interface HydratedOutboundTransportRow {
 
 async function unwrapTransportSecretEnvelope(
   transport: HydratedOutboundTransportRow,
-  kekB64: string | null,
+  kekRing: ResolvedKekRing,
 ): Promise<Record<string, unknown>> {
   const rawEnvelope = transport.secret_envelope_json?.trim() ?? "";
   if (!rawEnvelope || rawEnvelope === "{}") {
     return {};
   }
-  if (!kekB64) {
+  if (kekRing.keys.length === 0) {
     throw new Error("Deployment encryption key is not configured to unwrap transport secrets");
   }
   const envelope = JSON.parse(rawEnvelope) as SealedEnvelope;
@@ -901,13 +1704,16 @@ async function unwrapTransportSecretEnvelope(
   ];
 
   let decrypted: string | null = null;
-  for (const aad of candidateAads) {
-    try {
-      decrypted = await openAesGcmText(kekB64, envelope, aad);
-      break;
-    } catch {
-      // Try next AAD candidate
+  for (const keyB64 of kekRing.keys) {
+    for (const aad of candidateAads) {
+      try {
+        decrypted = await openAesGcmText(keyB64, envelope, aad);
+        break;
+      } catch {
+        // Try next AAD / KEK candidate
+      }
     }
+    if (decrypted !== null) break;
   }
   if (decrypted === null) {
     throw new Error("Failed to decrypt outbound transport secret envelope");
@@ -965,8 +1771,8 @@ async function resolveTransportSpecFromDb(
   const baseConfig = parseJsonObject(transportRow.config_json);
   let unwrappedSecrets: Record<string, unknown> = {};
   try {
-    const kekB64 = await resolveDeploymentKek(env);
-    unwrappedSecrets = await unwrapTransportSecretEnvelope(transportRow, kekB64);
+    const kekRing = await resolveDeploymentKekRing(env);
+    unwrappedSecrets = await unwrapTransportSecretEnvelope(transportRow, kekRing);
   } catch (err) {
     return {
       ok: false,
@@ -1264,6 +2070,10 @@ async function handleOutboundMailJob(
   env: TowerRuntimeEnv,
 ): Promise<void> {
   let resolvedMessageId: string | null = job.messageId ?? null;
+  let resolvedMailboxId: string = job.mailboxId ?? "org";
+  let resolvedTransactionalAccountId: string | null = null;
+  let hydratedMailboxForDek: Pick<InboundMailboxTarget, "id" | "wrappedDekJson"> | null = null;
+  let hydratedDekB64: string | null = null;
   let payload: OutboundSendPayload;
   let transport: OutboundMailTransportSpec;
   let currentAttempts = msg.attempts ?? 1;
@@ -1317,7 +2127,8 @@ async function handleOutboundMailJob(
     // 2. Hydrate mail_send_jobs, mail_messages, mailboxes, and configured active outbound_transports.
     const [jobRow, messageRow, mailboxRow] = await Promise.all([
       env.TOWER_DB.prepare(
-        `SELECT id, mailbox_id, message_id, idempotency_key, status, transport_id, attempts, max_attempts
+        `SELECT id, mailbox_id, message_id, idempotency_key, status, transport_id,
+                transactional_account_id, attempts, max_attempts
          FROM mail_send_jobs WHERE id = ? LIMIT 1`,
       )
         .bind(job.jobId)
@@ -1332,7 +2143,7 @@ async function handleOutboundMailJob(
         .first<HydratedMailMessageRow>(),
       env.TOWER_DB.prepare(
         `SELECT m.id, m.owner_user_id, m.domain_id, m.local_part, m.display_name, m.disabled,
-                d.hostname AS domain_hostname, d.default_transport_id
+                m.wrapped_dek_json, d.hostname AS domain_hostname, d.default_transport_id
          FROM mailboxes m
          LEFT JOIN domains d ON d.id = m.domain_id
          WHERE m.id = ?
@@ -1378,6 +2189,9 @@ async function handleOutboundMailJob(
     }
 
     resolvedMessageId = messageRow.id;
+    resolvedMailboxId = mailboxRow.id;
+    resolvedTransactionalAccountId = jobRow.transactional_account_id ?? null;
+    hydratedMailboxForDek = { id: mailboxRow.id, wrappedDekJson: mailboxRow.wrapped_dek_json };
     currentAttempts = jobRow.attempts;
     maxAttempts = Math.max(1, jobRow.max_attempts || 5);
 
@@ -1417,8 +2231,182 @@ async function handleOutboundMailJob(
       `${mailboxRow.local_part}@${mailboxRow.domain_hostname ?? "tower.local"}`;
     const fromName = messageRow.from_name.trim() || mailboxRow.display_name.trim();
 
-    recomposeHydratedMime = (recipients) =>
-      composeMimeMessage({
+    // Hydrate & decrypt any linked mail_attachments from MAIL_BUCKET before MIME composition.
+    const mailRepo = new MailRepository(env.TOWER_DB);
+    const linkedAttachments = await mailRepo.listMessageAttachments(messageRow.id);
+    const hydratedAttachments: Array<{
+      filename: string;
+      mimeType: string;
+      contentBase64: string;
+      contentId?: string;
+      isInline?: boolean;
+      rawBytes: Uint8Array;
+    }> = [];
+    let calendarIcs: string | undefined;
+
+    if (linkedAttachments.length > 0 && env.MAIL_BUCKET) {
+      // Cost/DoS guard: enforce attachment count and aggregate size cap BEFORE reading/decrypting R2 blobs.
+      const totalLinkedBytes = linkedAttachments.reduce(
+        (sum, att) => sum + Math.max(0, Number(att.sizeBytes ?? 0)),
+        0,
+      );
+      if (
+        linkedAttachments.length > MAIL_LIMITS.maxAttachments ||
+        totalLinkedBytes > MAIL_LIMITS.maxTotalAttachmentsBytes
+      ) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: `Outbound attachments exceed limits (${linkedAttachments.length} files, ${totalLinkedBytes} bytes)`,
+          },
+          currentAttempts,
+        );
+        if (persisted) {
+          msg.ack();
+        }
+        return;
+      }
+
+      const kekRing = await resolveDeploymentKekRing(env);
+      if (kekRing.keys.length === 0) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: "Deployment encryption key not configured to decrypt outbound attachments",
+          },
+          currentAttempts,
+        );
+        if (persisted) {
+          msg.ack();
+        }
+        return;
+      }
+
+      let dekB64: string;
+      try {
+        dekB64 = await getOrClaimMailboxDek(
+          mailRepo,
+          { id: mailboxRow.id, wrappedDekJson: mailboxRow.wrapped_dek_json },
+          kekRing,
+        );
+        hydratedDekB64 = dekB64;
+      } catch (err) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError:
+              err instanceof Error
+                ? `attachment_dek_failed: ${err.message.slice(0, 200)}`
+                : "attachment_dek_failed",
+          },
+          currentAttempts,
+        );
+        if (persisted) {
+          msg.ack();
+        }
+        return;
+      }
+
+      const stores = createTowerObjectStores({
+        MAIL_BUCKET: env.MAIL_BUCKET,
+        ARCHIVE_BUCKET: env.ARCHIVE_BUCKET ?? env.MAIL_BUCKET,
+        BACKUP_BUCKET: env.BACKUP_BUCKET ?? env.MAIL_BUCKET,
+      });
+
+      for (const att of linkedAttachments) {
+        try {
+          const decrypted = await stores.mail.getEncryptedObject(
+            mailboxRow.id,
+            dekB64,
+            "attachment",
+            att.r2Key,
+          );
+          const lowerMime = (att.mimeType.split(";")[0] ?? "").trim().toLowerCase();
+          if (
+            !calendarIcs &&
+            (lowerMime === "text/calendar" || att.filename.toLowerCase().endsWith(".ics"))
+          ) {
+            calendarIcs = textDecoder.decode(decrypted.bytes);
+          }
+          hydratedAttachments.push({
+            filename: att.filename,
+            mimeType: att.mimeType || "application/octet-stream",
+            contentBase64: toBase64(decrypted.bytes),
+            ...(att.contentId ? { contentId: att.contentId } : {}),
+            isInline: att.isInline,
+            rawBytes: decrypted.bytes,
+          });
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "queue.outbound_mail.attachment_decrypt_error",
+              jobId: job.jobId,
+              messageId: resolvedMessageId,
+              attachmentId: att.id,
+              error: err instanceof Error ? err.message.slice(0, 200) : "Decrypt failed",
+            }),
+          );
+        }
+      }
+    }
+
+    const formattedFrom = fromName
+      ? `"${fromName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}" <${fromAddress}>`
+      : fromAddress;
+
+    recomposeHydratedMime = (recipients) => {
+      if (recipients.to.length + recipients.cc.length > 0) {
+        return buildOutboundMimeWithAttachments({
+          from: formattedFrom,
+          to: recipients.to,
+          ...(recipients.cc.length > 0 ? { cc: recipients.cc } : {}),
+          subject: messageRow.subject,
+          text: messageRow.text_body,
+          ...(messageRow.html_body ? { html: messageRow.html_body } : {}),
+          ...(messageRow.in_reply_to ? { inReplyTo: messageRow.in_reply_to } : {}),
+          ...(references.length > 0 ? { references } : {}),
+          ...(messageRow.rfc_message_id ? { messageId: messageRow.rfc_message_id } : {}),
+          ...(hydratedAttachments.length > 0
+            ? {
+                attachments: hydratedAttachments.map((a) => ({
+                  filename: a.filename,
+                  mimeType: a.mimeType,
+                  contentBase64: a.contentBase64,
+                  ...(a.contentId ? { contentId: a.contentId } : {}),
+                  isInline: a.isInline,
+                })),
+              }
+            : {}),
+          ...(calendarIcs ? { calendarIcs } : {}),
+        });
+      }
+
+      // BCC-only fallback (RFC 5322 To/Cc empty; BCC stays envelope-only)
+      return composeMimeMessage({
         from: { name: fromName, address: fromAddress },
         to: recipients.to,
         cc: recipients.cc,
@@ -1430,7 +2418,19 @@ async function handleOutboundMailJob(
         ...(messageRow.rfc_message_id ? { messageId: messageRow.rfc_message_id } : {}),
         ...(messageRow.in_reply_to ? { inReplyTo: messageRow.in_reply_to } : {}),
         references,
+        ...(hydratedAttachments.length > 0
+          ? {
+              attachments: hydratedAttachments.map((a) => ({
+                filename: a.filename,
+                contentType: a.mimeType,
+                content: a.rawBytes,
+                ...(a.contentId ? { contentId: a.contentId } : {}),
+                disposition: a.isInline ? ("inline" as const) : ("attachment" as const),
+              })),
+            }
+          : {}),
       }).raw;
+    };
 
     payload = {
       from: fromAddress,
@@ -1463,7 +2463,7 @@ async function handleOutboundMailJob(
           .run();
 
         const existing = await env.TOWER_DB.prepare(
-          "SELECT id, message_id, status, attempts, max_attempts FROM mail_send_jobs WHERE id = ? LIMIT 1",
+          "SELECT id, message_id, status, attempts, max_attempts, transactional_account_id FROM mail_send_jobs WHERE id = ? LIMIT 1",
         )
           .bind(job.jobId)
           .first<{
@@ -1472,6 +2472,7 @@ async function handleOutboundMailJob(
             status: string;
             attempts: number;
             max_attempts: number;
+            transactional_account_id: string | null;
           }>();
 
         if (existing) {
@@ -1488,6 +2489,9 @@ async function handleOutboundMailJob(
           }
           if (!resolvedMessageId && existing.message_id) {
             resolvedMessageId = existing.message_id;
+          }
+          if (!resolvedTransactionalAccountId && existing.transactional_account_id) {
+            resolvedTransactionalAccountId = existing.transactional_account_id;
           }
           currentAttempts = existing.attempts;
           maxAttempts = Math.max(1, existing.max_attempts || 5);
@@ -1506,6 +2510,53 @@ async function handleOutboundMailJob(
     }
   }
 
+  // Dispatch-time transactional account & owner active check before calling external transport.
+  if (env.TOWER_DB && resolvedTransactionalAccountId) {
+    try {
+      const txStatusRow = await env.TOWER_DB.prepare(
+        `SELECT a.disabled AS account_disabled, u.disabled AS owner_disabled
+         FROM transactional_accounts a
+         LEFT JOIN users u ON u.id = a.owner_user_id
+         WHERE a.id = ?
+         LIMIT 1`,
+      )
+        .bind(resolvedTransactionalAccountId)
+        .first<{ account_disabled: number; owner_disabled: number | null }>();
+      if (
+        txStatusRow?.account_disabled !== 0 ||
+        txStatusRow.owner_disabled === null ||
+        txStatusRow.owner_disabled !== 0
+      ) {
+        const outcome = resolveOutboundOutcomeTransition(currentMailState, "RECIPIENTS_SUPPRESSED");
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: "Transactional account or owner is inactive/disabled",
+          },
+          currentAttempts,
+        );
+        if (!persisted) return;
+        msg.ack();
+        return;
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "queue.outbound_mail.tx_account_check_error",
+          jobId: job.jobId ?? null,
+          transactionalAccountId: resolvedTransactionalAccountId,
+          error: err instanceof Error ? err.message.slice(0, 200) : "Transactional check failed",
+        }),
+      );
+      msg.retry({ delaySeconds: clampRetryDelay(computeBackoffSeconds(currentAttempts)) });
+      return;
+    }
+  }
+
   // SEC-07: Dispatch-time suppression re-check right BEFORE calling any external mail transport.
   if (env.TOWER_DB) {
     const allRecipients = [
@@ -1520,6 +2571,10 @@ async function handleOutboundMailJob(
         const idpOpsRepo = new IdpOpsRepository(env.TOWER_DB);
         suppressedEmails = await idpOpsRepo.listActiveSuppressedEmails(
           allRecipients.map(extractNormalizedEmail),
+          undefined,
+          resolvedTransactionalAccountId
+            ? { scopeType: "transactional_account", scopeId: resolvedTransactionalAccountId }
+            : undefined,
         );
       } catch (err) {
         console.error(
@@ -1570,6 +2625,12 @@ async function handleOutboundMailJob(
             currentAttempts,
           );
           if (persisted) {
+            await enqueueOutboundMailWebhookEvent(env, "message.suppressed", resolvedMailboxId, {
+              jobId: job.jobId ?? null,
+              messageId: resolvedMessageId,
+              suppressedRecipients: Array.from(suppressedEmails),
+              reason: ALL_RECIPIENTS_SUPPRESSED_ERROR,
+            });
             console.info(
               JSON.stringify({
                 event: "queue.outbound_mail.all_recipients_suppressed",
@@ -1630,6 +2691,128 @@ async function handleOutboundMailJob(
     }
   }
 
+  // WORM compliance journaling choke point: when wormJournalingEnabled is true and ARCHIVE_BUCKET
+  // is configured, journal the FINAL composed RFC 5322 MIME (including attachments!) idempotently
+  // at `outbound/<messageId>` BEFORE submitting to any external transport.
+  if (env.TOWER_DB && env.ARCHIVE_BUCKET) {
+    const idpOpsRepo = new IdpOpsRepository(env.TOWER_DB);
+    const workspaceSettings = await idpOpsRepo.getWorkspaceSettings().catch(() => null);
+    if (workspaceSettings?.wormJournalingEnabled) {
+      try {
+        const kekRing = await resolveDeploymentKekRing(env);
+        if (!kekRing.primary) {
+          throw new Error("Deployment encryption key is not configured for WORM journaling");
+        }
+        const fallbackReplyTo = Array.isArray(payload.replyTo)
+          ? payload.replyTo[0]
+          : payload.replyTo;
+        const finalRawMime =
+          payload.rawMime ??
+          composeMimeMessage({
+            from: { name: "", address: payload.from },
+            to: [...payload.to],
+            cc: [...(payload.cc ?? [])],
+            bcc: [...(payload.bcc ?? [])],
+            ...(fallbackReplyTo ? { replyTo: fallbackReplyTo } : {}),
+            subject: payload.subject ?? "",
+            text: payload.text ?? "",
+            ...(payload.html ? { html: payload.html } : {}),
+          }).raw;
+        const finalMimeBytes =
+          typeof finalRawMime === "string"
+            ? textEncoder.encode(finalRawMime)
+            : new Uint8Array(finalRawMime);
+        const contentSha256 = await sha256Hex(finalMimeBytes);
+        const wormMessageId =
+          resolvedMessageId ??
+          (job.jobId ? `job_${job.jobId}` : `inline_${contentSha256.slice(0, 24)}`);
+        const wormKey = `outbound/${wormMessageId}`;
+
+        let wormKeyMaterial = hydratedDekB64;
+        if (!wormKeyMaterial && hydratedMailboxForDek) {
+          const mailRepo = new MailRepository(env.TOWER_DB);
+          wormKeyMaterial = await getOrClaimMailboxDek(mailRepo, hydratedMailboxForDek, kekRing);
+        }
+        if (!wormKeyMaterial) {
+          wormKeyMaterial = kekRing.primary;
+        }
+
+        const wormStores = createTowerObjectStores({
+          MAIL_BUCKET: env.MAIL_BUCKET ?? env.ARCHIVE_BUCKET,
+          ARCHIVE_BUCKET: env.ARCHIVE_BUCKET,
+          BACKUP_BUCKET: env.BACKUP_BUCKET ?? env.ARCHIVE_BUCKET,
+        });
+        try {
+          await wormStores.archive.putEncryptedObject(
+            resolvedMailboxId,
+            wormKeyMaterial,
+            "compliance_archive",
+            finalMimeBytes,
+            "message/rfc822",
+            {
+              key: wormKey,
+              customMetadata: {
+                direction: "outbound",
+                messageId: wormMessageId,
+                contentSha256,
+              },
+            },
+          );
+        } catch (wormErr) {
+          if (!(wormErr instanceof WormOverwriteForbiddenError)) {
+            throw wormErr;
+          }
+        }
+
+        const alreadyJournaled = await idpOpsRepo.hasWormJournalEntryByR2Key(wormKey);
+        if (!alreadyJournaled) {
+          await idpOpsRepo.appendWormJournalEntry({
+            direction: "outbound",
+            mailboxId: resolvedMailboxId,
+            messageId: wormMessageId,
+            r2Key: wormKey,
+            contentSha256,
+            sizeBytes: finalMimeBytes.byteLength,
+          });
+        }
+      } catch (wormErr) {
+        // Fail-closed compliance: NEVER dispatch to external transport when WORM journaling fails.
+        const errorText =
+          wormErr instanceof Error ? wormErr.message.slice(0, 250) : "Outbound WORM journal failed";
+        console.error(
+          JSON.stringify({
+            event: "queue.outbound_mail.worm_journal_failed",
+            jobId: job.jobId ?? null,
+            messageId: resolvedMessageId,
+            error: errorText,
+          }),
+        );
+        const delaySeconds = clampRetryDelay(computeBackoffSeconds(currentAttempts));
+        const nextAttemptAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_RETRYABLE_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "retry_scheduled",
+            messageStatus: outcome.messageStatus as "queued",
+            lastError: `worm_journal_failed: ${errorText}`,
+            nextAttemptAt,
+          },
+          currentAttempts,
+        );
+        if (persisted) {
+          msg.retry({ delaySeconds });
+        }
+        return;
+      }
+    }
+  }
+
   let result: OutboundSendResult;
   try {
     result = await dispatchOutboundMail(payload, transport, env);
@@ -1683,6 +2866,7 @@ async function handleOutboundMailJob(
         currentMailState,
         "PROVIDER_PERMANENT_ERROR",
       );
+      const failureReason = result.errorMessage ?? result.errorCode ?? "Permanent delivery failure";
       const persisted = await persistNonSentOutcomeOrRetry(
         msg,
         env.TOWER_DB,
@@ -1690,12 +2874,20 @@ async function handleOutboundMailJob(
         {
           jobStatus: outcome.jobStatus as "failed",
           messageStatus: outcome.messageStatus as "failed",
-          lastError: result.errorMessage ?? result.errorCode ?? "Permanent delivery failure",
+          lastError: failureReason,
           nextAttemptAt: null,
         },
         currentAttempts,
       );
       if (persisted) {
+        await enqueueOutboundMailWebhookEvent(env, "message.failed", resolvedMailboxId, {
+          jobId: job.jobId ?? null,
+          messageId: resolvedMessageId,
+          transport: transport.kind,
+          errorCode: result.errorCode ?? "permanent_failed",
+          errorMessage: failureReason,
+          httpStatus: result.httpStatus ?? null,
+        });
         msg.ack();
       }
       break;
@@ -1706,6 +2898,10 @@ async function handleOutboundMailJob(
           currentMailState,
           "PROVIDER_PERMANENT_ERROR",
         );
+        const failureReason =
+          result.errorMessage ??
+          result.errorCode ??
+          "Retry limit exhausted after transient delivery failure";
         const persisted = await persistNonSentOutcomeOrRetry(
           msg,
           env.TOWER_DB,
@@ -1713,15 +2909,20 @@ async function handleOutboundMailJob(
           {
             jobStatus: outcome.jobStatus as "failed",
             messageStatus: outcome.messageStatus as "failed",
-            lastError:
-              result.errorMessage ??
-              result.errorCode ??
-              "Retry limit exhausted after transient delivery failure",
+            lastError: failureReason,
             nextAttemptAt: null,
           },
           currentAttempts,
         );
         if (persisted) {
+          await enqueueOutboundMailWebhookEvent(env, "message.failed", resolvedMailboxId, {
+            jobId: job.jobId ?? null,
+            messageId: resolvedMessageId,
+            transport: transport.kind,
+            errorCode: result.errorCode ?? "retry_exhausted",
+            errorMessage: failureReason,
+            httpStatus: result.httpStatus ?? null,
+          });
           msg.ack();
         }
         break;
@@ -2007,7 +3208,7 @@ function readSocketAttachment(ws: WebSocket): Partial<UserSocketAttachment> | nu
 }
 
 /**
- * SEC-16: Fail-closed session validation for hibernated UserRealtimeHub sockets.
+ * SEC-16: Fail-closed session validation for hibernated UserRealtimeHub / RoomHub sockets.
  * Missing, unreadable, non-finite, or expired attachment metadata is treated as expired.
  */
 function hasValidActiveSocketSession(ws: WebSocket, nowMs = Date.now()): boolean {
@@ -2020,9 +3221,158 @@ function hasValidActiveSocketSession(ws: WebSocket, nowMs = Date.now()): boolean
   );
 }
 
+/**
+ * Revalidates attached WebSocket sessions' `expiresAt` AND checks live session revocation
+ * against D1 (`sessions.revoked_at IS NULL`, `sessions.expires_at > now`, `users.disabled = 0`)
+ * so revoked sessions immediately stop receiving events on UserRealtimeHub, ChatRoomHub,
+ * and MeetingRoomHub.
+ */
+async function filterLiveActiveSockets(
+  sockets: WebSocket[],
+  env: TowerEnvBindings,
+  nowMs = Date.now(),
+  options?: { channelId?: string },
+): Promise<{ activeSockets: WebSocket[]; expiredClosed: number; revokedClosed: number }> {
+  const candidateSockets: Array<{ socket: WebSocket; sessionId: string; userId: string }> = [];
+  let expiredClosed = 0;
+  let revokedClosed = 0;
+
+  for (const socket of sockets) {
+    if (!hasValidActiveSocketSession(socket, nowMs)) {
+      try {
+        socket.close(WS_CLOSE_SESSION_EXPIRED, "Session expired");
+      } catch {
+        // Socket already closed
+      }
+      expiredClosed += 1;
+      continue;
+    }
+    const attachment = readSocketAttachment(socket);
+    const sessionId = typeof attachment?.sessionId === "string" ? attachment.sessionId.trim() : "";
+    const userId = typeof attachment?.userId === "string" ? attachment.userId.trim() : "";
+    if (!sessionId) {
+      try {
+        socket.close(WS_CLOSE_SESSION_EXPIRED, "Session invalid");
+      } catch {
+        // Socket already closed
+      }
+      expiredClosed += 1;
+      continue;
+    }
+    candidateSockets.push({ socket, sessionId, userId });
+  }
+
+  if (candidateSockets.length === 0 || !env.TOWER_DB) {
+    return {
+      activeSockets: candidateSockets.map((item) => item.socket),
+      expiredClosed,
+      revokedClosed,
+    };
+  }
+
+  const dbSessionIds = Array.from(
+    new Set(
+      candidateSockets
+        .map((item) => item.sessionId)
+        .filter((sid) => sid.length > 0 && sid !== "ses_demo"),
+    ),
+  );
+
+  const liveSessionIds = new Set<string>();
+  const nowIsoStr = new Date(nowMs).toISOString();
+  const chunkSize = 49;
+  for (let i = 0; i < dbSessionIds.length; i += chunkSize) {
+    const chunk = dbSessionIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results } = await env.TOWER_DB.prepare(
+      `SELECT s.id
+       FROM sessions s
+       INNER JOIN users u ON u.id = s.user_id
+       WHERE s.id IN (${placeholders})
+         AND s.revoked_at IS NULL
+         AND s.expires_at > ?
+         AND u.disabled = 0
+         AND s.auth_generation = u.auth_generation`,
+    )
+      .bind(...chunk, nowIsoStr)
+      .all<{ id: string }>();
+    for (const row of results) {
+      liveSessionIds.add(row.id);
+    }
+  }
+
+  let liveCandidates = candidateSockets.filter((item) => {
+    if (item.sessionId !== "ses_demo" && !liveSessionIds.has(item.sessionId)) {
+      try {
+        item.socket.close(WS_CLOSE_SESSION_EXPIRED, "Session revoked");
+      } catch {
+        // Socket already closed
+      }
+      revokedClosed += 1;
+      return false;
+    }
+    return true;
+  });
+
+  // Re-verify live chat_channel_members membership for private/DM/archived channels before delivery
+  // so removed members never receive another frame even if eviction raced with a broadcast.
+  const targetChannelId = options?.channelId?.trim() ?? "";
+  if (targetChannelId && liveCandidates.length > 0) {
+    const channelRow = await env.TOWER_DB.prepare(
+      "SELECT id, kind, archived FROM chat_channels WHERE id = ? LIMIT 1",
+    )
+      .bind(targetChannelId)
+      .first<{ id: string; kind: string; archived: number }>();
+
+    if (channelRow?.kind !== "public" || channelRow.archived !== 0) {
+      const memberUserIds = new Set<string>();
+      if (channelRow) {
+        const userIds = Array.from(
+          new Set(liveCandidates.map((item) => item.userId).filter((uid) => uid.length > 0)),
+        );
+        for (let i = 0; i < userIds.length; i += chunkSize) {
+          const chunk = userIds.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const { results } = await env.TOWER_DB.prepare(
+            `SELECT user_id FROM chat_channel_members
+             WHERE channel_id = ? AND user_id IN (${placeholders})`,
+          )
+            .bind(targetChannelId, ...chunk)
+            .all<{ user_id: string }>();
+          for (const row of results) {
+            memberUserIds.add(row.user_id);
+          }
+        }
+      }
+
+      liveCandidates = liveCandidates.filter((item) => {
+        if (!item.userId || !memberUserIds.has(item.userId)) {
+          try {
+            item.socket.close(WS_CLOSE_REMOVED_FROM_CHANNEL, "Removed from channel");
+          } catch {
+            // Socket already closed
+          }
+          revokedClosed += 1;
+          return false;
+        }
+        return true;
+      });
+    }
+  }
+
+  return {
+    activeSockets: liveCandidates.map((item) => item.socket),
+    expiredClosed,
+    revokedClosed,
+  };
+}
+
+function isInternalBroadcastPath(pathname: string): boolean {
+  return pathname.endsWith("/__internal/broadcast") || pathname.endsWith("/broadcast");
+}
+
 function handleHubSocketMessage(
   hubName: string,
-  sockets: WebSocket[],
   ws: WebSocket,
   message: string | ArrayBuffer,
 ): void {
@@ -2034,30 +3384,26 @@ function handleHubSocketMessage(
     }
     return;
   }
+  // Security: never relay arbitrary client-sent WebSocket frames to other sockets.
+  // Server broadcasts only arrive via internal authenticated HTTP POST calls.
   if (typeof message !== "string") {
     return;
   }
   if (message === "ping") {
-    ws.send("pong");
+    try {
+      ws.send("pong");
+    } catch {
+      // Socket already closed
+    }
     return;
   }
   try {
-    const parsed = JSON.parse(message) as { type?: string; includeSelf?: boolean } & Record<
-      string,
-      unknown
-    >;
-    if (parsed.type === "ping") {
+    const parsed: unknown = JSON.parse(message);
+    if (isRecord(parsed) && parsed.type === "ping") {
       ws.send(JSON.stringify({ type: "pong", hub: hubName, ts: new Date().toISOString() }));
-      return;
     }
-    const envelope = {
-      ...parsed,
-      hub: hubName,
-      ts: new Date().toISOString(),
-    };
-    broadcastJsonToSockets(sockets, envelope, parsed.includeSelf ? undefined : ws);
   } catch {
-    ws.send(JSON.stringify({ type: "error", code: "invalid_json", hub: hubName }));
+    // Ignore non-control or malformed frames safely without broadcasting
   }
 }
 
@@ -2076,7 +3422,7 @@ async function handleHubHttpRequest(
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  if (request.method === "POST" && url.pathname.endsWith("/broadcast")) {
+  if (request.method === "POST" && isInternalBroadcastPath(url.pathname)) {
     let payload: unknown;
     try {
       payload = await request.json();
@@ -2175,35 +3521,31 @@ export class UserRealtimeHub extends DurableObject<TowerEnvBindings> {
       });
     }
 
-    if (request.method === "POST" && url.pathname.endsWith("/broadcast")) {
+    if (request.method === "POST" && isInternalBroadcastPath(url.pathname)) {
       let payload: unknown;
       try {
         payload = await request.json();
       } catch {
         return Response.json({ error: "Invalid JSON broadcast payload" }, { status: 400 });
       }
-      // SEC-16: Fail-closed session expiry enforcement on every connected socket before broadcasting.
-      const nowMs = Date.now();
-      const activeSockets: WebSocket[] = [];
-      let expiredClosed = 0;
-      for (const socket of this.ctx.getWebSockets()) {
-        if (!hasValidActiveSocketSession(socket, nowMs)) {
-          try {
-            socket.close(WS_CLOSE_SESSION_EXPIRED, "Session expired");
-          } catch {
-            // Socket already closed
-          }
-          expiredClosed += 1;
-          continue;
-        }
-        activeSockets.push(socket);
-      }
+      // SEC-16: Fail-closed session expiry & live D1 revocation enforcement before broadcasting.
+      const { activeSockets, expiredClosed, revokedClosed } = await filterLiveActiveSockets(
+        this.ctx.getWebSockets(),
+        this.env,
+        Date.now(),
+      );
       const result = broadcastJsonToSockets(activeSockets, {
         hub: "UserRealtimeHub",
         ts: new Date().toISOString(),
         event: payload,
       });
-      return Response.json({ ok: true, hub: "UserRealtimeHub", ...result, expiredClosed });
+      return Response.json({
+        ok: true,
+        hub: "UserRealtimeHub",
+        ...result,
+        expiredClosed,
+        revokedClosed,
+      });
     }
 
     return handleHubHttpRequest("UserRealtimeHub", this.ctx, request);
@@ -2275,8 +3617,230 @@ export class UserRealtimeHub extends DurableObject<TowerEnvBindings> {
   }
 }
 
+async function handleAuthenticatedRoomHubHttpRequest(
+  hubName: string,
+  ctx: DurableObjectState,
+  env: TowerEnvBindings,
+  request: Request,
+  extraStatusFields?: Record<string, unknown>,
+): Promise<Response> {
+  const url = new URL(request.url);
+
+  if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+    const userId = request.headers.get("X-Tower-User-Id")?.trim() ?? "";
+    const sessionId = request.headers.get("X-Tower-Session-Id")?.trim() ?? "";
+    const rawExpiresAt = request.headers.get("X-Tower-Session-Expires-At")?.trim() ?? "";
+    const parsedExpiresAt = /^\d+$/.test(rawExpiresAt)
+      ? Number.parseInt(rawExpiresAt, 10)
+      : Date.parse(rawExpiresAt);
+
+    if (!userId || !sessionId || !Number.isFinite(parsedExpiresAt)) {
+      return Response.json(
+        { error: "Missing internal session metadata for WebSocket upgrade" },
+        { status: 401 },
+      );
+    }
+    if (parsedExpiresAt <= Date.now()) {
+      return Response.json({ error: "Session expired" }, { status: 401 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+    ctx.acceptWebSocket(server);
+    const roomIdHeader = request.headers.get("X-Tower-Room-Id")?.trim() ?? "";
+    const chatPathMatch = /^\/ws\/chat\/([^/]+)$/.exec(url.pathname);
+    const channelId =
+      hubName === "ChatRoomHub"
+        ? roomIdHeader || (chatPathMatch?.[1] ? decodeURIComponent(chatPathMatch[1]) : "")
+        : "";
+    const attachment: UserSocketAttachment = {
+      userId,
+      sessionId,
+      expiresAt: parsedExpiresAt,
+      ...(channelId ? { channelId } : {}),
+    };
+    server.serializeAttachment(attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  if (request.method === "POST" && url.pathname.endsWith("/evict-user")) {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON evict-user payload" }, { status: 400 });
+    }
+    const userId = isRecord(body) && typeof body.userId === "string" ? body.userId.trim() : "";
+    const channelId =
+      isRecord(body) && typeof body.channelId === "string" ? body.channelId.trim() : "";
+    if (!userId) {
+      return Response.json({ error: "userId is required" }, { status: 400 });
+    }
+    let evictedSockets = 0;
+    for (const socket of ctx.getWebSockets()) {
+      const attachment = readSocketAttachment(socket);
+      if (
+        attachment?.userId === userId &&
+        (!channelId || !attachment.channelId || attachment.channelId === channelId)
+      ) {
+        try {
+          socket.close(WS_CLOSE_REMOVED_FROM_CHANNEL, "Removed from channel");
+        } catch {
+          // Socket already closed
+        }
+        evictedSockets += 1;
+      }
+    }
+    return Response.json({
+      ok: true,
+      hub: hubName,
+      channelId: channelId || null,
+      userId,
+      evictedSockets,
+    });
+  }
+
+  if (request.method === "POST" && url.pathname.endsWith("/revoke-session")) {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON revoke-session payload" }, { status: 400 });
+    }
+    const sessionId =
+      isRecord(body) && typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return Response.json({ error: "sessionId is required" }, { status: 400 });
+    }
+    let revokedSockets = 0;
+    for (const socket of ctx.getWebSockets()) {
+      const attachment = readSocketAttachment(socket);
+      if (attachment?.sessionId === sessionId) {
+        try {
+          socket.close(WS_CLOSE_SESSION_EXPIRED, "Session revoked");
+        } catch {
+          // Socket already closed
+        }
+        revokedSockets += 1;
+      }
+    }
+    return Response.json({
+      ok: true,
+      hub: hubName,
+      sessionId,
+      revokedSockets,
+    });
+  }
+
+  if (request.method === "POST" && url.pathname.endsWith("/revoke-user")) {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON revoke-user payload" }, { status: 400 });
+    }
+    const userId = isRecord(body) && typeof body.userId === "string" ? body.userId.trim() : "";
+    if (!userId) {
+      return Response.json({ error: "userId is required" }, { status: 400 });
+    }
+    let revokedSockets = 0;
+    for (const socket of ctx.getWebSockets()) {
+      const attachment = readSocketAttachment(socket);
+      if (attachment?.userId === userId) {
+        try {
+          socket.close(WS_CLOSE_SESSION_EXPIRED, "Room access revoked");
+        } catch {
+          // Socket already closed
+        }
+        revokedSockets += 1;
+      }
+    }
+    return Response.json({
+      ok: true,
+      hub: hubName,
+      userId,
+      revokedSockets,
+    });
+  }
+
+  if (request.method === "POST" && isInternalBroadcastPath(url.pathname)) {
+    let payload: unknown;
+    try {
+      payload = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid JSON broadcast payload" }, { status: 400 });
+    }
+    const sockets = ctx.getWebSockets();
+    let effectiveChannelId = "";
+    if (hubName === "ChatRoomHub") {
+      if (isRecord(payload) && typeof payload.channelId === "string" && payload.channelId.trim()) {
+        effectiveChannelId = payload.channelId.trim();
+      } else if (url.searchParams.get("channelId")?.trim()) {
+        effectiveChannelId = url.searchParams.get("channelId")?.trim() ?? "";
+      } else if (request.headers.get("X-Tower-Room-Id")?.trim()) {
+        effectiveChannelId = request.headers.get("X-Tower-Room-Id")?.trim() ?? "";
+      } else {
+        for (const s of sockets) {
+          const att = readSocketAttachment(s);
+          if (att?.channelId) {
+            effectiveChannelId = att.channelId;
+            break;
+          }
+        }
+      }
+    }
+    // Revalidate attached sessions' expiresAt, live session revocation, AND private channel
+    // membership in D1 before broadcasting.
+    const { activeSockets, expiredClosed, revokedClosed } = await filterLiveActiveSockets(
+      sockets,
+      env,
+      Date.now(),
+      effectiveChannelId ? { channelId: effectiveChannelId } : undefined,
+    );
+    const result = broadcastJsonToSockets(activeSockets, {
+      hub: hubName,
+      ts: new Date().toISOString(),
+      event: payload,
+    });
+    return Response.json({
+      ok: true,
+      hub: hubName,
+      ...result,
+      expiredClosed,
+      revokedClosed,
+    });
+  }
+
+  const activeSockets = ctx
+    .getWebSockets()
+    .filter((socket) => hasValidActiveSocketSession(socket)).length;
+  return Response.json({
+    hub: hubName,
+    activeSockets,
+    ...extraStatusFields,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function handleAuthenticatedRoomSocketMessage(
+  hubName: string,
+  ws: WebSocket,
+  message: string | ArrayBuffer,
+): void {
+  if (!hasValidActiveSocketSession(ws)) {
+    try {
+      ws.close(WS_CLOSE_SESSION_EXPIRED, "Session expired");
+    } catch {
+      // Socket already closed
+    }
+    return;
+  }
+  handleHubSocketMessage(hubName, ws, message);
+}
+
 /**
  * Per-channel / per-DM Durable Object for real-time team messaging & agent presence.
+ * Mirrors UserRealtimeHub WebSocket Hibernation with fail-closed session enforcement.
  */
 export class ChatRoomHub extends DurableObject<TowerEnvBindings> {
   constructor(ctx: DurableObjectState, env: TowerEnvBindings) {
@@ -2285,11 +3849,11 @@ export class ChatRoomHub extends DurableObject<TowerEnvBindings> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    return handleHubHttpRequest("ChatRoomHub", this.ctx, request);
+    return handleAuthenticatedRoomHubHttpRequest("ChatRoomHub", this.ctx, this.env, request);
   }
 
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    handleHubSocketMessage("ChatRoomHub", this.ctx.getWebSockets(), ws, message);
+    handleAuthenticatedRoomSocketMessage("ChatRoomHub", ws, message);
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -2298,10 +3862,13 @@ export class ChatRoomHub extends DurableObject<TowerEnvBindings> {
     } catch {
       // Socket already closed
     }
-    broadcastJsonToSockets(this.ctx.getWebSockets(), {
+    const validSockets = this.ctx
+      .getWebSockets()
+      .filter((socket) => hasValidActiveSocketSession(socket));
+    broadcastJsonToSockets(validSockets, {
       type: "presence.update",
       hub: "ChatRoomHub",
-      activeSockets: this.ctx.getWebSockets().length,
+      activeSockets: validSockets.length,
       ts: new Date().toISOString(),
     });
   }
@@ -2315,11 +3882,199 @@ export class ChatRoomHub extends DurableObject<TowerEnvBindings> {
   }
 }
 
+interface TokenBucketState {
+  tokens: number;
+  lastRefillMs: number;
+  limit: number;
+  windowSeconds: number;
+}
+
 /**
- * Singleton coordinator for rate-limit buckets, cron minute dedup, and quota reservations.
+ * Singleton coordinator for token-bucket rate limiting, cron minute dedup, and quota reservations.
  */
 export class DeploymentCoordinator extends DurableObject<TowerEnvBindings> {
-  override async fetch(): Promise<Response> {
+  #sqlInitialized = false;
+
+  #ensureRateLimitTable(): boolean {
+    const storage = this.ctx.storage as DurableObjectStorage & {
+      sql?: SqlStorage;
+    };
+    if (!storage.sql) {
+      return false;
+    }
+    if (!this.#sqlInitialized) {
+      storage.sql.exec(
+        `CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+          bucket_key TEXT PRIMARY KEY,
+          tokens REAL NOT NULL,
+          last_refill_ms INTEGER NOT NULL,
+          limit_count INTEGER NOT NULL,
+          window_seconds INTEGER NOT NULL
+        )`,
+      );
+      this.#sqlInitialized = true;
+    }
+    return true;
+  }
+
+  async #checkRateLimit(
+    key: string,
+    limit: number,
+    windowSeconds: number,
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds: number }> {
+    const nowMs = Date.now();
+    const refillPerMs = limit / (windowSeconds * 1000);
+    const storage = this.ctx.storage as DurableObjectStorage & {
+      sql?: SqlStorage;
+    };
+
+    if (this.#ensureRateLimitTable() && storage.sql) {
+      const existingRows = storage.sql
+        .exec<{
+          tokens: number;
+          last_refill_ms: number;
+        }>(
+          "SELECT tokens, last_refill_ms FROM rate_limit_buckets WHERE bucket_key = ? LIMIT 1",
+          key,
+        )
+        .toArray();
+      const existing = existingRows[0];
+
+      let currentTokens = limit;
+      if (existing) {
+        const elapsedMs = Math.max(0, nowMs - Number(existing.last_refill_ms));
+        currentTokens = Math.min(limit, Number(existing.tokens) + elapsedMs * refillPerMs);
+      }
+
+      if (currentTokens >= 1) {
+        const nextTokens = currentTokens - 1;
+        storage.sql.exec(
+          `INSERT INTO rate_limit_buckets (bucket_key, tokens, last_refill_ms, limit_count, window_seconds)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(bucket_key) DO UPDATE SET
+             tokens = excluded.tokens,
+             last_refill_ms = excluded.last_refill_ms,
+             limit_count = excluded.limit_count,
+             window_seconds = excluded.window_seconds`,
+          key,
+          nextTokens,
+          nowMs,
+          limit,
+          windowSeconds,
+        );
+        return {
+          allowed: true,
+          remaining: Math.max(0, Math.floor(nextTokens)),
+          retryAfterSeconds: 0,
+        };
+      }
+
+      const missingTokens = 1 - currentTokens;
+      const retryAfterSeconds = Math.max(1, Math.ceil(missingTokens / (refillPerMs * 1000)));
+      storage.sql.exec(
+        `INSERT INTO rate_limit_buckets (bucket_key, tokens, last_refill_ms, limit_count, window_seconds)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           tokens = excluded.tokens,
+           last_refill_ms = excluded.last_refill_ms,
+           limit_count = excluded.limit_count,
+           window_seconds = excluded.window_seconds`,
+        key,
+        currentTokens,
+        nowMs,
+        limit,
+        windowSeconds,
+      );
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds,
+      };
+    }
+
+    // Fallback to DO key-value storage when SQLite storage is not enabled.
+    const storageKey = `rl:${key}`;
+    const existing = await this.ctx.storage.get<TokenBucketState>(storageKey);
+    let currentTokens = limit;
+    if (existing) {
+      const elapsedMs = Math.max(0, nowMs - existing.lastRefillMs);
+      currentTokens = Math.min(limit, existing.tokens + elapsedMs * refillPerMs);
+    }
+
+    if (currentTokens >= 1) {
+      const nextTokens = currentTokens - 1;
+      await this.ctx.storage.put<TokenBucketState>(storageKey, {
+        tokens: nextTokens,
+        lastRefillMs: nowMs,
+        limit,
+        windowSeconds,
+      });
+      return {
+        allowed: true,
+        remaining: Math.max(0, Math.floor(nextTokens)),
+        retryAfterSeconds: 0,
+      };
+    }
+
+    const missingTokens = 1 - currentTokens;
+    const retryAfterSeconds = Math.max(1, Math.ceil(missingTokens / (refillPerMs * 1000)));
+    await this.ctx.storage.put<TokenBucketState>(storageKey, {
+      tokens: currentTokens,
+      lastRefillMs: nowMs,
+      limit,
+      windowSeconds,
+    });
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds,
+    };
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === "POST" && url.pathname.endsWith("/check")) {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json({ error: "Invalid JSON rate-limit payload" }, { status: 400 });
+      }
+      if (!isRecord(body)) {
+        return Response.json(
+          { error: "Rate-limit payload must be a JSON object" },
+          { status: 400 },
+        );
+      }
+      const key = typeof body.key === "string" ? body.key.trim() : "";
+      const limit =
+        typeof body.limit === "number" && Number.isFinite(body.limit) ? Math.floor(body.limit) : 0;
+      const windowSeconds =
+        typeof body.windowSeconds === "number" && Number.isFinite(body.windowSeconds)
+          ? Math.floor(body.windowSeconds)
+          : 0;
+
+      if (
+        !key ||
+        key.length > 256 ||
+        limit < 1 ||
+        limit > 1_000_000 ||
+        windowSeconds < 1 ||
+        windowSeconds > 86_400
+      ) {
+        return Response.json(
+          {
+            error: "key (1-256 chars), limit (1-1000000), and windowSeconds (1-86400) are required",
+          },
+          { status: 400 },
+        );
+      }
+
+      const result = await this.#checkRateLimit(key, limit, windowSeconds);
+      return Response.json(result);
+    }
+
     return Response.json({
       coordinator: "DeploymentCoordinator",
       ok: true,
@@ -2330,6 +4085,7 @@ export class DeploymentCoordinator extends DurableObject<TowerEnvBindings> {
 
 /**
  * Per-meeting Durable Object coordinating Cloudflare RealtimeKit / SFU rooms and waiting rooms.
+ * Mirrors UserRealtimeHub WebSocket Hibernation with fail-closed session enforcement.
  */
 export class MeetingRoomHub extends DurableObject<TowerEnvBindings> {
   constructor(ctx: DurableObjectState, env: TowerEnvBindings) {
@@ -2338,12 +4094,16 @@ export class MeetingRoomHub extends DurableObject<TowerEnvBindings> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    const participants = this.ctx.getWebSockets().length;
-    return handleHubHttpRequest("MeetingRoomHub", this.ctx, request, { participants });
+    const participants = this.ctx
+      .getWebSockets()
+      .filter((socket) => hasValidActiveSocketSession(socket)).length;
+    return handleAuthenticatedRoomHubHttpRequest("MeetingRoomHub", this.ctx, this.env, request, {
+      participants,
+    });
   }
 
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    handleHubSocketMessage("MeetingRoomHub", this.ctx.getWebSockets(), ws, message);
+    handleAuthenticatedRoomSocketMessage("MeetingRoomHub", ws, message);
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -2352,10 +4112,13 @@ export class MeetingRoomHub extends DurableObject<TowerEnvBindings> {
     } catch {
       // Socket already closed
     }
-    broadcastJsonToSockets(this.ctx.getWebSockets(), {
+    const validSockets = this.ctx
+      .getWebSockets()
+      .filter((socket) => hasValidActiveSocketSession(socket));
+    broadcastJsonToSockets(validSockets, {
       type: "meeting.participants",
       hub: "MeetingRoomHub",
-      participants: this.ctx.getWebSockets().length,
+      participants: validSockets.length,
       ts: new Date().toISOString(),
     });
   }
@@ -2369,52 +4132,219 @@ export class MeetingRoomHub extends DurableObject<TowerEnvBindings> {
   }
 }
 
+async function authorizeChatRoomWebSocket(
+  env: TowerRuntimeEnv,
+  session: RealtimeSessionIdentity,
+  channelId: string,
+): Promise<Response | null> {
+  if (!env.TOWER_DB) {
+    if (env.TOWER_DEV_DEMO === "true" && env.TOWER_STRICT_AUTH !== "true") {
+      return null;
+    }
+    return Response.json(
+      { error: "Access denied to chat channel", code: "CHANNEL_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  const channel = await env.TOWER_DB.prepare(
+    "SELECT id, kind, archived FROM chat_channels WHERE id = ? LIMIT 1",
+  )
+    .bind(channelId)
+    .first<{ id: string; kind: string; archived: number }>();
+
+  if (!channel) {
+    return Response.json(
+      { error: "Access denied to chat channel", code: "CHANNEL_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  if (channel.kind === "public" && channel.archived === 0) {
+    return null;
+  }
+
+  const membership = await env.TOWER_DB.prepare(
+    "SELECT 1 AS ok FROM chat_channel_members WHERE channel_id = ? AND user_id = ? LIMIT 1",
+  )
+    .bind(channel.id, session.userId)
+    .first<{ ok: number }>();
+
+  if (!membership) {
+    return Response.json(
+      { error: "Channel membership required", code: "CHANNEL_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  return null;
+}
+
+async function authorizeMeetingRoomWebSocket(
+  env: TowerRuntimeEnv,
+  session: RealtimeSessionIdentity,
+  meetingId: string,
+): Promise<Response | null> {
+  if (!env.TOWER_DB) {
+    if (env.TOWER_DEV_DEMO === "true" && env.TOWER_STRICT_AUTH !== "true") {
+      return null;
+    }
+    return Response.json(
+      { error: "Access denied to meeting room", code: "MEETING_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  const room = await env.TOWER_DB.prepare(
+    "SELECT id, host_user_id FROM meeting_rooms WHERE id = ? LIMIT 1",
+  )
+    .bind(meetingId)
+    .first<{ id: string; host_user_id: string }>();
+
+  if (!room) {
+    return Response.json(
+      { error: "Access denied to meeting room", code: "MEETING_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  const isAdmin =
+    session.userRole === "super_admin" ||
+    session.userRole === "admin" ||
+    session.userRole === "owner";
+  if (room.host_user_id === session.userId || isAdmin) {
+    return null;
+  }
+
+  const participant = await env.TOWER_DB.prepare(
+    `SELECT admission_state
+     FROM meeting_participants
+     WHERE meeting_id = ? AND user_id = ? AND left_at IS NULL
+     ORDER BY joined_at DESC
+     LIMIT 1`,
+  )
+    .bind(room.id, session.userId)
+    .first<{ admission_state: string }>();
+
+  if (
+    !participant ||
+    (participant.admission_state !== "admitted" && participant.admission_state !== "waiting")
+  ) {
+    return Response.json(
+      { error: "Meeting admission required", code: "MEETING_ACCESS_DENIED" },
+      { status: 403 },
+    );
+  }
+
+  return null;
+}
+
+async function routeAuthenticatedWebSocketUpgrade(
+  request: Request,
+  url: URL,
+  runtimeEnv: TowerRuntimeEnv,
+  hubBinding: DurableObjectNamespace | undefined,
+  hubLabel: string,
+  resolveRoomKey: (session: RealtimeSessionIdentity) => string,
+  authorizeRoom?: (session: RealtimeSessionIdentity) => Promise<Response | null>,
+): Promise<Response> {
+  if (!hubBinding) {
+    return Response.json({ error: `${hubLabel} is not bound` }, { status: 503 });
+  }
+
+  const origin = request.headers.get("Origin");
+  if (origin) {
+    try {
+      if (new URL(origin).origin !== url.origin) {
+        return Response.json({ error: "Cross-origin WebSocket rejected" }, { status: 403 });
+      }
+    } catch {
+      return Response.json({ error: "Invalid Origin header" }, { status: 403 });
+    }
+  }
+
+  const session = await resolveRealtimeSession(request, runtimeEnv);
+  if (!session) {
+    return Response.json(
+      { error: "Authentication required", code: "AUTH_REQUIRED" },
+      { status: 401 },
+    );
+  }
+
+  // Enforce global org/admin IP allowlist BEFORE room lookup or DO stub creation.
+  const ipDenied = await checkWebSocketIpAllowlists(request, runtimeEnv, session.userRole);
+  if (ipDenied) {
+    return ipDenied;
+  }
+
+  // Enforce room-level authorization BEFORE creating the DO stub.
+  if (authorizeRoom) {
+    const roomDenied = await authorizeRoom(session);
+    if (roomDenied) {
+      return roomDenied;
+    }
+  }
+
+  const roomKey = resolveRoomKey(session);
+  const stub = hubBinding.get(hubBinding.idFromName(roomKey));
+  const internalHeaders = new Headers(request.headers);
+  internalHeaders.set("X-Tower-User-Id", session.userId);
+  internalHeaders.set("X-Tower-Session-Id", session.sessionId);
+  internalHeaders.set("X-Tower-Session-Expires-At", String(session.expiresAt));
+  internalHeaders.set("X-Tower-Room-Id", roomKey);
+  return stub.fetch(
+    new Request(request.url, {
+      method: request.method,
+      headers: internalHeaders,
+    }),
+  );
+}
+
 export default {
   async fetch(request: Request, env: TowerEnvBindings, ctx: ExecutionContext): Promise<Response> {
     const runtimeEnv = env as TowerRuntimeEnv;
     const url = new URL(request.url);
 
-    // Intercept authenticated WebSocket upgrades to /ws/user BEFORE Hono/Astro.
-    if (
-      url.pathname === "/ws/user" &&
-      request.headers.get("Upgrade")?.toLowerCase() === "websocket"
-    ) {
-      if (!runtimeEnv.USER_REALTIME_HUB) {
-        return Response.json({ error: "Realtime WebSocket hub is not bound" }, { status: 503 });
-      }
-
-      const origin = request.headers.get("Origin");
-      if (origin) {
-        try {
-          if (new URL(origin).origin !== url.origin) {
-            return Response.json({ error: "Cross-origin WebSocket rejected" }, { status: 403 });
-          }
-        } catch {
-          return Response.json({ error: "Invalid Origin header" }, { status: 403 });
-        }
-      }
-
-      const session = await resolveRealtimeSession(request, runtimeEnv);
-      if (!session) {
-        return Response.json(
-          { error: "Authentication required", code: "AUTH_REQUIRED" },
-          { status: 401 },
+    // Intercept authenticated WebSocket upgrades (/ws/user, /ws/chat/:id, /ws/meetings/:id) BEFORE Hono/Astro.
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      if (url.pathname === "/ws/user") {
+        return routeAuthenticatedWebSocketUpgrade(
+          request,
+          url,
+          runtimeEnv,
+          runtimeEnv.USER_REALTIME_HUB,
+          "Realtime WebSocket hub",
+          (session) => session.userId,
         );
       }
 
-      const stub = runtimeEnv.USER_REALTIME_HUB.get(
-        runtimeEnv.USER_REALTIME_HUB.idFromName(session.userId),
-      );
-      const internalHeaders = new Headers(request.headers);
-      internalHeaders.set("X-Tower-User-Id", session.userId);
-      internalHeaders.set("X-Tower-Session-Id", session.sessionId);
-      internalHeaders.set("X-Tower-Session-Expires-At", String(session.expiresAt));
-      return stub.fetch(
-        new Request(request.url, {
-          method: request.method,
-          headers: internalHeaders,
-        }),
-      );
+      const chatMatch = /^\/ws\/chat\/([^/]+)$/.exec(url.pathname);
+      if (chatMatch?.[1]) {
+        const channelId = decodeURIComponent(chatMatch[1]);
+        return routeAuthenticatedWebSocketUpgrade(
+          request,
+          url,
+          runtimeEnv,
+          runtimeEnv.CHAT_ROOM_HUB,
+          "Chat room WebSocket hub",
+          () => channelId,
+          (session) => authorizeChatRoomWebSocket(runtimeEnv, session, channelId),
+        );
+      }
+
+      const meetingMatch = /^\/ws\/meetings\/([^/]+)$/.exec(url.pathname);
+      if (meetingMatch?.[1]) {
+        const meetingId = decodeURIComponent(meetingMatch[1]);
+        return routeAuthenticatedWebSocketUpgrade(
+          request,
+          url,
+          runtimeEnv,
+          runtimeEnv.MEETING_ROOM_HUB,
+          "Meeting room WebSocket hub",
+          () => meetingId,
+          (session) => authorizeMeetingRoomWebSocket(runtimeEnv, session, meetingId),
+        );
+      }
     }
 
     if (isReservedBackendPath(url.pathname)) {
@@ -2442,9 +4372,96 @@ export default {
       return;
     }
 
-    // Resolve recipient mailbox in D1 FIRST before reading raw stream, parsing MIME, or touching R2.
-    const mailbox = await resolveInboundMailbox(runtimeEnv.TOWER_DB, message.to);
-    if (!mailbox) {
+    const db = runtimeEnv.TOWER_DB;
+    const mailRepo = new MailRepository(db);
+    const idpOpsRepo = new IdpOpsRepository(db);
+
+    const recipientTrimmed = message.to.trim();
+    const atIdx = recipientTrimmed.lastIndexOf("@");
+    const recipientLocalPart = atIdx > 0 ? recipientTrimmed.slice(0, atIdx) : "";
+    const recipientDomain = atIdx > 0 ? recipientTrimmed.slice(atIdx + 1).toLowerCase() : "";
+    if (!recipientLocalPart || !recipientDomain) {
+      message.setReject("550 5.1.1 Missing or invalid recipient address");
+      return;
+    }
+    const recipientCollisionKey = normalizeCollisionKey(recipientLocalPart, recipientDomain);
+
+    // 1. Strict inbound precedence:
+    //    (1) Explicit domain `reject` rules FIRST (before touching R2 or mailbox persistence)
+    //    (2) Exact mailbox, exact alias, `mirror_all_domains = 1` match, and local distribution list
+    //    (3) Catch-all `store` / `forward` fallback ONLY when no exact match existed.
+    let forwardTarget: string | null = null;
+    let forwardKeepCopy = false;
+    let catchAllMailboxId: string | null = null;
+
+    const domainRecord = await mailRepo.getDomainByHostname(recipientDomain);
+    const domainIsActiveInbound = Boolean(
+      domainRecord && domainRecord.status === "active" && domainRecord.inboundEnabled,
+    );
+    const domainRuleRows =
+      domainIsActiveInbound && domainRecord ? await mailRepo.listDomainRules(domainRecord.id) : [];
+
+    if (domainRuleRows.length > 0) {
+      const rejectRules = domainRuleRows
+        .filter((r) => r.action === "reject")
+        .map(mapDomainRuleRecordToCore);
+      if (rejectRules.length > 0) {
+        const rejectMatch = evaluateDomainRules(rejectRules, {
+          sender: (message.from ?? "").trim().toLowerCase(),
+          recipient: recipientTrimmed.toLowerCase(),
+        });
+        if (rejectMatch) {
+          await mailRepo.recordDomainRuleHit(rejectMatch.rule.id).catch(() => {});
+          message.setReject(
+            `550 5.7.1 ${rejectMatch.sanitizedRejectReason ?? "Message rejected by domain policy"}`,
+          );
+          return;
+        }
+      }
+    }
+
+    // 2. Exact matches: exact mailbox, exact alias, mirror_all_domains = 1, and local distribution list.
+    const targetMailboxMap = new Map<string, InboundMailboxTarget>();
+    const directMailbox = await resolveInboundMailbox(db, recipientTrimmed, domainIsActiveInbound);
+    if (directMailbox) {
+      targetMailboxMap.set(directMailbox.id, directMailbox);
+    }
+
+    const matchingDistributionList = await db
+      .prepare("SELECT id FROM distribution_lists WHERE collision_key = ? AND disabled = 0 LIMIT 1")
+      .bind(recipientCollisionKey)
+      .first<{ id: string }>();
+
+    const hasExactMatch = targetMailboxMap.size > 0 || Boolean(matchingDistributionList);
+
+    // 3. Catch-all `store` / `forward` domain rule fallback ONLY when NO exact match existed.
+    if (!hasExactMatch && domainRuleRows.length > 0) {
+      const fallbackRules = domainRuleRows
+        .filter((r) => r.action !== "reject")
+        .map(mapDomainRuleRecordToCore);
+      if (fallbackRules.length > 0) {
+        const fallbackMatch = evaluateDomainRules(fallbackRules, {
+          sender: (message.from ?? "").trim().toLowerCase(),
+          recipient: recipientTrimmed.toLowerCase(),
+        });
+        if (fallbackMatch) {
+          await mailRepo.recordDomainRuleHit(fallbackMatch.rule.id).catch(() => {});
+          if (fallbackMatch.rule.action === "forward" && fallbackMatch.rule.forwardTarget) {
+            forwardTarget = fallbackMatch.rule.forwardTarget.trim();
+            forwardKeepCopy = Boolean(fallbackMatch.rule.keepCopy);
+          } else if (fallbackMatch.rule.action === "store" && fallbackMatch.rule.storeMailboxId) {
+            catchAllMailboxId = fallbackMatch.rule.storeMailboxId.trim();
+          }
+        }
+      }
+    }
+
+    if (
+      targetMailboxMap.size === 0 &&
+      !matchingDistributionList &&
+      !catchAllMailboxId &&
+      !forwardTarget
+    ) {
       message.setReject("550 5.1.1 Mailbox not found");
       return;
     }
@@ -2453,7 +4470,7 @@ export default {
     let parsed: ReturnType<typeof parseMimeMessage>;
     let sanitized: ReturnType<typeof sanitizeEmailHtml> | null;
     let auth: ReturnType<typeof parseTrustedAuthResults>;
-    let spam: ReturnType<typeof scoreSpam>;
+    let topmostAuthHeader: string | null = null;
 
     try {
       rawBytes = await readStreamWithCap(message.raw, MAIL_LIMITS.maxRawMessageBytes);
@@ -2462,36 +4479,25 @@ export default {
       });
 
       sanitized = parsed.html ? sanitizeEmailHtml(parsed.html) : null;
-      // NEW-SEC-02: Strict fail-closed Authentication-Results provenance. Default to
-      // trustedSource: false unless TOWER_TRUSTED_AUTHSERV_ID is explicitly configured
-      // and matches the edge header's authserv-id.
+      // NEW-SEC-02 / Pass 6: Strict fail-closed Authentication-Results provenance.
+      // Extract ONLY the first/topmost `Authentication-Results:` header field directly from the
+      // raw MIME header block (added by the receiving MX) instead of `message.headers.get(...)`
+      // which coalesces attacker-supplied headers.
       const configuredTrustedAuthservIds = (runtimeEnv.TOWER_TRUSTED_AUTHSERV_ID ?? "")
         .split(",")
         .map((entry) => entry.trim().toLowerCase())
         .filter(Boolean);
-      const edgeAuthHeader = message.headers.get("authentication-results");
+      topmostAuthHeader = extractTopmostAuthenticationResultsHeader(rawBytes);
       auth =
-        edgeAuthHeader && configuredTrustedAuthservIds.length > 0
-          ? parseTrustedAuthResults(edgeAuthHeader, {
+        topmostAuthHeader && configuredTrustedAuthservIds.length > 0
+          ? parseTrustedAuthResults(topmostAuthHeader, {
               trustedSource: true,
               trustedAuthservId: configuredTrustedAuthservIds,
+              exactAuthservMatch: true,
             })
-          : parseTrustedAuthResults(
-              edgeAuthHeader ?? parsed.headers["authentication-results"]?.[0] ?? null,
-              {
-                trustedSource: false,
-              },
-            );
-
-      spam = scoreSpam({
-        fromAddress: parsed.from?.address || message.from,
-        replyToAddress: parsed.replyTo[0]?.address ?? null,
-        subject: parsed.subject,
-        text: parsed.text,
-        html: sanitized?.html ?? null,
-        attachmentFilenames: parsed.attachments.map((att) => att.filename),
-        auth,
-      });
+          : parseTrustedAuthResults(topmostAuthHeader, {
+              trustedSource: false,
+            });
     } catch (err) {
       if (err instanceof MimeError) {
         if (
@@ -2509,18 +4515,671 @@ export default {
       return;
     }
 
+    const verifiedEnvelopeSender = (message.from || parsed.from?.address || "")
+      .trim()
+      .toLowerCase();
+    const verifiedEnvelopeDomain = verifiedEnvelopeSender.includes("@")
+      ? (verifiedEnvelopeSender.split("@")[1] ?? "")
+      : "";
+    const externalDlForwardTargets: string[] = [];
+    if (matchingDistributionList) {
+      const senderOrgDomain = verifiedEnvelopeDomain
+        ? await mailRepo.getDomainByHostname(verifiedEnvelopeDomain)
+        : null;
+      const isOrgSender = Boolean(
+        senderOrgDomain &&
+          senderOrgDomain.status === "active" &&
+          auth.trusted !== false &&
+          (auth.spf === "pass" || auth.dkim === "pass" || auth.dmarc === "pass"),
+      );
+      const dlExpansion = await mailRepo.expandDistributionList(recipientCollisionKey, {
+        senderEmail: verifiedEnvelopeSender,
+        isOrgSender,
+      });
+      const resolvedInternalAddresses = new Set<string>();
+      for (const memberMailboxId of dlExpansion.mailboxIds) {
+        if (targetMailboxMap.size >= MAX_INBOUND_FANOUT_MAILBOXES) break;
+        if (targetMailboxMap.has(memberMailboxId)) continue;
+        const memberMailbox = await loadInboundMailboxById(db, memberMailboxId);
+        if (memberMailbox) {
+          targetMailboxMap.set(memberMailbox.id, memberMailbox);
+          resolvedInternalAddresses.add(
+            `${memberMailbox.localPart}@${memberMailbox.domainHostname}`.toLowerCase(),
+          );
+        }
+      }
+      for (const memberEmail of dlExpansion.emails) {
+        const normalizedMember = memberEmail.trim().toLowerCase();
+        if (!normalizedMember.includes("@") || resolvedInternalAddresses.has(normalizedMember)) {
+          continue;
+        }
+        const memberDomain = normalizedMember.split("@")[1] ?? "";
+        const memberDomainRec = memberDomain
+          ? await mailRepo.getDomainByHostname(memberDomain).catch(() => null)
+          : null;
+        const localMailbox = await resolveInboundMailbox(
+          db,
+          normalizedMember,
+          Boolean(
+            memberDomainRec &&
+              memberDomainRec.status === "active" &&
+              memberDomainRec.inboundEnabled,
+          ),
+        );
+        if (localMailbox) {
+          if (targetMailboxMap.size < MAX_INBOUND_FANOUT_MAILBOXES) {
+            targetMailboxMap.set(localMailbox.id, localMailbox);
+          }
+          resolvedInternalAddresses.add(normalizedMember);
+        } else if (
+          !externalDlForwardTargets.includes(normalizedMember) &&
+          externalDlForwardTargets.length < MAX_INBOUND_FANOUT_MAILBOXES
+        ) {
+          externalDlForwardTargets.push(normalizedMember);
+        }
+      }
+    }
+
+    if (targetMailboxMap.size === 0 && catchAllMailboxId) {
+      const catchAllMailbox = await loadInboundMailboxById(db, catchAllMailboxId);
+      if (catchAllMailbox) {
+        targetMailboxMap.set(catchAllMailbox.id, catchAllMailbox);
+      }
+    }
+
+    const targetMailboxes = Array.from(targetMailboxMap.values());
+    const shouldForwardOnly = Boolean(forwardTarget) && !forwardKeepCopy;
+    if (targetMailboxes.length === 0 && !forwardTarget && externalDlForwardTargets.length === 0) {
+      message.setReject(
+        matchingDistributionList
+          ? "550 5.7.1 Sender is not authorized to post to this distribution list"
+          : "550 5.1.1 Mailbox not found",
+      );
+      return;
+    }
+
     const rfcMessageId =
       parsed.messageId?.trim() || message.headers.get("message-id")?.trim() || null;
     const rawSha256 = await sha256Hex(rawBytes);
     const dedupSeed = rfcMessageId ? `rfc:${rfcMessageId}` : `sha:${rawSha256}`;
-    const dedupDigest = await sha256Hex(`${mailbox.id}:${dedupSeed}`);
-    const messageId = `msg_in_${dedupDigest.slice(0, 24)}`;
-    const deterministicRawKey = `obj/raw_${dedupDigest.slice(0, 32)}`;
 
-    const mailRepo = new MailRepository(runtimeEnv.TOWER_DB);
+    const fromAddress = (parsed.from?.address || message.from || "").trim().toLowerCase();
+    const fromDomain = fromAddress.includes("@") ? (fromAddress.split("@")[1] ?? "") : "";
+    const fromName = (parsed.from?.name || fromAddress.split("@")[0] || "Unknown Sender").trim();
+    const toList =
+      parsed.to.length > 0 ? parsed.to.map((addr) => addr.address) : [recipientTrimmed];
+    const ccList = parsed.cc.map((addr) => addr.address);
+    const subject = parsed.subject || "(No subject)";
+    const textBody = parsed.text || "";
+    const listUnsubscribe = parsed.listUnsubscribe[0] ?? null;
+    const attachmentFilenames = parsed.attachments.map((att) => att.filename);
+    const totalAttachmentBytes = parsed.attachments.reduce((sum, att) => sum + att.sizeBytes, 0);
+    const inboundHasLoopHeader = hasForwardLoopHeader(parsed.headers);
+    const authDkimOrDmarcPassed =
+      auth.trusted !== false && (auth.dkim === "pass" || auth.dmarc === "pass");
 
-    // NEW-COST-02: Single batched indexed lookup on idx_mail_messages_mailbox_rfc_id for
-    // both inbound RFC Message-ID deduplication and parent thread resolution.
+    let totalForwardsSent = 0;
+
+    const enqueueForwardCopy = async (
+      destinationEmail: string,
+      logEventPrefix: string,
+    ): Promise<boolean> => {
+      const normalizedDest = destinationEmail.trim().toLowerCase();
+      if (!normalizedDest || inboundHasLoopHeader) {
+        return false;
+      }
+      if (totalForwardsSent >= MAX_INBOUND_FORWARDS_PER_MESSAGE) {
+        console.warn(
+          JSON.stringify({
+            event: `${logEventPrefix}_fanout_capped`,
+            recipient: recipientTrimmed,
+            forwardTarget: normalizedDest,
+            cap: MAX_INBOUND_FORWARDS_PER_MESSAGE,
+          }),
+        );
+        return false;
+      }
+
+      // Durable dedup claim BEFORE executing any domain/DL/mailbox forward so retries never duplicate
+      const forwardDedupId = await sha256Hex(`${dedupSeed}:${normalizedDest}`);
+      const claimRes = await db
+        .prepare(
+          `INSERT OR IGNORE INTO provider_feedback_events (provider, event_id, received_at)
+           VALUES ('inbound_forward_dedup', ?, ?)`,
+        )
+        .bind(forwardDedupId, nowIso())
+        .run();
+      if ((claimRes.meta?.changes ?? 0) !== 1) {
+        return false;
+      }
+
+      let forwarded = false;
+      if (runtimeEnv.OUTBOUND_MAIL_QUEUE) {
+        try {
+          const resolvedTransport = await resolveTransportSpecFromDb(db, runtimeEnv, [
+            domainRecord?.defaultTransportId,
+          ]);
+          if (resolvedTransport.ok) {
+            const forwardFrom = `no-reply@${recipientDomain}`;
+            const fwdSubject = subject.toLowerCase().startsWith("fwd:")
+              ? subject
+              : `Fwd: ${subject}`;
+            const fwdText = `Forwarded message from ${fromAddress || "unknown"} to ${recipientTrimmed}:\n\n${textBody}`;
+            const composedForward = composeMimeMessage({
+              from: { name: fromName || "Tower Mail Forwarder", address: forwardFrom },
+              to: [normalizedDest],
+              ...(fromAddress.includes("@") ? { replyTo: fromAddress } : {}),
+              subject: fwdSubject,
+              text: fwdText,
+              ...(sanitized?.html ? { html: sanitized.html } : {}),
+              extraHeaders: {
+                "Auto-Submitted": "auto-forwarded",
+                "X-Tower-Forwarded": "1",
+              },
+            });
+            await runtimeEnv.OUTBOUND_MAIL_QUEUE.send({
+              type: "outbound_mail",
+              payload: {
+                from: forwardFrom,
+                to: [normalizedDest],
+                subject: fwdSubject,
+                text: fwdText,
+                ...(sanitized?.html ? { html: sanitized.html } : {}),
+                rawMime: composedForward.raw,
+              },
+              transport: resolvedTransport.spec,
+            });
+            forwarded = true;
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: `${logEventPrefix}_enqueue_error`,
+              recipient: recipientTrimmed,
+              forwardTarget: normalizedDest,
+              error: err instanceof Error ? err.message.slice(0, 200) : "Forward enqueue failed",
+            }),
+          );
+        }
+      }
+      if (!forwarded && typeof message.forward === "function") {
+        try {
+          await message.forward(normalizedDest);
+          forwarded = true;
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: `${logEventPrefix}_native_error`,
+              recipient: recipientTrimmed,
+              forwardTarget: normalizedDest,
+              error: err instanceof Error ? err.message.slice(0, 200) : "Native forward failed",
+            }),
+          );
+        }
+      }
+      if (forwarded) {
+        totalForwardsSent += 1;
+      } else {
+        // Release dedup claim if forwarding did not actually happen so a transient error can retry
+        await db
+          .prepare(
+            "DELETE FROM provider_feedback_events WHERE provider = 'inbound_forward_dedup' AND event_id = ?",
+          )
+          .bind(forwardDedupId)
+          .run()
+          .catch(() => {});
+      }
+      return forwarded;
+    };
+
+    // Forward to external distribution list members (skipping if loop headers present).
+    if (externalDlForwardTargets.length > 0 && !inboundHasLoopHeader) {
+      for (const extEmail of externalDlForwardTargets) {
+        if (totalForwardsSent >= MAX_INBOUND_FORWARDS_PER_MESSAGE) break;
+        await enqueueForwardCopy(extEmail, "email.inbound.dl_external_forward");
+      }
+    }
+
+    // Handle domain_rules forward action (only reached when no exact match existed).
+    if (forwardTarget) {
+      await enqueueForwardCopy(forwardTarget, "email.inbound.domain_forward");
+      if (shouldForwardOnly || targetMailboxes.length === 0) {
+        return;
+      }
+    }
+
+    if (targetMailboxes.length === 0) {
+      return;
+    }
+
+    // 7b. Detect and process inbound RFC 3464 DSN & RFC 5965 ARF feedback reports.
+    // Auto-suppression requires BOTH verified DKIM/DMARC auth AND correlation to an actual
+    // outbound `mail_send_jobs` row sent from this workspace to `feedbackReport.recipientEmail`.
+    try {
+      const feedbackReport = parseInboundFeedbackReport(textDecoder.decode(rawBytes));
+      if (feedbackReport) {
+        const fbqId = createId("fbq");
+        const isActionableFeedback =
+          feedbackReport.kind === "arf" ||
+          feedbackReport.action.toLowerCase() === "failed" ||
+          feedbackReport.statusCode.startsWith("5.");
+
+        const correlatedJob =
+          authDkimOrDmarcPassed && isActionableFeedback && feedbackReport.recipientEmail
+            ? await idpOpsRepo.findCorrelatedOutboundSendJobForFeedback({
+                recipientEmail: feedbackReport.recipientEmail,
+                originalMessageId: feedbackReport.originalMessageId,
+                windowDays: 14,
+              })
+            : null;
+        const canAutoSuppress = Boolean(correlatedJob);
+
+        let rawR2Key = "";
+        const quarantineBucket = runtimeEnv.MAIL_BUCKET ?? runtimeEnv.ARCHIVE_BUCKET;
+        if (!canAutoSuppress && quarantineBucket) {
+          rawR2Key = `quarantine/feedback/${fbqId}.eml`;
+          await quarantineBucket
+            .put(rawR2Key, rawBytes, {
+              httpMetadata: { contentType: "message/rfc822" },
+              customMetadata: {
+                feedbackKind: feedbackReport.kind,
+                recipientEmail: feedbackReport.recipientEmail.slice(0, 256),
+              },
+            })
+            .catch(() => {
+              rawR2Key = "";
+            });
+        }
+
+        if (canAutoSuppress && correlatedJob) {
+          await idpOpsRepo
+            .upsertSuppression({
+              email: feedbackReport.recipientEmail,
+              reason: feedbackReport.kind === "arf" ? "complaint" : "hard_bounce",
+              source: (
+                feedbackReport.diagnostic ||
+                feedbackReport.feedbackType ||
+                feedbackReport.statusCode ||
+                `Auto-suppressed from verified correlated inbound ${feedbackReport.kind.toUpperCase()}`
+              ).slice(0, 500),
+              ...(correlatedJob.transactionalAccountId
+                ? {
+                    scopeType: "transactional_account",
+                    scopeId: correlatedJob.transactionalAccountId,
+                  }
+                : { scopeType: "org", scopeId: "" }),
+            })
+            .catch(() => {});
+        }
+
+        await idpOpsRepo
+          .addInboundFeedbackQuarantine({
+            id: fbqId,
+            kind: feedbackReport.kind,
+            domainHostname: recipientDomain,
+            recipientEmail: feedbackReport.recipientEmail,
+            reporterEmail: feedbackReport.reporterEmail || fromAddress,
+            rawR2Key,
+            summary: {
+              action: feedbackReport.action,
+              statusCode: feedbackReport.statusCode,
+              diagnostic: feedbackReport.diagnostic,
+              feedbackType: feedbackReport.feedbackType,
+              originalMessageId: feedbackReport.originalMessageId,
+              authVerified: authDkimOrDmarcPassed,
+              correlatedSendJobId: correlatedJob?.sendJobId ?? null,
+              correlatedTransactionalAccountId: correlatedJob?.transactionalAccountId ?? null,
+              autoSuppressed: canAutoSuppress,
+              quarantineReason: canAutoSuppress
+                ? null
+                : !authDkimOrDmarcPassed
+                  ? "unverified_auth"
+                  : !isActionableFeedback
+                    ? "non_actionable_feedback"
+                    : "uncorrelated_outbound_delivery",
+            },
+            status: canAutoSuppress ? "applied" : "quarantined",
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "email.inbound.feedback_parse_error",
+          recipient: recipientTrimmed,
+          error: err instanceof Error ? err.message.slice(0, 200) : "Feedback report parse failed",
+        }),
+      );
+    }
+
+    // 7c. Detect inbound iTIP METHOD:REPLY calendar attachments and update calendar_rsvps ONLY
+    // when DKIM/DMARC is strictly domain-aligned with the exact sender, the event belongs to a
+    // calendar of the receiving mailbox, and the sender is an existing invited attendee.
+    const itipSenderAligned = isSenderAuthAlignedForItip(
+      topmostAuthHeader,
+      auth,
+      fromAddress,
+      message.from || "",
+    );
+    if (itipSenderAligned && fromAddress) {
+      const icsCandidates: string[] = [];
+      const rootCt = (parsed.headers["content-type"]?.[0] ?? "").toLowerCase();
+      if (rootCt.includes("text/calendar") && textBody.includes("BEGIN:VCALENDAR")) {
+        icsCandidates.push(textBody);
+      }
+      for (const att of parsed.attachments) {
+        const lowerMime = (att.contentType.split(";")[0] ?? "").trim().toLowerCase();
+        if (lowerMime === "text/calendar" || att.filename.toLowerCase().endsWith(".ics")) {
+          const decoded = textDecoder.decode(att.content);
+          if (decoded.includes("BEGIN:VCALENDAR")) {
+            icsCandidates.push(decoded);
+          }
+        }
+      }
+      if (icsCandidates.length > 0) {
+        const calRepo = new CalendarMeetingRepository(db);
+        for (const icsText of icsCandidates) {
+          try {
+            const parsedCal = parseIcalendar(icsText);
+            if (parsedCal.method !== "REPLY") continue;
+            for (const ev of parsedCal.events) {
+              if (!ev.uid) continue;
+              const replyAttendees = ev.attendees ?? [];
+              // Strictly match ONLY the authenticated sender's own ATTENDEE partstat (never fall back!)
+              const matchingReply = replyAttendees.find(
+                (a) => a.email.trim().toLowerCase() === fromAddress && Boolean(a.partstat),
+              );
+              if (!matchingReply?.partstat) continue;
+
+              const normalizedStatus: "accepted" | "tentative" | "declined" | "pending" =
+                matchingReply.partstat === "ACCEPTED"
+                  ? "accepted"
+                  : matchingReply.partstat === "TENTATIVE"
+                    ? "tentative"
+                    : matchingReply.partstat === "DECLINED"
+                      ? "declined"
+                      : "pending";
+
+              // Resolve event strictly within calendars belonging to each receiving mailbox
+              for (const mailbox of targetMailboxes) {
+                const matchedEvent = await calRepo.findEventByUidForMailbox(
+                  ev.uid,
+                  mailbox.id,
+                  mailbox.ownerUserId,
+                );
+                if (!matchedEvent) continue;
+
+                // Sender MUST already be an existing invited attendee on this event
+                const isExistingAttendee = matchedEvent.attendees.some(
+                  (att) => att.email.trim().toLowerCase() === fromAddress,
+                );
+                if (!isExistingAttendee) continue;
+
+                const existingRsvp = await db
+                  .prepare(
+                    "SELECT expires_at FROM calendar_rsvps WHERE event_id = ? AND attendee_email = ? LIMIT 1",
+                  )
+                  .bind(matchedEvent.id, fromAddress)
+                  .first<{ expires_at: string | null }>();
+                await calRepo.upsertRsvp({
+                  eventId: matchedEvent.id,
+                  attendeeEmail: fromAddress,
+                  status: normalizedStatus,
+                  verifiedViaDkim: true,
+                  expiresAt: existingRsvp?.expires_at ?? null,
+                });
+
+                const updatedAttendees = matchedEvent.attendees.map((att) =>
+                  att.email.trim().toLowerCase() === fromAddress
+                    ? { ...att, status: normalizedStatus }
+                    : att,
+                );
+                await calRepo.updateEvent(matchedEvent.id, { attendees: updatedAttendees });
+              }
+            }
+          } catch {
+            // Ignore malformed iCalendar reply parts
+          }
+        }
+      }
+    }
+
+    // 8. Auto-ingest DMARC aggregate report attachments (.xml, .xml.gz, .gz, .zip) and quarantine malformed ones.
+    const persistDmarcQuarantineWithR2 = async (
+      reason: string,
+      payloadBytes: Uint8Array,
+    ): Promise<void> => {
+      const dmqId = createId("dmq");
+      let rawR2Key = "";
+      const quarantineBucket = runtimeEnv.MAIL_BUCKET ?? runtimeEnv.ARCHIVE_BUCKET;
+      if (quarantineBucket) {
+        rawR2Key = `quarantine/dmarc/${dmqId}.eml`;
+        await quarantineBucket
+          .put(rawR2Key, payloadBytes, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: {
+              domainHostname: recipientDomain,
+              reason: reason.slice(0, 200),
+            },
+          })
+          .catch(() => {
+            rawR2Key = "";
+          });
+      }
+      await idpOpsRepo
+        .addDmarcQuarantine({
+          id: dmqId,
+          domainHostname: recipientDomain,
+          rawR2Key,
+          reason,
+        })
+        .catch(() => {});
+    };
+
+    const recipientLooksDmarc =
+      recipientLocalPart.toLowerCase().startsWith("dmarc") ||
+      recipientLocalPart.toLowerCase() === "rua";
+    for (const att of parsed.attachments) {
+      const lowerName = att.filename.trim().toLowerCase();
+      const lowerMime = (att.contentType.split(";")[0] ?? "").trim().toLowerCase();
+      const candidateExt =
+        lowerName.endsWith(".xml") ||
+        lowerName.endsWith(".xml.gz") ||
+        lowerName.endsWith(".gz") ||
+        lowerName.endsWith(".zip") ||
+        lowerMime === "application/xml" ||
+        lowerMime === "text/xml" ||
+        lowerMime === "application/gzip" ||
+        lowerMime === "application/x-gzip" ||
+        lowerMime === "application/zip" ||
+        lowerMime === "application/x-zip-compressed";
+      if (!candidateExt) continue;
+
+      const filenameLooksDmarc =
+        lowerName.includes("dmarc") || /^[^!]+![^!]+!\d+!\d+/.test(lowerName);
+
+      try {
+        const xmlText = await extractDmarcXmlFromAttachment(
+          att.filename,
+          att.contentType,
+          att.content,
+        );
+        if (!xmlText) {
+          if (recipientLooksDmarc || filenameLooksDmarc) {
+            await persistDmarcQuarantineWithR2(
+              `Could not extract DMARC XML from attachment "${att.filename}"`,
+              att.content.byteLength > 0 ? att.content : rawBytes,
+            );
+          }
+          continue;
+        }
+        const looksLikeFeedback = /<feedback[\s>]/i.test(xmlText);
+        if (!looksLikeFeedback && !recipientLooksDmarc && !filenameLooksDmarc) {
+          continue;
+        }
+
+        const report = parseDmarcAggregateXml(xmlText);
+        const existingReport = await db
+          .prepare("SELECT id FROM dmarc_reports WHERE org_name = ? AND report_id = ?")
+          .bind(report.orgName, report.reportId)
+          .first<{ id: string }>();
+        if (!existingReport) {
+          const beginIso = new Date(report.dateRangeBegin * 1000).toISOString();
+          const endIso = new Date(report.dateRangeEnd * 1000).toISOString();
+          await db
+            .prepare(
+              `INSERT OR IGNORE INTO dmarc_reports (
+                id, domain_hostname, org_name, report_id, date_range_begin, date_range_end,
+                total_messages, passed_spf, passed_dkim, summary_json, received_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              createId("dmr"),
+              report.domain,
+              report.orgName,
+              report.reportId,
+              beginIso,
+              endIso,
+              report.summary.totalMessages,
+              report.summary.spfPassMessages,
+              report.summary.dkimPassMessages,
+              JSON.stringify(report),
+              nowIso(),
+            )
+            .run();
+        }
+      } catch (err) {
+        if (recipientLooksDmarc || filenameLooksDmarc) {
+          await persistDmarcQuarantineWithR2(
+            err instanceof Error
+              ? err.message.slice(0, 400)
+              : "Malformed DMARC aggregate report attachment",
+            att.content.byteLength > 0 ? att.content : rawBytes,
+          );
+        }
+      }
+    }
+
+    const [workspaceSettings, kekRing, senderHash, domainHash] = await Promise.all([
+      idpOpsRepo.getWorkspaceSettings().catch(() => null),
+      resolveDeploymentKekRing(runtimeEnv),
+      fromAddress ? sha256Hex(fromAddress) : Promise.resolve(""),
+      fromDomain ? sha256Hex(fromDomain) : Promise.resolve(""),
+    ]);
+
+    const msgTokens = tokenizeForBayes(subject, textBody, fromDomain);
+
+    const loadBoundedBayesForMailbox = async (
+      mailboxId: string,
+    ): Promise<NaiveBayesModel | null> => {
+      if (msgTokens.length === 0) return null;
+      const [rawBayes, totalsRow] = await Promise.all([
+        mailRepo.loadMailboxBayesModelForTokens(mailboxId, msgTokens),
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(spam_count), 0) AS total_spam,
+                    COALESCE(SUM(ham_count), 0) AS total_ham,
+                    COALESCE(MAX(spam_count), 0) AS max_spam,
+                    COALESCE(MAX(ham_count), 0) AS max_ham
+             FROM spam_bayes_tokens
+             WHERE mailbox_id = ?`,
+          )
+          .bind(mailboxId)
+          .first<{
+            total_spam: number;
+            total_ham: number;
+            max_spam: number;
+            max_ham: number;
+          }>(),
+      ]);
+
+      let totalSpamTokens = totalsRow?.total_spam ?? 0;
+      let totalHamTokens = totalsRow?.total_ham ?? 0;
+      let maxSpamToken = totalsRow?.max_spam ?? 0;
+      let maxHamToken = totalsRow?.max_ham ?? 0;
+      if (totalSpamTokens === 0 && totalHamTokens === 0) {
+        for (const counts of Object.values(rawBayes.tokens)) {
+          totalSpamTokens += counts.spam;
+          totalHamTokens += counts.ham;
+          if (counts.spam > maxSpamToken) maxSpamToken = counts.spam;
+          if (counts.ham > maxHamToken) maxHamToken = counts.ham;
+        }
+      }
+
+      return maxSpamToken >= 1 && maxHamToken >= 1
+        ? {
+            spamDocs: maxSpamToken,
+            hamDocs: maxHamToken,
+            totalSpamTokens,
+            totalHamTokens,
+            tokens: rawBayes.tokens,
+          }
+        : null;
+    };
+
+    /**
+     * Fail-closed deterministic inbound WORM journaling keyed by `inbound/<mailboxId>/<messageId>`.
+     * Throws on any failure when `wormJournalingEnabled` is true so Cloudflare Email Routing retries safely.
+     */
+    const ensureInboundWormJournaled = async (
+      mailbox: InboundMailboxTarget,
+      targetMessageId: string,
+      resolvedDekB64: string | null,
+    ): Promise<void> => {
+      if (!workspaceSettings?.wormJournalingEnabled) return;
+      if (!runtimeEnv.ARCHIVE_BUCKET || !kekRing.primary) {
+        throw new Error("WORM journaling is enabled but ARCHIVE_BUCKET or KEK is unconfigured");
+      }
+
+      const wormKey = `inbound/${mailbox.id}/${targetMessageId}`;
+      const alreadyJournaled = await idpOpsRepo.hasWormJournalEntryByR2Key(wormKey);
+      if (alreadyJournaled) {
+        return;
+      }
+
+      const wormStores = createTowerObjectStores({
+        MAIL_BUCKET: runtimeEnv.MAIL_BUCKET ?? runtimeEnv.ARCHIVE_BUCKET,
+        ARCHIVE_BUCKET: runtimeEnv.ARCHIVE_BUCKET,
+        BACKUP_BUCKET: runtimeEnv.BACKUP_BUCKET ?? runtimeEnv.ARCHIVE_BUCKET,
+      });
+      const wormKeyMaterial =
+        resolvedDekB64 ??
+        (mailbox.wrappedDekJson && mailbox.wrappedDekJson.trim() !== "{}"
+          ? await getOrClaimMailboxDek(mailRepo, mailbox, kekRing)
+          : kekRing.primary);
+
+      try {
+        await wormStores.archive.putEncryptedObject(
+          mailbox.id,
+          wormKeyMaterial,
+          "compliance_archive",
+          rawBytes,
+          "message/rfc822",
+          {
+            key: wormKey,
+            customMetadata: {
+              direction: "inbound",
+              messageId: targetMessageId,
+              contentSha256: rawSha256,
+            },
+          },
+        );
+      } catch (wormErr) {
+        if (!(wormErr instanceof WormOverwriteForbiddenError)) {
+          throw wormErr;
+        }
+      }
+
+      await idpOpsRepo.appendWormJournalEntry({
+        direction: "inbound",
+        mailboxId: mailbox.id,
+        messageId: targetMessageId,
+        r2Key: wormKey,
+        contentSha256: rawSha256,
+        sizeBytes: rawBytes.byteLength,
+      });
+    };
+
     const parentRefIds = [
       ...(parsed.inReplyTo ? [parsed.inReplyTo.trim()] : []),
       ...parsed.references.map((ref) => ref.trim()),
@@ -2528,189 +5187,664 @@ export default {
       .filter(Boolean)
       .slice(0, 10);
     const rfcLookupIds = [...(rfcMessageId ? [rfcMessageId] : []), ...parentRefIds];
-    const matchedByRfc =
-      rfcLookupIds.length > 0
-        ? await mailRepo.findThreadStubsByRfcMessageIds(mailbox.id, rfcLookupIds)
-        : [];
 
-    const duplicateByRfc = rfcMessageId
-      ? matchedByRfc.find((row) => row.rfcMessageId === rfcMessageId)
-      : undefined;
+    let quotaRejectedCount = 0;
 
-    // Retry-safe idempotency check: skip duplicate R2 write & D1 insert if already persisted.
-    const existingRow =
-      duplicateByRfc !== undefined
-        ? { id: duplicateByRfc.id, body_r2_key: duplicateByRfc.bodyR2Key }
-        : await runtimeEnv.TOWER_DB.prepare(
-            "SELECT id, body_r2_key FROM mail_messages WHERE id = ? LIMIT 1",
-          )
-            .bind(messageId)
-            .first<{ id: string; body_r2_key: string | null }>();
-
-    if (existingRow) {
-      console.info(
-        JSON.stringify({
-          event: "email.inbound.duplicate_skipped",
-          mailboxId: mailbox.id,
-          messageId: existingRow.id,
-          rfcMessageId,
-          rawR2Key: existingRow.body_r2_key,
-        }),
-      );
-      return;
-    }
-
-    const kekB64 = await resolveDeploymentKek(runtimeEnv);
-
-    let storedRaw: PutEncryptedObjectResult | null = null;
-    if (runtimeEnv.MAIL_BUCKET) {
-      if (!kekB64) {
-        message.setReject("451 4.3.0 Mail encryption key not configured");
-        return;
-      }
-      let dekB64: string;
+    for (const mailbox of targetMailboxes) {
+      // 2b. Execute verified mailbox_forwarding rules (honoring loop headers & keep_copy).
       try {
-        dekB64 = await getOrClaimMailboxDek(mailRepo, mailbox, kekB64);
-      } catch (err) {
+        const fwdRow = await db
+          .prepare(
+            `SELECT id, forward_to_email, keep_copy
+             FROM mailbox_forwarding
+             WHERE mailbox_id = ? AND verified = 1
+               AND (expires_at IS NULL OR expires_at > ?)
+             LIMIT 1`,
+          )
+          .bind(mailbox.id, nowIso())
+          .first<{ id: string; forward_to_email: string; keep_copy: number }>();
+        if (fwdRow?.forward_to_email && !inboundHasLoopHeader) {
+          const forwarded = await enqueueForwardCopy(
+            fwdRow.forward_to_email.trim(),
+            "email.inbound.mailbox_forward",
+          );
+          if (forwarded && fwdRow.keep_copy === 0) {
+            continue;
+          }
+        }
+      } catch (fwdErr) {
         console.error(
           JSON.stringify({
-            event: "email.inbound.dek_error",
+            event: "email.inbound.mailbox_forwarding_error",
             mailboxId: mailbox.id,
-            error: err instanceof Error ? err.message.slice(0, 200) : "DEK resolution failed",
+            error: fwdErr instanceof Error ? fwdErr.message.slice(0, 200) : "Forward lookup failed",
           }),
         );
-        message.setReject("451 4.3.0 Unable to decrypt mailbox storage key");
-        return;
       }
 
-      const stores = createTowerObjectStores({
-        MAIL_BUCKET: runtimeEnv.MAIL_BUCKET,
-        ARCHIVE_BUCKET: runtimeEnv.ARCHIVE_BUCKET ?? runtimeEnv.MAIL_BUCKET,
-        BACKUP_BUCKET: runtimeEnv.BACKUP_BUCKET ?? runtimeEnv.MAIL_BUCKET,
+      // 3. Enforce mailbox storage quota.
+      if (mailbox.storageQuotaBytes > 0 && mailbox.storageUsedBytes >= mailbox.storageQuotaBytes) {
+        quotaRejectedCount += 1;
+        if (targetMailboxes.length === 1) {
+          message.setReject("552 5.2.2 Mailbox storage quota exceeded");
+          return;
+        }
+        console.warn(
+          JSON.stringify({
+            event: "email.inbound.quota_exceeded_skipped",
+            mailboxId: mailbox.id,
+            storageUsedBytes: mailbox.storageUsedBytes,
+            storageQuotaBytes: mailbox.storageQuotaBytes,
+          }),
+        );
+        continue;
+      }
+
+      const dedupDigest = await sha256Hex(`${mailbox.id}:${dedupSeed}`);
+      const messageId = `msg_in_${dedupDigest.slice(0, 24)}`;
+      const deterministicRawKey = `obj/raw_${dedupDigest.slice(0, 32)}`;
+
+      // NEW-COST-02: Single batched indexed lookup on idx_mail_messages_mailbox_rfc_id for
+      // both inbound RFC Message-ID deduplication and parent thread resolution.
+      const matchedByRfc =
+        rfcLookupIds.length > 0
+          ? await mailRepo.findThreadStubsByRfcMessageIds(mailbox.id, rfcLookupIds)
+          : [];
+
+      const duplicateByRfc = rfcMessageId
+        ? matchedByRfc.find((row) => row.rfcMessageId === rfcMessageId)
+        : undefined;
+
+      const existingRow =
+        duplicateByRfc !== undefined
+          ? { id: duplicateByRfc.id, body_r2_key: duplicateByRfc.bodyR2Key }
+          : await db
+              .prepare("SELECT id, body_r2_key FROM mail_messages WHERE id = ? LIMIT 1")
+              .bind(messageId)
+              .first<{ id: string; body_r2_key: string | null }>();
+
+      if (existingRow) {
+        // Ensure WORM journaling completed even on deduplicated Email Routing retries (fail-closed).
+        await ensureInboundWormJournaled(mailbox, existingRow.id, null);
+        console.info(
+          JSON.stringify({
+            event: "email.inbound.duplicate_skipped",
+            mailboxId: mailbox.id,
+            messageId: existingRow.id,
+            rfcMessageId,
+            rawR2Key: existingRow.body_r2_key,
+          }),
+        );
+        continue;
+      }
+
+      // 5. Load bounded mailbox Bayes model for matched tokens, sender/domain reputation, and personal blocklist.
+      const [bayesModel, senderRepScore, domainRepScore, isBlockedSender, enabledMailboxRules] =
+        await Promise.all([
+          loadBoundedBayesForMailbox(mailbox.id),
+          senderHash
+            ? mailRepo.getSenderReputationScore(mailbox.id, [senderHash])
+            : Promise.resolve(0),
+          domainHash
+            ? mailRepo.getSenderReputationScore(mailbox.id, [domainHash])
+            : Promise.resolve(0),
+          fromAddress
+            ? mailRepo.isSenderBlocked(mailbox.ownerUserId, fromAddress)
+            : Promise.resolve(false),
+          mailRepo.listEnabledMailboxRules(mailbox.id),
+        ]);
+
+      const spam = scoreSpam({
+        fromAddress,
+        replyToAddress: parsed.replyTo[0]?.address ?? null,
+        subject,
+        text: textBody,
+        html: sanitized?.html ?? null,
+        attachmentFilenames,
+        auth,
+        isBlockedSender,
+        ...(senderRepScore !== 0 || domainRepScore !== 0
+          ? {
+              reputation: {
+                ...(senderRepScore !== 0 ? { senderScore: senderRepScore } : {}),
+                ...(domainRepScore !== 0 ? { domainScore: domainRepScore } : {}),
+              },
+            }
+          : {}),
+        bayesModel,
       });
-      storedRaw = await stores.mail.putEncryptedObject(
-        mailbox.id,
-        dekB64,
-        "raw_mime",
-        rawBytes,
-        "message/rfc822",
-        {
-          key: deterministicRawKey,
-          customMetadata: {
-            spamVerdict: spam.verdict,
-            ...(rfcMessageId ? { messageId: rfcMessageId.slice(0, 256) } : {}),
+
+      const mailboxPrefs = parseMailboxPreferences(mailbox.mailboxPreferencesJson);
+      const spamReasons = spam.signals.map(
+        (sig) => `${sig.code}: ${sig.detail} (${sig.points >= 0 ? "+" : ""}${sig.points})`,
+      );
+
+      // 6. Evaluate enabled mail_rules (moving to folder, spam, or trash & recording hit count).
+      let status: "received" | "spam" | "trashed" =
+        isBlockedSender ||
+        (spam.verdict === "spam" && mailboxPrefs.spamFilterEnabled && mailboxPrefs.autoMoveHighSpam)
+          ? "spam"
+          : "received";
+      let folderId: string | null = null;
+
+      if (enabledMailboxRules.length > 0 && !isBlockedSender) {
+        const coreMailboxRules: MailboxRule[] = [];
+        for (const r of enabledMailboxRules) {
+          if (r.action !== "folder" && r.action !== "spam" && r.action !== "trash") {
+            continue;
+          }
+          const field: MailboxRule["field"] =
+            r.matchField === "email" ||
+            r.matchField === "sender" ||
+            r.matchField === "recipient" ||
+            r.matchField === "title" ||
+            r.matchField === "content"
+              ? r.matchField
+              : "sender";
+          coreMailboxRules.push({
+            id: r.id,
+            enabled: r.enabled,
+            priority: r.priority,
+            field,
+            operator: normalizeRuleOperator(r.matchOperator),
+            pattern: r.matchValue,
+            action: r.action,
+            ...(r.actionTarget ? { folderId: r.actionTarget } : {}),
+          });
+        }
+
+        const matchedRule = evaluateMailboxRules(coreMailboxRules, {
+          sender: fromAddress,
+          recipients: [...toList, ...ccList],
+          subject,
+          content: textBody,
+        });
+        if (matchedRule) {
+          await mailRepo.updateMailRuleHit(matchedRule.id).catch(() => {});
+          if (matchedRule.action === "spam") {
+            status = "spam";
+          } else if (matchedRule.action === "trash") {
+            status = "trashed";
+          } else if (matchedRule.action === "folder" && matchedRule.folderId) {
+            folderId = matchedRule.folderId;
+            if (status !== "spam") {
+              status = "received";
+            }
+          }
+        }
+      }
+
+      // Encrypt raw MIME & attachments into MAIL_BUCKET.
+      let dekB64: string | null = null;
+      let storedRaw: PutEncryptedObjectResult | null = null;
+      const encryptedAttachments: Array<{
+        filename: string;
+        mimeType: string;
+        sizeBytes: number;
+        contentId: string | null;
+        isInline: boolean;
+        r2Key: string;
+        sha256: string;
+      }> = [];
+
+      if (runtimeEnv.MAIL_BUCKET) {
+        if (kekRing.keys.length === 0) {
+          message.setReject("451 4.3.0 Mail encryption key not configured");
+          return;
+        }
+        try {
+          dekB64 = await getOrClaimMailboxDek(mailRepo, mailbox, kekRing);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "email.inbound.dek_error",
+              mailboxId: mailbox.id,
+              error: err instanceof Error ? err.message.slice(0, 200) : "DEK resolution failed",
+            }),
+          );
+          message.setReject("451 4.3.0 Unable to decrypt mailbox storage key");
+          return;
+        }
+
+        const stores = createTowerObjectStores({
+          MAIL_BUCKET: runtimeEnv.MAIL_BUCKET,
+          ARCHIVE_BUCKET: runtimeEnv.ARCHIVE_BUCKET ?? runtimeEnv.MAIL_BUCKET,
+          BACKUP_BUCKET: runtimeEnv.BACKUP_BUCKET ?? runtimeEnv.MAIL_BUCKET,
+        });
+        storedRaw = await stores.mail.putEncryptedObject(
+          mailbox.id,
+          dekB64,
+          "raw_mime",
+          rawBytes,
+          "message/rfc822",
+          {
+            key: deterministicRawKey,
+            customMetadata: {
+              spamVerdict: spam.verdict,
+              ...(rfcMessageId ? { messageId: rfcMessageId.slice(0, 256) } : {}),
+            },
           },
-        },
+        );
+
+        // 4. Extract & encrypt every parsed attachment into MAIL_BUCKET.
+        for (const att of parsed.attachments) {
+          const storedAtt = await stores.mail.putEncryptedObject(
+            mailbox.id,
+            dekB64,
+            "attachment",
+            att.content,
+            att.contentType || "application/octet-stream",
+            {
+              customMetadata: {
+                filename: att.filename.slice(0, 200),
+                messageId,
+              },
+            },
+          );
+          encryptedAttachments.push({
+            filename: att.filename,
+            mimeType: att.contentType || "application/octet-stream",
+            sizeBytes: att.sizeBytes,
+            contentId: att.contentId,
+            isInline: att.disposition === "inline",
+            r2Key: storedAtt.key,
+            sha256: storedAtt.sha256,
+          });
+        }
+      }
+
+      // Resolve thread from batched RFC parent lookup results (In-Reply-To prioritized over References).
+      const rfcToThread = new Map<string, string>();
+      for (const candidate of matchedByRfc) {
+        if (candidate.rfcMessageId && !rfcToThread.has(candidate.rfcMessageId)) {
+          rfcToThread.set(candidate.rfcMessageId, candidate.threadId);
+        }
+      }
+      let threadId: string | undefined;
+      for (const refId of parentRefIds) {
+        const parentThreadId = rfcToThread.get(refId);
+        if (parentThreadId) {
+          threadId = parentThreadId;
+          break;
+        }
+      }
+
+      try {
+        const insertedMsg = await mailRepo.insertMessage({
+          id: messageId,
+          mailboxId: mailbox.id,
+          threadId: threadId ?? createId("thr"),
+          rfcMessageId,
+          inReplyTo: parsed.inReplyTo ?? null,
+          references: parsed.references,
+          direction: "inbound",
+          status,
+          folderId,
+          fromName,
+          fromAddress,
+          to: toList,
+          cc: ccList,
+          replyTo: parsed.replyTo[0]?.address ?? null,
+          subject,
+          textBody,
+          htmlBody: sanitized?.html ?? null,
+          hasRemoteImages: sanitized?.hasRemoteImages ?? false,
+          read: false,
+          spamScore: spam.score,
+          spamVerdict: spam.verdict,
+          spamReasons,
+          listUnsubscribe,
+          bodyR2Key: storedRaw?.key ?? null,
+          authSpf: normalizeAuthStatus(auth.spf),
+          authDkim: normalizeAuthStatus(auth.dkim),
+          authDmarc: normalizeAuthStatus(auth.dmarc),
+        });
+
+        const allocatedImapUid = insertedMsg.imapUid ?? (await allocateNextImapUid(db, mailbox.id));
+        await db
+          .prepare(
+            "UPDATE mail_messages SET body_r2_key = COALESCE(?, body_r2_key), size_bytes = ?, imap_uid = COALESCE(imap_uid, ?), updated_at = ? WHERE id = ?",
+          )
+          .bind(storedRaw?.key ?? null, rawBytes.byteLength, allocatedImapUid, nowIso(), messageId)
+          .run();
+
+        // Persist encrypted attachment metadata rows.
+        for (const att of encryptedAttachments) {
+          await mailRepo.insertInboundAttachment({
+            messageId,
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            contentId: att.contentId,
+            isInline: att.isInline,
+            r2Key: att.r2Key,
+            sha256: att.sha256,
+          });
+        }
+
+        // 3 (cont). Increment mailbox storage_used_bytes.
+        const addedBytes = rawBytes.byteLength + totalAttachmentBytes;
+        if (addedBytes > 0) {
+          await db
+            .prepare(
+              "UPDATE mailboxes SET storage_used_bytes = storage_used_bytes + ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(addedBytes, nowIso(), mailbox.id)
+            .run();
+        }
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : "";
+        if (errText.includes("UNIQUE")) {
+          // Concurrent retry already persisted this exact deterministic message ID.
+          continue;
+        }
+        throw err;
+      }
+
+      // 7. Auto-collect correspondents into personal_contacts (skip spam/blocked, capped to prevent D1 write amplification).
+      if (status !== "spam" && !isBlockedSender) {
+        const correspondents: Array<{ email: string; displayName?: string }> = [];
+        if (fromAddress.includes("@")) {
+          correspondents.push({ email: fromAddress, displayName: fromName });
+        }
+        for (const addr of [...parsed.to, ...parsed.cc]) {
+          if (correspondents.length >= MAX_AUTO_COLLECT_CORRESPONDENTS) break;
+          if (addr.address.includes("@")) {
+            correspondents.push({ email: addr.address, displayName: addr.name });
+          }
+        }
+        if (correspondents.length > 0) {
+          await mailRepo
+            .collectCorrespondentsFromMessage(mailbox.ownerUserId, correspondents)
+            .catch(() => {});
+        }
+      }
+
+      // 9. Rate-limited Out-Of-Office (OOO) auto-reply (honoring oooStartDate / oooEndDate window).
+      const mailboxAddress = `${mailbox.localPart}@${mailbox.domainHostname}`.toLowerCase();
+      if (
+        mailbox.oooEnabled &&
+        isWithinOooDateWindow(mailboxPrefs, Date.now()) &&
+        status !== "spam" &&
+        !isBlockedSender &&
+        fromAddress.includes("@") &&
+        fromAddress !== mailboxAddress &&
+        !isAutomatedOrBulkInbound(fromAddress, parsed.headers) &&
+        runtimeEnv.OUTBOUND_MAIL_QUEUE
+      ) {
+        try {
+          const allowedOoo = await mailRepo.canSendOooReply(mailbox.id, fromAddress);
+          if (allowedOoo) {
+            const resolvedTransport = await resolveTransportSpecFromDb(db, runtimeEnv, [
+              domainRecord?.defaultTransportId,
+            ]);
+            if (resolvedTransport.ok) {
+              const oooSubject =
+                mailbox.oooSubject.trim() || `Out of Office: ${subject.slice(0, 120)}`;
+              const oooText =
+                mailbox.oooBody.trim() ||
+                "Thank you for your email. I am currently out of the office and will respond when I return.";
+              const composedOoo = composeMimeMessage({
+                from: { name: mailbox.displayName || mailbox.localPart, address: mailboxAddress },
+                to: [fromAddress],
+                subject: oooSubject,
+                text: oooText,
+                ...(rfcMessageId ? { inReplyTo: rfcMessageId } : {}),
+                extraHeaders: {
+                  "Auto-Submitted": "auto-replied",
+                  "X-Auto-Response-Suppress": "All",
+                },
+              });
+              await runtimeEnv.OUTBOUND_MAIL_QUEUE.send({
+                type: "outbound_mail",
+                payload: {
+                  from: mailboxAddress,
+                  to: [fromAddress],
+                  subject: oooSubject,
+                  text: oooText,
+                  rawMime: composedOoo.raw,
+                },
+                transport: resolvedTransport.spec,
+              });
+              await mailRepo.recordOooReply(mailbox.id, fromAddress);
+            }
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "email.inbound.ooo_reply_error",
+              mailboxId: mailbox.id,
+              error: err instanceof Error ? err.message.slice(0, 200) : "OOO reply failed",
+            }),
+          );
+        }
+      }
+
+      // 10. WORM Journaling into ARCHIVE_BUCKET + worm_journal_entries when enabled.
+      // Fail-closed: if WORM journaling is enabled and fails, throw so Cloudflare Email Routing retries safely.
+      await ensureInboundWormJournaled(mailbox, messageId, dekB64);
+
+      // 11a. Enqueue WEB_PUSH_QUEUE notifications for mailbox owner's push subscriptions.
+      if (runtimeEnv.WEB_PUSH_QUEUE && status !== "spam") {
+        try {
+          const [pushSubs, unreadRow] = await Promise.all([
+            idpOpsRepo.listPushSubscriptions(mailbox.ownerUserId),
+            db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM mail_messages WHERE mailbox_id = ? AND read = 0 AND status = 'received'",
+              )
+              .bind(mailbox.id)
+              .first<{ cnt: number }>(),
+          ]);
+          const badgeCount = Math.max(1, Number(unreadRow?.cnt ?? 1));
+          for (const sub of pushSubs) {
+            await runtimeEnv.WEB_PUSH_QUEUE.send({
+              type: "web_push",
+              subscription: {
+                endpoint: sub.endpoint,
+                keys: {
+                  p256dh: sub.p256dh,
+                  auth: sub.auth,
+                },
+              },
+              payload: {
+                title: fromName || fromAddress || "New email",
+                body: subject,
+                url: "/#mail",
+                tag: `mail:${messageId}`,
+                badgeCount,
+              },
+            });
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "email.inbound.web_push_enqueue_error",
+              mailboxId: mailbox.id,
+              messageId,
+              error: err instanceof Error ? err.message.slice(0, 200) : "Web push enqueue failed",
+            }),
+          );
+        }
+      }
+
+      // 11b. Enqueue WEBHOOK_QUEUE (message.inbound) for matching enabled webhook subscriptions,
+      // enforcing live mailbox read access & admin-only workspace-wide body restrictions at delivery time.
+      if (runtimeEnv.WEBHOOK_QUEUE && kekRing.keys.length > 0) {
+        try {
+          const hooks = await idpOpsRepo.listEnabledWebhooksForEvent("message.inbound", mailbox.id);
+          for (const hook of hooks) {
+            if (!isSafeWebhookUrl(hook.url)) continue;
+
+            const ownerRow = await db
+              .prepare("SELECT id, role, disabled FROM users WHERE id = ? LIMIT 1")
+              .bind(hook.ownerUserId)
+              .first<{ id: string; role: string; disabled: number }>();
+            if (!ownerRow || ownerRow.disabled === 1) continue;
+
+            let canIncludeBody = false;
+            if (hook.mailboxId === null) {
+              // Workspace-wide subscriptions are strictly admin/owner-only and NEVER include bodies.
+              if (
+                ownerRow.role !== "super_admin" &&
+                ownerRow.role !== "admin" &&
+                ownerRow.role !== "owner"
+              ) {
+                continue;
+              }
+              canIncludeBody = false;
+            } else {
+              if (hook.mailboxId !== mailbox.id) continue;
+              const ownerHasReadAccess = await userHasInboundMailboxReadAccess(
+                db,
+                hook.ownerUserId,
+                mailbox,
+              );
+              if (!ownerHasReadAccess) continue;
+              canIncludeBody = hook.includeBody === true;
+            }
+
+            const secretRow = await db
+              .prepare(
+                "SELECT secret_envelope_json FROM webhook_subscriptions WHERE id = ? LIMIT 1",
+              )
+              .bind(hook.id)
+              .first<{ secret_envelope_json: string }>();
+            if (!secretRow?.secret_envelope_json) continue;
+            const signingSecret = await unwrapSealedSecretText(
+              secretRow.secret_envelope_json,
+              kekRing,
+              [`webhook:${hook.ownerUserId}`, `webhook:${hook.id}`, ""],
+            );
+            if (!signingSecret) continue;
+
+            const webhookPayload: Record<string, unknown> = {
+              event: "message.inbound",
+              mailboxId: mailbox.id,
+              messageId,
+              rfcMessageId,
+              from: fromAddress,
+              fromName,
+              to: toList,
+              cc: ccList,
+              subject,
+              spamScore: spam.score,
+              spamVerdict: spam.verdict,
+              receivedAt: nowIso(),
+              ...(canIncludeBody ? { textBody, htmlBody: sanitized?.html ?? null } : {}),
+            };
+            const delivery = await idpOpsRepo.createWebhookDelivery({
+              subscriptionId: hook.id,
+              eventType: "message.inbound",
+              payloadJson: JSON.stringify(webhookPayload),
+              status: "pending",
+              attempts: 0,
+            });
+            await runtimeEnv.WEBHOOK_QUEUE.send({
+              type: "outbound_webhook",
+              url: hook.url,
+              event: "message.inbound",
+              deliveryId: delivery.id,
+              payload: webhookPayload,
+              secret: signingSecret,
+            });
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "email.inbound.webhook_enqueue_error",
+              mailboxId: mailbox.id,
+              messageId,
+              error: err instanceof Error ? err.message.slice(0, 200) : "Webhook enqueue failed",
+            }),
+          );
+        }
+      }
+
+      // 12. Bump JMAP email state counter.
+      await mailRepo.bumpJmapState(mailbox.id, "email").catch(() => {});
+
+      // Best-effort realtime notification to connected tabs for the mailbox owner.
+      if (runtimeEnv.USER_REALTIME_HUB) {
+        try {
+          const stub = runtimeEnv.USER_REALTIME_HUB.get(
+            runtimeEnv.USER_REALTIME_HUB.idFromName(mailbox.ownerUserId),
+          );
+          await stub.fetch("https://user-hub.internal/broadcast", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              type: "mail.received",
+              mailboxId: mailbox.id,
+              messageId,
+            }),
+          });
+        } catch {
+          // Non-fatal: message is already durably persisted in D1/R2.
+        }
+      }
+
+      console.info(
+        JSON.stringify({
+          event: "email.inbound.persisted",
+          mailboxId: mailbox.id,
+          messageId,
+          rfcMessageId,
+          status,
+          folderId,
+          verdict: spam.verdict,
+          score: spam.score,
+          attachments: parsed.attachments.length,
+          strippedTrackingPixels: sanitized?.strippedTrackingPixels ?? 0,
+          encryptedRawKey: storedRaw?.key ?? null,
+          encryptedRawSha256: storedRaw?.sha256 ?? null,
+        }),
       );
     }
 
-    // Resolve thread from batched RFC parent lookup results (In-Reply-To prioritized over References).
-    const rfcToThread = new Map<string, string>();
-    for (const candidate of matchedByRfc) {
-      if (candidate.rfcMessageId && !rfcToThread.has(candidate.rfcMessageId)) {
-        rfcToThread.set(candidate.rfcMessageId, candidate.threadId);
-      }
+    if (targetMailboxes.length > 0 && quotaRejectedCount === targetMailboxes.length) {
+      message.setReject("552 5.2.2 Mailbox storage quota exceeded");
     }
-    let threadId: string | undefined;
-    for (const refId of parentRefIds) {
-      const parentThreadId = rfcToThread.get(refId);
-      if (parentThreadId) {
-        threadId = parentThreadId;
-        break;
-      }
-    }
-
-    const fromAddress = (parsed.from?.address || message.from || "").trim().toLowerCase();
-    const fromName = (parsed.from?.name || fromAddress.split("@")[0] || "Unknown Sender").trim();
-    const toList =
-      parsed.to.length > 0 ? parsed.to.map((addr) => addr.address) : [message.to.trim()];
-    const ccList = parsed.cc.map((addr) => addr.address);
-    const subject = parsed.subject || "(No subject)";
-    const textBody = parsed.text || "";
-    const status = spam.verdict === "spam" ? "spam" : "received";
-
-    try {
-      await mailRepo.insertMessage({
-        id: messageId,
-        mailboxId: mailbox.id,
-        threadId: threadId ?? createId("thr"),
-        rfcMessageId,
-        inReplyTo: parsed.inReplyTo ?? null,
-        references: parsed.references,
-        direction: "inbound",
-        status,
-        fromName,
-        fromAddress,
-        to: toList,
-        cc: ccList,
-        replyTo: parsed.replyTo[0]?.address ?? null,
-        subject,
-        textBody,
-        htmlBody: sanitized?.html ?? null,
-        hasRemoteImages: sanitized?.hasRemoteImages ?? false,
-        read: false,
-        spamScore: spam.score,
-        spamVerdict: spam.verdict,
-        authSpf: normalizeAuthStatus(auth.spf),
-        authDkim: normalizeAuthStatus(auth.dkim),
-        authDmarc: normalizeAuthStatus(auth.dmarc),
-      });
-
-      if (storedRaw) {
-        await runtimeEnv.TOWER_DB.prepare(
-          "UPDATE mail_messages SET body_r2_key = ?, size_bytes = ?, updated_at = ? WHERE id = ?",
-        )
-          .bind(storedRaw.key, rawBytes.byteLength, nowIso(), messageId)
-          .run();
-      }
-    } catch (err) {
-      const errText = err instanceof Error ? err.message : "";
-      if (errText.includes("UNIQUE")) {
-        // Concurrent retry already persisted this exact deterministic message ID.
-        return;
-      }
-      throw err;
-    }
-
-    // Best-effort realtime notification to connected tabs for the mailbox owner.
-    if (runtimeEnv.USER_REALTIME_HUB) {
-      try {
-        const stub = runtimeEnv.USER_REALTIME_HUB.get(
-          runtimeEnv.USER_REALTIME_HUB.idFromName(mailbox.ownerUserId),
-        );
-        await stub.fetch("https://user-hub.internal/broadcast", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            type: "mail.received",
-            mailboxId: mailbox.id,
-            messageId,
-          }),
-        });
-      } catch {
-        // Non-fatal: message is already durably persisted in D1/R2.
-      }
-    }
-
-    console.info(
-      JSON.stringify({
-        event: "email.inbound.persisted",
-        mailboxId: mailbox.id,
-        messageId,
-        rfcMessageId,
-        verdict: spam.verdict,
-        score: spam.score,
-        attachments: parsed.attachments.length,
-        strippedTrackingPixels: sanitized?.strippedTrackingPixels ?? 0,
-        encryptedRawKey: storedRaw?.key ?? null,
-        encryptedRawSha256: storedRaw?.sha256 ?? null,
-      }),
-    );
   },
 
   async queue(batch: MessageBatch<unknown>, env: TowerEnvBindings): Promise<void> {
     const runtimeEnv = env as TowerRuntimeEnv;
     const batchErrors: unknown[] = [];
+
+    // Dead-letter queue consumers record exhausted messages into `dead_letter_jobs` for admin review/redrive.
+    if (batch.queue.endsWith("-dlq")) {
+      const idpOpsRepo = runtimeEnv.TOWER_DB ? new IdpOpsRepository(runtimeEnv.TOWER_DB) : null;
+      for (const msg of batch.messages) {
+        try {
+          if (idpOpsRepo) {
+            let payloadJson = "null";
+            try {
+              payloadJson = JSON.stringify(sanitizeDlqPayloadValue(msg.body ?? null));
+            } catch {
+              payloadJson = JSON.stringify({ unserializable: true });
+            }
+            await idpOpsRepo.recordDeadLetterJob({
+              queueName: batch.queue,
+              payloadJson,
+              errorMessage: `Dead-lettered from ${batch.queue} after max retries (attempts=${msg.attempts ?? 1})`,
+            });
+          }
+          msg.ack();
+        } catch (err) {
+          batchErrors.push(err);
+        }
+      }
+      if (batchErrors.length === 1) {
+        throw batchErrors[0];
+      }
+      if (batchErrors.length > 1) {
+        throw new AggregateError(
+          batchErrors,
+          `DLQ batch encountered ${batchErrors.length} durable processing errors`,
+        );
+      }
+      return;
+    }
 
     for (const msg of batch.messages) {
       try {
@@ -2720,7 +5854,7 @@ export default {
         }
 
         if (isOutboundWebhookQueueJob(msg.body)) {
-          await handleOutboundWebhookJob(msg, msg.body);
+          await handleOutboundWebhookJob(msg, msg.body, runtimeEnv);
           continue;
         }
 
@@ -2957,6 +6091,877 @@ export default {
           cutoffIso,
           recoveredStaleClaims,
           sweptJobs,
+        }),
+      );
+    }
+
+    const db = runtimeEnv.TOWER_DB;
+    const mailRepo = new MailRepository(db);
+    const idpOpsRepo = new IdpOpsRepository(db);
+
+    // 3. Wake expired snoozes.
+    try {
+      const wokenCount = await mailRepo.wakeExpiredSnoozes(cutoffIso);
+      if (wokenCount > 0) {
+        console.info(
+          JSON.stringify({
+            event: "scheduled.mail.snoozes_woken",
+            cron: controller.cron,
+            cutoffIso,
+            wokenCount,
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "scheduled.mail.wake_snoozes_error",
+          error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
+        }),
+      );
+    }
+
+    // 4. Run retention purge respecting active legal holds.
+    try {
+      const retentionResult = await idpOpsRepo.executeRetentionPurgeRespectingHolds(cutoffIso);
+      if (retentionResult.purgedCount > 0 || retentionResult.protectedByHoldCount > 0) {
+        console.info(
+          JSON.stringify({
+            event: "scheduled.compliance.retention_purge",
+            cron: controller.cron,
+            cutoffIso,
+            ...retentionResult,
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "scheduled.compliance.retention_purge_error",
+          error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
+        }),
+      );
+    }
+
+    // 5. Recount mailbox storage usage once daily at 02:00 UTC window (never every 15 minutes).
+    const nowDate = new Date(nowMs);
+    if (nowDate.getUTCHours() === 2 && nowDate.getUTCMinutes() < 15) {
+      try {
+        await mailRepo.recountAllMailboxStorageUsed();
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.mail.recount_storage_error",
+            error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
+          }),
+        );
+      }
+    }
+
+    // 5b. Drain up to 50 rows from durable r2_cleanup_outbox (ordinary MAIL_BUCKET / BACKUP_BUCKET objects ONLY;
+    // NEVER touch ARCHIVE_BUCKET / WORM compliance archives, and NEVER delete objects protected by active legal holds).
+    try {
+      const pendingOutbox = await idpOpsRepo.listR2CleanupOutbox(R2_CLEANUP_OUTBOX_DRAIN_LIMIT);
+      if (pendingOutbox.length > 0) {
+        const { results: activeHolds } = await db
+          .prepare("SELECT scope_type, scope_id FROM legal_holds WHERE status = 'active'")
+          .all<{ scope_type: string; scope_id: string | null }>();
+        const hasOrgHold = activeHolds.some((h) => h.scope_type === "org");
+        const heldMailboxIds = new Set(
+          activeHolds
+            .filter((h) => h.scope_type === "mailbox" && h.scope_id)
+            .map((h) => h.scope_id as string),
+        );
+        const heldUserIds = new Set(
+          activeHolds
+            .filter((h) => h.scope_type === "user" && h.scope_id)
+            .map((h) => h.scope_id as string),
+        );
+
+        const isR2KeyProtectedByLegalHold = async (
+          bucket: "mail" | "backup",
+          r2Key: string,
+        ): Promise<boolean> => {
+          if (bucket !== "mail") return false;
+          if (hasOrgHold) return true;
+          if (heldMailboxIds.size === 0 && heldUserIds.size === 0) return false;
+
+          const msgRef = await db
+            .prepare(
+              `SELECT m.mailbox_id, mb.owner_user_id
+               FROM mail_messages m
+               INNER JOIN mailboxes mb ON mb.id = m.mailbox_id
+               WHERE m.body_r2_key = ?
+               LIMIT 1`,
+            )
+            .bind(r2Key)
+            .first<{ mailbox_id: string; owner_user_id: string }>();
+          if (
+            msgRef &&
+            (heldMailboxIds.has(msgRef.mailbox_id) || heldUserIds.has(msgRef.owner_user_id))
+          ) {
+            return true;
+          }
+
+          const attRef = await db
+            .prepare(
+              `SELECT m.mailbox_id, mb.owner_user_id
+               FROM mail_attachments a
+               INNER JOIN mail_messages m ON m.id = a.message_id
+               INNER JOIN mailboxes mb ON mb.id = m.mailbox_id
+               WHERE a.r2_key = ?
+               LIMIT 1`,
+            )
+            .bind(r2Key)
+            .first<{ mailbox_id: string; owner_user_id: string }>();
+          if (
+            attRef &&
+            (heldMailboxIds.has(attRef.mailbox_id) || heldUserIds.has(attRef.owner_user_id))
+          ) {
+            return true;
+          }
+
+          return false;
+        };
+
+        const drainedIds: string[] = [];
+        for (const item of pendingOutbox) {
+          const targetBucket =
+            item.bucket === "mail"
+              ? runtimeEnv.MAIL_BUCKET
+              : item.bucket === "backup"
+                ? runtimeEnv.BACKUP_BUCKET
+                : undefined;
+          if (!targetBucket) continue;
+          if (await isR2KeyProtectedByLegalHold(item.bucket, item.r2Key)) {
+            continue;
+          }
+          try {
+            await targetBucket.delete(item.r2Key);
+            drainedIds.push(item.id);
+          } catch (delErr) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled.r2_cleanup_outbox.delete_error",
+                outboxId: item.id,
+                bucket: item.bucket,
+                error: delErr instanceof Error ? delErr.message.slice(0, 200) : "R2 delete failed",
+              }),
+            );
+          }
+        }
+        if (drainedIds.length > 0) {
+          await idpOpsRepo.deleteR2CleanupOutboxEntries(drainedIds);
+          console.info(
+            JSON.stringify({
+              event: "scheduled.r2_cleanup_outbox.drained",
+              drainedCount: drainedIds.length,
+            }),
+          );
+        }
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "scheduled.r2_cleanup_outbox.error",
+          error: err instanceof Error ? err.message.slice(0, 200) : "Outbox drain failed",
+        }),
+      );
+    }
+
+    const kekRing = await resolveDeploymentKekRing(runtimeEnv);
+    const kekB64 = kekRing.primary;
+
+    // 6. Check backup_schedules: if enabled and due for current UTC hour/cadence, atomically claim
+    // `last_run_at` BEFORE starting backup work (preventing retry storms within the same hour on failure)
+    // and prune oldest completed scheduled backups beyond `schedule.retentionCount`.
+    if (runtimeEnv.BACKUP_BUCKET && kekB64) {
+      try {
+        const schedule = await idpOpsRepo.getBackupSchedule();
+        const currentHourUtc = nowDate.getUTCHours();
+        const lastRunMs = schedule.lastRunAt ? Date.parse(schedule.lastRunAt) : 0;
+        const cadenceMs =
+          schedule.cadence === "monthly"
+            ? 27 * 86_400_000
+            : schedule.cadence === "weekly"
+              ? 6 * 86_400_000
+              : 23 * 3_600_000;
+        const hourMatches = currentHourUtc === schedule.hourUtc;
+        const intervalElapsed =
+          !Number.isFinite(lastRunMs) || lastRunMs === 0 || nowMs - lastRunMs >= cadenceMs;
+
+        if (schedule.enabled && hourMatches && intervalElapsed) {
+          // Atomically stamp last_run_at BEFORE starting any backup work.
+          const claimed = await idpOpsRepo.claimBackupScheduleRun(cutoffIso, schedule.lastRunAt);
+          if (claimed) {
+            const backupId = createId("bkp");
+            const createdAt = cutoffIso;
+            const aesKey = await importBackupAesKey(kekB64, ["encrypt"]);
+            const { results: tableRows } = await db
+              .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'mail_fts_%' ORDER BY name ASC",
+              )
+              .all<{ name: string }>();
+
+            const excludedTables: string[] = [];
+            const chunkSummaries: BackupChunkSummary[] = [];
+            const writtenChunkKeys: string[] = [];
+            let chunkIndex = 0;
+            let totalCiphertextBytes = 0;
+
+            try {
+              for (const { name } of tableRows) {
+                if (!SAFE_SQLITE_TABLE_NAME.test(name)) continue;
+                if (isExcludedBackupTable(name)) {
+                  excludedTables.push(name);
+                  continue;
+                }
+
+                const tablePageSize = name === "mail_messages" ? 50 : 250;
+                const { results: colInfo } = await db
+                  .prepare(`PRAGMA table_info("${name}")`)
+                  .all<{ name: string; pk: number }>();
+                const pkCols = colInfo.filter((col) => col.pk > 0).sort((a, b) => a.pk - b.pk);
+                const singlePkCol = pkCols.length === 1 ? (pkCols[0]?.name ?? null) : null;
+
+                let afterKey: string | number | null = null;
+                let afterRowId: number | null = null;
+                const wrapperBaseBytes = textEncoder.encode(
+                  JSON.stringify({ table: name, rows: [] }),
+                ).byteLength;
+                let pendingRows: Array<Record<string, unknown>> = [];
+                let pendingBytes = wrapperBaseBytes;
+                let emittedChunksForTable = 0;
+
+                const flushPendingChunk = async (): Promise<void> => {
+                  const rowsToSeal = pendingRows;
+                  pendingRows = [];
+                  pendingBytes = wrapperBaseBytes;
+
+                  const sealedChunk = await sealBackupChunk(
+                    chunkIndex,
+                    name,
+                    rowsToSeal,
+                    aesKey,
+                    backupId,
+                    "kek_v1",
+                  );
+                  const chunkKey = `backups/${backupId}/chunk-${String(chunkIndex).padStart(6, "0")}.json`;
+                  const chunkBytes = textEncoder.encode(JSON.stringify(sealedChunk));
+                  totalCiphertextBytes += chunkBytes.byteLength;
+
+                  await runtimeEnv.BACKUP_BUCKET?.put(chunkKey, chunkBytes, {
+                    httpMetadata: { contentType: "application/json" },
+                    customMetadata: {
+                      backupId,
+                      chunkIndex: String(chunkIndex),
+                      tableName: name,
+                      sha256: sealedChunk.sha256,
+                    },
+                  });
+                  writtenChunkKeys.push(chunkKey);
+                  chunkSummaries.push({
+                    chunkIndex: sealedChunk.chunkIndex,
+                    tableName: sealedChunk.tableName,
+                    rowCount: sealedChunk.rowCount,
+                    sha256: sealedChunk.sha256,
+                    ciphertextSha256: sealedChunk.ciphertextSha256,
+                    plaintextBytes: sealedChunk.plaintextBytes,
+                    aad: sealedChunk.aad,
+                  });
+                  chunkIndex += 1;
+                  emittedChunksForTable += 1;
+                };
+
+                for (;;) {
+                  let pageRows: Array<Record<string, unknown>>;
+                  if (singlePkCol) {
+                    pageRows = await idpOpsRepo.listTableRowsKeyset(
+                      name,
+                      singlePkCol,
+                      afterKey,
+                      tablePageSize,
+                    );
+                  } else {
+                    const currentAfterRowId: number | null = afterRowId;
+                    const queryResult: D1Result<Record<string, unknown>> =
+                      currentAfterRowId !== null
+                        ? await db
+                            .prepare(
+                              `SELECT rowid AS __tower_rowid, * FROM "${name}" WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+                            )
+                            .bind(currentAfterRowId, tablePageSize)
+                            .all<Record<string, unknown>>()
+                        : await db
+                            .prepare(
+                              `SELECT rowid AS __tower_rowid, * FROM "${name}" ORDER BY rowid ASC LIMIT ?`,
+                            )
+                            .bind(tablePageSize)
+                            .all<Record<string, unknown>>();
+                    const rawPage: Array<Record<string, unknown>> = queryResult.results;
+                    const lastRaw = rawPage[rawPage.length - 1];
+                    const nextRowId = lastRaw?.__tower_rowid;
+                    afterRowId = typeof nextRowId === "number" ? nextRowId : null;
+                    pageRows = rawPage.map(({ __tower_rowid: _ignored, ...rest }) => rest);
+                  }
+
+                  if (pageRows.length === 0) break;
+
+                  for (const row of pageRows) {
+                    const rowBytes = textEncoder.encode(JSON.stringify(row)).byteLength;
+                    const sepBytes = pendingRows.length > 0 ? 1 : 0;
+                    if (
+                      pendingRows.length > 0 &&
+                      (pendingRows.length >= tablePageSize ||
+                        pendingBytes + sepBytes + rowBytes > MAX_BACKUP_CHUNK_PLAINTEXT_BYTES)
+                    ) {
+                      await flushPendingChunk();
+                    }
+                    pendingRows.push(row);
+                    pendingBytes += (pendingRows.length > 1 ? 1 : 0) + rowBytes;
+                    if (
+                      pendingRows.length >= tablePageSize ||
+                      pendingBytes >= MAX_BACKUP_CHUNK_PLAINTEXT_BYTES
+                    ) {
+                      await flushPendingChunk();
+                    }
+                  }
+
+                  if (pageRows.length < tablePageSize) break;
+                  if (singlePkCol) {
+                    const lastRow = pageRows[pageRows.length - 1];
+                    const nextKey = lastRow?.[singlePkCol];
+                    if (
+                      (typeof nextKey !== "string" && typeof nextKey !== "number") ||
+                      nextKey === afterKey
+                    ) {
+                      break;
+                    }
+                    afterKey = nextKey;
+                  } else if (afterRowId === null) {
+                    break;
+                  }
+                }
+
+                if (pendingRows.length > 0 || emittedChunksForTable === 0) {
+                  await flushPendingChunk();
+                }
+              }
+
+              const unsignedManifest = await finalizeChunkedBackupManifest(
+                backupId,
+                chunkSummaries,
+                createdAt,
+                { kid: "kek_v1", excludedTables },
+              );
+              const manifest = await signBackupManifest(unsignedManifest, kekB64);
+              const manifestKey = `backups/${backupId}/manifest.json`;
+              const manifestBytes = textEncoder.encode(JSON.stringify(manifest));
+              await runtimeEnv.BACKUP_BUCKET.put(manifestKey, manifestBytes, {
+                httpMetadata: { contentType: "application/json" },
+                customMetadata: {
+                  backupId,
+                  version: "2",
+                  manifestSha256: manifest.manifestSha256,
+                  manifestMac: manifest.manifestMac,
+                },
+              });
+
+              await idpOpsRepo.recordBackupRun({
+                id: backupId,
+                kind: "scheduled",
+                status: "completed",
+                r2Prefix: `backups/${backupId}/`,
+                manifestKey,
+                manifestSha256: manifest.manifestSha256,
+                chunkCount: manifest.chunkCount,
+                rowCount: manifest.totalRows,
+                totalBytes: totalCiphertextBytes + manifestBytes.byteLength,
+                createdByUserId: null,
+              });
+
+              console.info(
+                JSON.stringify({
+                  event: "scheduled.backup.completed",
+                  backupId,
+                  chunkCount: manifest.chunkCount,
+                  rowCount: manifest.totalRows,
+                }),
+              );
+
+              // Prune oldest completed scheduled backup runs beyond schedule.retentionCount.
+              const runsToPrune = await idpOpsRepo.listScheduledBackupRunsToPrune(
+                schedule.retentionCount,
+              );
+              for (const oldRun of runsToPrune) {
+                try {
+                  const keysToDelete = new Set<string>();
+                  if (oldRun.manifestKey) {
+                    keysToDelete.add(oldRun.manifestKey);
+                  }
+                  if (oldRun.r2Prefix && typeof runtimeEnv.BACKUP_BUCKET.list === "function") {
+                    let cursor: string | undefined;
+                    let safetyPages = 0;
+                    do {
+                      const listed = await runtimeEnv.BACKUP_BUCKET.list({
+                        prefix: oldRun.r2Prefix,
+                        limit: 500,
+                        ...(cursor ? { cursor } : {}),
+                      });
+                      for (const obj of listed.objects) {
+                        keysToDelete.add(obj.key);
+                      }
+                      cursor = listed.truncated ? listed.cursor : undefined;
+                      safetyPages += 1;
+                    } while (cursor && safetyPages < 20);
+                  } else {
+                    for (let idx = 0; idx < oldRun.chunkCount; idx++) {
+                      keysToDelete.add(
+                        `${oldRun.r2Prefix}chunk-${String(idx).padStart(6, "0")}.json`,
+                      );
+                    }
+                  }
+                  for (const key of keysToDelete) {
+                    await runtimeEnv.BACKUP_BUCKET.delete(key).catch(() => {});
+                  }
+                  await idpOpsRepo.deleteBackupRunById(oldRun.id);
+                } catch (pruneErr) {
+                  console.error(
+                    JSON.stringify({
+                      event: "scheduled.backup.retention_prune_error",
+                      backupId: oldRun.id,
+                      error:
+                        pruneErr instanceof Error ? pruneErr.message.slice(0, 200) : "Prune failed",
+                    }),
+                  );
+                }
+              }
+            } catch (backupErr) {
+              for (const key of writtenChunkKeys) {
+                await runtimeEnv.BACKUP_BUCKET.delete(key).catch(() => {});
+              }
+              throw backupErr;
+            }
+          }
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.backup.error",
+            error: err instanceof Error ? err.message.slice(0, 200) : "Scheduled backup failed",
+          }),
+        );
+      }
+    }
+
+    // 7. Flush pending SIEM destinations (best-effort).
+    if (kekRing.keys.length > 0) {
+      try {
+        const destinations = await idpOpsRepo.listSiemDestinations();
+        for (const dest of destinations) {
+          if (!dest.enabled || !isSafeWebhookUrl(dest.url)) continue;
+          const pendingEntries = await idpOpsRepo.getAuditEntriesAfterSeq(
+            dest.lastSeqDelivered,
+            100,
+          );
+          if (pendingEntries.length === 0) continue;
+
+          const secret = await unwrapSealedSecretText(dest.secretEnvelopeJson, kekRing, [
+            `siem:${dest.id}`,
+            "",
+          ]);
+          if (!secret) continue;
+
+          const fromSeq = pendingEntries[0]?.seq ?? dest.lastSeqDelivered + 1;
+          const toSeq = pendingEntries[pendingEntries.length - 1]?.seq ?? fromSeq;
+          const ndjsonBody = formatSiemNdjsonBatch(
+            pendingEntries.map((entry) => ({
+              seq: entry.seq,
+              actorPseudonym: entry.actorPseudonym,
+              agentId: entry.agentId,
+              sponsorUserId: entry.sponsorUserId,
+              credentialId: entry.credentialId,
+              action: entry.action,
+              target: entry.target,
+              outcome: entry.outcome,
+              metadata: entry.metadata,
+              chainHash: entry.chainHash,
+              createdAt: entry.createdAt,
+            })),
+          );
+          const signed = await signSiemBatch(ndjsonBody, secret);
+
+          try {
+            const response = await fetch(dest.url, {
+              method: "POST",
+              headers: {
+                "content-type": "application/x-ndjson; charset=utf-8",
+                "x-tower-signature": signed.signatureHeader,
+                "x-tower-timestamp": signed.timestamp,
+              },
+              body: ndjsonBody,
+              redirect: "error",
+              signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
+            });
+            await idpOpsRepo.recordSiemDelivery({
+              destinationId: dest.id,
+              fromSeq,
+              toSeq,
+              status: response.ok ? "delivered" : "failed",
+              httpStatus: response.status,
+              lastError: response.ok ? null : `HTTP ${response.status}`,
+            });
+          } catch (siemErr) {
+            await idpOpsRepo.recordSiemDelivery({
+              destinationId: dest.id,
+              fromSeq,
+              toSeq,
+              status: "failed",
+              httpStatus: null,
+              lastError:
+                siemErr instanceof Error ? siemErr.message.slice(0, 250) : "SIEM network error",
+            });
+          }
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.siem.flush_error",
+            error: err instanceof Error ? err.message.slice(0, 200) : "SIEM flush failed",
+          }),
+        );
+      }
+    }
+
+    // 7b. Sign a periodic Ed25519 audit checkpoint over the current audit hash chain head
+    // (copying the signed checkpoint JSON to ARCHIVE_BUCKET if bound).
+    if (kekB64) {
+      try {
+        const [head, recentCheckpoints] = await Promise.all([
+          idpOpsRepo.getLatestAuditLogHead(),
+          idpOpsRepo.listAuditEd25519Checkpoints(1),
+        ]);
+        const latestCp = recentCheckpoints[0];
+        if (!latestCp || latestCp.lastSeq !== head.seq || latestCp.chainHash !== head.chainHash) {
+          let signingPublicKeyB64: string | null = null;
+          let signingPrivateKeyB64: string | null = null;
+
+          const keyRow = await db
+            .prepare(
+              `SELECT kid, public_jwk_json, private_key_envelope_json
+               FROM idp_signing_keys
+               WHERE use = 'audit_checkpoint' AND status = 'active'
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .first<{
+              kid: string;
+              public_jwk_json: string;
+              private_key_envelope_json: string;
+            }>();
+          if (keyRow) {
+            const unwrappedPriv = await unwrapSealedSecretText(
+              keyRow.private_key_envelope_json,
+              kekRing,
+              [`audit_checkpoint_key:${keyRow.kid}`, ""],
+            );
+            const pubMeta = parseJsonObject(keyRow.public_jwk_json);
+            if (unwrappedPriv && typeof pubMeta.publicKeyB64 === "string" && pubMeta.publicKeyB64) {
+              signingPublicKeyB64 = pubMeta.publicKeyB64;
+              signingPrivateKeyB64 = unwrappedPriv;
+            }
+          }
+
+          if (!signingPublicKeyB64 || !signingPrivateKeyB64) {
+            const generated = await generateAuditCheckpointKeypair();
+            const kid = createId("ack");
+            const sealed = await sealAesGcm(
+              kekB64,
+              "kek_v1",
+              generated.privateKeyB64,
+              `audit_checkpoint_key:${kid}`,
+            );
+            await db
+              .prepare(
+                `INSERT INTO idp_signing_keys (
+                  id, kid, use, algorithm, public_jwk_json, private_key_envelope_json,
+                  status, not_before, created_at
+                ) VALUES (?, ?, 'audit_checkpoint', ?, ?, ?, 'active', ?, ?)`,
+              )
+              .bind(
+                createId("isk"),
+                kid,
+                generated.algorithm,
+                JSON.stringify({
+                  publicKeyB64: generated.publicKeyB64,
+                  algorithm: generated.algorithm,
+                }),
+                JSON.stringify(sealed),
+                cutoffIso,
+                cutoffIso,
+              )
+              .run();
+            signingPublicKeyB64 = generated.publicKeyB64;
+            signingPrivateKeyB64 = generated.privateKeyB64;
+          }
+
+          const checkpointPayload = {
+            lastSeq: head.seq,
+            chainHash: head.chainHash,
+            createdAt: cutoffIso,
+          };
+          const signatureB64 = await signAuditCheckpoint(checkpointPayload, signingPrivateKeyB64);
+          const verified = await verifyAuditCheckpoint(
+            checkpointPayload,
+            signatureB64,
+            signingPublicKeyB64,
+          );
+          if (verified) {
+            const checkpointId = createId("acp");
+            let r2Key = "";
+            if (runtimeEnv.ARCHIVE_BUCKET) {
+              r2Key = `audit-checkpoints/${checkpointId}.json`;
+              const docBytes = textEncoder.encode(
+                JSON.stringify({
+                  id: checkpointId,
+                  ...checkpointPayload,
+                  publicKeyB64: signingPublicKeyB64,
+                  signatureB64,
+                }),
+              );
+              await runtimeEnv.ARCHIVE_BUCKET.put(r2Key, docBytes, {
+                httpMetadata: { contentType: "application/json" },
+              }).catch(() => {
+                r2Key = "";
+              });
+            }
+            await idpOpsRepo.recordAuditEd25519Checkpoint({
+              id: checkpointId,
+              lastSeq: head.seq,
+              chainHash: head.chainHash,
+              publicKeyB64: signingPublicKeyB64,
+              signatureB64,
+              r2Key,
+              createdAt: cutoffIso,
+            });
+          }
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.audit_checkpoint.error",
+            error:
+              err instanceof Error ? err.message.slice(0, 200) : "Audit checkpoint signing failed",
+          }),
+        );
+      }
+    }
+
+    // 8. Evaluate enabled security anomaly rules against recent audit/send counts,
+    // open security_alerts, and dispatch notify_webhook_id when configured.
+    try {
+      const anomalyRules = await idpOpsRepo.listAnomalyRules();
+      const currentHourUtc = nowDate.getUTCHours();
+      const isOffHoursUtc = currentHourUtc < 6 || currentHourUtc >= 22;
+
+      for (const rule of anomalyRules) {
+        if (!rule.enabled) continue;
+        const windowStartIso = new Date(nowMs - rule.windowMinutes * 60_000).toISOString();
+        let observedCount = 0;
+
+        switch (rule.metric) {
+          case "failed_logins_ip": {
+            const row = await db
+              .prepare(
+                `SELECT COALESCE(MAX(ip_cnt), 0) AS cnt FROM (
+                   SELECT COALESCE(
+                     json_extract(metadata_json, '$.ip'),
+                     json_extract(metadata_json, '$.clientIp'),
+                     actor_pseudonym
+                   ) AS ip_key, COUNT(*) AS ip_cnt
+                   FROM audit_log
+                   WHERE created_at >= ?
+                     AND (action LIKE 'auth.%' OR action LIKE '%login%')
+                     AND outcome != 'ok'
+                   GROUP BY ip_key
+                 )`,
+              )
+              .bind(windowStartIso)
+              .first<{ cnt: number }>();
+            observedCount = row?.cnt ?? 0;
+            break;
+          }
+          case "failed_logins_global": {
+            const row = await db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM audit_log
+                 WHERE created_at >= ? AND (action LIKE 'auth.%' OR action LIKE '%login%') AND outcome != 'ok'`,
+              )
+              .bind(windowStartIso)
+              .first<{ cnt: number }>();
+            observedCount = row?.cnt ?? 0;
+            break;
+          }
+          case "send_volume_spike": {
+            const row = await db
+              .prepare("SELECT COUNT(*) AS cnt FROM mail_send_jobs WHERE created_at >= ?")
+              .bind(windowStartIso)
+              .first<{ cnt: number }>();
+            observedCount = row?.cnt ?? 0;
+            break;
+          }
+          case "off_hours_api_key": {
+            if (isOffHoursUtc) {
+              const row = await db
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM audit_log
+                   WHERE created_at >= ? AND (action LIKE '%api_key%' OR action LIKE 'admin.%')`,
+                )
+                .bind(windowStartIso)
+                .first<{ cnt: number }>();
+              observedCount = row?.cnt ?? 0;
+            }
+            break;
+          }
+          case "bulk_export": {
+            const row = await db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM audit_log
+                 WHERE created_at >= ? AND (action LIKE '%export%' OR action LIKE 'backups.%')`,
+              )
+              .bind(windowStartIso)
+              .first<{ cnt: number }>();
+            observedCount = row?.cnt ?? 0;
+            break;
+          }
+        }
+
+        const evaluation = evaluateAnomalyThreshold(observedCount, rule.threshold);
+        if (!evaluation.triggered) continue;
+
+        const recentAlert = await db
+          .prepare(
+            `SELECT id FROM security_alerts
+             WHERE rule_id = ? AND status = 'open' AND created_at >= ?
+             LIMIT 1`,
+          )
+          .bind(rule.id, windowStartIso)
+          .first<{ id: string }>();
+        if (recentAlert) continue;
+
+        const alert = await idpOpsRepo.createSecurityAlert({
+          ruleId: rule.id,
+          severity: rule.severity,
+          title: `Anomaly rule triggered: ${rule.name}`,
+          details: {
+            metric: rule.metric,
+            observedCount,
+            threshold: rule.threshold,
+            ratio: evaluation.ratio,
+            windowMinutes: rule.windowMinutes,
+            evaluatedAt: cutoffIso,
+          },
+        });
+
+        // Dispatch notify_webhook_id if configured on this rule.
+        if (rule.notifyWebhookId && kekRing.keys.length > 0) {
+          try {
+            const hookRow = await db
+              .prepare(
+                `SELECT id, owner_user_id, url, enabled, secret_envelope_json
+                 FROM webhook_subscriptions
+                 WHERE id = ? AND enabled = 1 LIMIT 1`,
+              )
+              .bind(rule.notifyWebhookId)
+              .first<{
+                id: string;
+                owner_user_id: string;
+                url: string;
+                enabled: number;
+                secret_envelope_json: string;
+              }>();
+            if (hookRow && isSafeWebhookUrl(hookRow.url)) {
+              const signingSecret = await unwrapSealedSecretText(
+                hookRow.secret_envelope_json,
+                kekRing,
+                [`webhook:${hookRow.owner_user_id}`, `webhook:${hookRow.id}`, ""],
+              );
+              if (signingSecret) {
+                const webhookPayload: Record<string, unknown> = {
+                  event: "security.anomaly_alert",
+                  alertId: alert.id,
+                  ruleId: rule.id,
+                  ruleName: rule.name,
+                  metric: rule.metric,
+                  severity: rule.severity,
+                  observedCount,
+                  threshold: rule.threshold,
+                  windowMinutes: rule.windowMinutes,
+                  triggeredAt: cutoffIso,
+                };
+                const delivery = await idpOpsRepo.createWebhookDelivery({
+                  subscriptionId: hookRow.id,
+                  eventType: "security.anomaly_alert",
+                  payloadJson: JSON.stringify(webhookPayload),
+                  status: "pending",
+                  attempts: 0,
+                });
+                if (runtimeEnv.WEBHOOK_QUEUE) {
+                  await runtimeEnv.WEBHOOK_QUEUE.send({
+                    type: "outbound_webhook",
+                    url: hookRow.url,
+                    event: "security.anomaly_alert",
+                    deliveryId: delivery.id,
+                    payload: webhookPayload,
+                    secret: signingSecret,
+                  });
+                } else {
+                  const rawBody = JSON.stringify(webhookPayload);
+                  const bodyBytes = encodeToArrayBufferBytes(rawBody);
+                  const signed = await signWebhookPayload(bodyBytes, signingSecret);
+                  const resp = await fetch(hookRow.url, {
+                    method: "POST",
+                    headers: {
+                      "content-type": "application/json; charset=utf-8",
+                      "x-tower-signature": signed.headerValue,
+                      "x-tower-timestamp": String(signed.timestamp),
+                      "x-tower-event": "security.anomaly_alert",
+                      "x-tower-delivery": delivery.id,
+                    },
+                    body: bodyBytes,
+                    redirect: "error",
+                    signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
+                  });
+                  await idpOpsRepo.recordWebhookDeliveryAttempt({
+                    deliveryId: delivery.id,
+                    status: resp.ok ? "delivered" : "failed",
+                    attempts: 1,
+                    httpStatus: resp.status,
+                    lastError: resp.ok ? null : `HTTP ${resp.status}`,
+                    deliveredAt: resp.ok ? nowIso() : null,
+                  });
+                }
+              }
+            }
+          } catch (notifyErr) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled.anomaly.notify_webhook_error",
+                ruleId: rule.id,
+                webhookId: rule.notifyWebhookId,
+                error:
+                  notifyErr instanceof Error
+                    ? notifyErr.message.slice(0, 200)
+                    : "Webhook notify failed",
+              }),
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "scheduled.anomaly.evaluate_error",
+          error: err instanceof Error ? err.message.slice(0, 200) : "Anomaly evaluation failed",
         }),
       );
     }

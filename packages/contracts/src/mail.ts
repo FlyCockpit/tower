@@ -11,12 +11,17 @@ import {
 export const sendMailSchema = z
   .object({
     mailboxId: z.string().min(1).max(64),
+    fromAddress: z.string().email().max(254).optional(),
     to: z.array(z.string().email()).min(1).max(MAIL_LIMITS.maxRecipients),
     cc: z.array(z.string().email()).max(MAIL_LIMITS.maxRecipients).default([]),
     bcc: z.array(z.string().email()).max(MAIL_LIMITS.maxRecipients).default([]),
     subject: z.string().max(MAIL_LIMITS.maxSubjectLength),
     text: z.string().max(MAIL_LIMITS.maxBodyLength),
     html: z.string().max(MAIL_LIMITS.maxBodyLength).optional(),
+    inReplyTo: z.string().max(512).optional(),
+    references: z.array(z.string().max(512)).max(MAIL_LIMITS.maxReferencesChain).default([]),
+    attachmentIds: z.array(idSchema).max(MAIL_LIMITS.maxAttachments).default([]),
+    draftId: idSchema.optional(),
     scheduledAt: isoDateTimeSchema.optional(),
     trackOpens: z.boolean().default(false),
     trackLinks: z.boolean().default(false),
@@ -77,12 +82,28 @@ export interface MailMessageView {
   labels: string[];
   spamScore: number;
   spamVerdict: "inbox" | "suspicious" | "spam";
+  spamReasons?: string[];
+  listUnsubscribe?: string | null;
+  snoozedUntil?: string | null;
+  scheduledAt?: string | null;
+  imapUid?: number | null;
+  rfcMessageId?: string | null;
+  inReplyTo?: string | null;
+  references?: string[];
   authSummary: {
     spf: "pass" | "fail" | "none";
     dkim: "pass" | "fail" | "none";
     dmarc: "pass" | "fail" | "none";
   };
-  attachments: Array<{ id: string; filename: string; mimeType: string; sizeBytes: number }>;
+  attachments: Array<{
+    id: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    r2Key?: string;
+    contentId?: string | null;
+    isInline?: boolean;
+  }>;
   receivedAt: string;
 }
 
@@ -453,6 +474,71 @@ export const createMailboxRuleSchema = z
   });
 
 export type CreateMailboxRuleInput = z.infer<typeof createMailboxRuleSchema>;
+
+export const updateMailboxRuleSchema = z.object({
+  mailboxId: idSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  field: z.enum(["email", "sender", "recipient", "title", "content"]).optional(),
+  matchField: z.enum(["email", "sender", "recipient", "title", "content"]).optional(),
+  operator: z
+    .enum(["contains", "exact", "starts_with", "ends_with", "*", "wildcard", "regex"])
+    .optional(),
+  matchOperator: z
+    .enum(["contains", "exact", "starts_with", "ends_with", "*", "wildcard", "regex"])
+    .optional(),
+  pattern: z.string().min(1).max(512).optional(),
+  matchValue: z.string().min(1).max(512).optional(),
+  action: z.enum(["folder", "move_folder", "spam", "trash", "label", "archive"]).optional(),
+  targetFolderId: z.string().max(128).nullable().optional(),
+  actionTarget: z.string().max(128).nullable().optional(),
+  priority: z.number().int().min(0).max(1000).optional(),
+  enabled: z.boolean().optional(),
+});
+
+export type UpdateMailboxRuleInput = z.infer<typeof updateMailboxRuleSchema>;
+
+export const updateDomainRuleSchema = z.object({
+  field: z.enum(["sender", "recipient"]).optional(),
+  matchField: z.enum(["sender", "recipient"]).optional(),
+  operator: z
+    .enum(["contains", "exact", "starts_with", "ends_with", "*", "wildcard", "regex"])
+    .optional(),
+  matchOperator: z
+    .enum(["contains", "exact", "starts_with", "ends_with", "*", "wildcard", "regex"])
+    .optional(),
+  pattern: z.string().min(1).max(512).optional(),
+  matchValue: z.string().min(1).max(512).optional(),
+  action: z.enum(["reject", "forward", "store"]).optional(),
+  rejectReason: z.string().max(200).nullable().optional(),
+  forwardTo: z.string().email().max(254).nullable().optional(),
+  actionTarget: z.string().max(254).nullable().optional(),
+  keepCopy: z.boolean().optional(),
+  targetMailboxId: idSchema.nullable().optional(),
+  priority: z.number().int().min(0).max(1000).optional(),
+  enabled: z.boolean().optional(),
+});
+
+export type UpdateDomainRuleInput = z.infer<typeof updateDomainRuleSchema>;
+
+export const createMailboxForwardingSchema = z.object({
+  forwardToEmail: z.string().email().max(254),
+  keepCopy: z.boolean().default(true),
+});
+
+export type CreateMailboxForwardingInput = z.infer<typeof createMailboxForwardingSchema>;
+
+export const verifyMailboxForwardingSchema = z.object({
+  token: z.string().trim().min(8).max(256),
+});
+
+export type VerifyMailboxForwardingInput = z.infer<typeof verifyMailboxForwardingSchema>;
+
+export const mailRsvpSchema = z.object({
+  status: z.enum(["accepted", "tentative", "declined"]),
+  comment: z.string().max(1000).optional(),
+});
+
+export type MailRsvpInput = z.infer<typeof mailRsvpSchema>;
 
 export interface DomainRuleView {
   id: string;

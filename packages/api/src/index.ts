@@ -28,6 +28,7 @@ export {
   isStrictAuth,
   notifySessionRevoked,
   readRequestTextWithLimit,
+  requireInteractiveAdmin,
   requireInteractiveSession,
   resolveAuthorizedMailbox,
   TowerHttpError,
@@ -39,12 +40,30 @@ export {
   type RoutePolicyMeta,
 } from "./manifest.ts";
 
-const CSRF_MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const CSRF_MUTATING_METHODS = new Set([
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "MKCOL",
+  "MKCALENDAR",
+  "PROPPATCH",
+  "COPY",
+  "MOVE",
+  "LOCK",
+  "UNLOCK",
+]);
 
 function isCsrfProtectedPath(pathname: string): boolean {
   return (
     pathname.startsWith("/api/") ||
     pathname === "/api" ||
+    pathname.startsWith("/jmap/") ||
+    pathname === "/jmap" ||
+    pathname.startsWith("/dav/") ||
+    pathname === "/dav" ||
+    pathname === "/.well-known/caldav" ||
+    pathname === "/.well-known/carddav" ||
     pathname.startsWith("/oauth/") ||
     pathname === "/oauth" ||
     pathname.startsWith("/saml/") ||
@@ -114,7 +133,7 @@ export function createTowerApi(
       ?.trim();
     if (
       c.req.method.toUpperCase() === "POST" &&
-      url.pathname === "/saml/sso" &&
+      (url.pathname === "/saml/sso" || /^\/saml\/sso\/[^/]+\/acs$/.test(url.pathname)) &&
       contentTypeMedia === "application/x-www-form-urlencoded"
     ) {
       await next();
@@ -132,6 +151,22 @@ export function createTowerApi(
     if (!hasSessionCookie) {
       await next();
       return;
+    }
+
+    // JMAP RPC requires application/json for cookie-authenticated mutations to prevent
+    // simple cross-site form/text POSTs from reaching the RPC handler.
+    if (
+      url.pathname === "/jmap" &&
+      c.req.method.toUpperCase() === "POST" &&
+      contentTypeMedia !== "application/json"
+    ) {
+      return c.json(
+        {
+          error: "JMAP RPC requires Content-Type: application/json",
+          code: "UNSUPPORTED_MEDIA_TYPE",
+        },
+        415,
+      );
     }
 
     const expectedOrigin = url.origin;

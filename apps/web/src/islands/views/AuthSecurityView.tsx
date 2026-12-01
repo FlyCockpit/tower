@@ -2,13 +2,17 @@ import {
   AUTH_CEREMONY_MACHINE,
   type AuthCeremonyEvent,
   type AuthCeremonyState,
+  forgotPasswordSchema,
+  resetPasswordSchema,
   transition,
 } from "@tower/contracts";
 import { Badge, Button, Card, cn, Input, Switch, TabButton, Tabs } from "@tower/ui";
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   Fingerprint,
@@ -30,8 +34,13 @@ export interface UpstreamSsoProvider {
   startUrl: string;
 }
 
-export type AuthMode = "signin" | "bootstrap" | "mfa";
+export type AuthMode = "signin" | "bootstrap" | "mfa" | "mfa_enroll" | "forgot" | "reset";
 export type MfaMethod = "passkey" | "totp" | "email_otp";
+
+function formatBase32Groups(secret: string): string {
+  const compact = secret.replace(/\s+/g, "").toUpperCase();
+  return compact.replace(/(.{4})/g, "$1 ").trim();
+}
 
 export interface AuthSecurityViewProps {
   appName?: string;
@@ -42,20 +51,35 @@ export interface AuthSecurityViewProps {
   onAuthenticated?: (payload: { email: string; method: string }) => void;
 }
 
-const DEFAULT_SSO_PROVIDERS: UpstreamSsoProvider[] = [
-  {
-    id: "oidc-upstream",
-    name: "Sign in with OIDC SSO",
-    protocol: "oidc",
-    startUrl: "/oauth/sso/oidc-upstream",
-  },
-  {
-    id: "saml-upstream",
-    name: "Sign in with SAML 2.0",
-    protocol: "saml2",
-    startUrl: "/saml/sso/saml-upstream",
-  },
-];
+interface RawStatusProvider {
+  id: string;
+  name: string;
+  protocol?: string;
+  startUrl?: string;
+}
+
+function normalizeSsoProviders(raw: RawStatusProvider[]): UpstreamSsoProvider[] {
+  return raw
+    .filter((p) => Boolean(p && typeof p.id === "string" && p.id.trim().length > 0))
+    .map((p) => {
+      const protocol: "oidc" | "saml2" = p.protocol?.toLowerCase().includes("saml")
+        ? "saml2"
+        : "oidc";
+      const startUrl =
+        typeof p.startUrl === "string" && p.startUrl.trim().length > 0
+          ? p.startUrl
+          : protocol === "saml2"
+            ? `/saml/sso/${encodeURIComponent(p.id)}/start`
+            : `/oauth/sso/${encodeURIComponent(p.id)}/start`;
+      return {
+        id: p.id,
+        name:
+          p.name?.trim() || (protocol === "saml2" ? "Enterprise SAML SSO" : "Enterprise OIDC SSO"),
+        protocol,
+        startUrl,
+      };
+    });
+}
 
 function decodeBase64Url(value: string): ArrayBuffer {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -115,11 +139,24 @@ export function AuthSecurityView({
   bootstrapRequired = false,
   initialMode,
   redirectTo = "/",
-  ssoProviders = DEFAULT_SSO_PROVIDERS,
+  ssoProviders = [],
   onAuthenticated,
 }: AuthSecurityViewProps) {
-  const [entryMode, setEntryMode] = useState<"signin" | "bootstrap">(
-    initialMode === "bootstrap" || (!initialMode && bootstrapRequired) ? "bootstrap" : "signin",
+  const [entryMode, setEntryMode] = useState<
+    "signin" | "bootstrap" | "mfa_enroll" | "forgot" | "reset"
+  >(
+    initialMode === "bootstrap" || (!initialMode && bootstrapRequired)
+      ? "bootstrap"
+      : initialMode === "mfa_enroll"
+        ? "mfa_enroll"
+        : initialMode === "forgot"
+          ? "forgot"
+          : initialMode === "reset"
+            ? "reset"
+            : "signin",
+  );
+  const [bootstrappedState, setBootstrappedState] = useState<boolean | null>(
+    bootstrapRequired ? false : null,
   );
   const initialCeremonyState: AuthCeremonyState =
     initialMode === "mfa" ? "mfa_required" : AUTH_CEREMONY_MACHINE.initial;
@@ -128,10 +165,37 @@ export function AuthSecurityView({
   const [passkeyInMfaStep, setPasskeyInMfaStep] = useState(false);
   const [dark, setDark] = useState(false);
 
+  // Inline MFA enrollment state (`nextStep === "mfa_enroll"`)
+  const [enrollTab, setEnrollTab] = useState<"totp" | "passkey">("totp");
+  const [enrollBusy, setEnrollBusy] = useState(false);
+  const [enrollDoneMethod, setEnrollDoneMethod] = useState<"totp" | "passkey" | null>(null);
+  const [enrollTotpSecret, setEnrollTotpSecret] = useState<string | null>(null);
+  const [enrollTotpCode, setEnrollTotpCode] = useState("");
+  const [enrollRecoveryCodes, setEnrollRecoveryCodes] = useState<string[]>([]);
+  const [copiedEnrollCodes, setCopiedEnrollCodes] = useState(false);
+  const [enrollPasskeyLabel, setEnrollPasskeyLabel] = useState("My Passkey");
+
+  // Runtime branding & configured upstream SSO providers
+  const [brandName, setBrandName] = useState(appName);
+  const [customLogoUrl, setCustomLogoUrl] = useState<string | null>(null);
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+  const [liveSsoProviders, setLiveSsoProviders] = useState<UpstreamSsoProvider[]>(ssoProviders);
+
   // Sign In state
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+
+  // Forgot & Reset Password state
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotSubmitting, setForgotSubmitting] = useState(false);
+  const [forgotSubmitted, setForgotSubmitted] = useState(false);
+  const [resetToken, setResetToken] = useState("");
+  const [resetTokenFromQuery, setResetTokenFromQuery] = useState(false);
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resetSubmitting, setResetSubmitting] = useState(false);
 
   // Operator Bootstrap state
   const [bootstrapSecret, setBootstrapSecret] = useState("");
@@ -192,8 +256,35 @@ export function AuthSecurityView({
     setDark(document.documentElement.classList.contains("dark"));
     if (!initialMode && typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
+      const queryResetToken =
+        params.get("resetToken")?.trim() ||
+        (params.get("mode") === "reset" ? params.get("token")?.trim() : "") ||
+        "";
       const requested = params.get("mode");
-      if (requested === "bootstrap") {
+      if (queryResetToken) {
+        setResetToken(queryResetToken);
+        setResetTokenFromQuery(true);
+        setEntryMode("reset");
+        const resetResult = transition(AUTH_CEREMONY_MACHINE, ceremonyStateRef.current, "RESET");
+        if (resetResult.ok) {
+          ceremonyStateRef.current = resetResult.to;
+          setCeremonyState(resetResult.to);
+        }
+      } else if (requested === "forgot") {
+        setEntryMode("forgot");
+        const resetResult = transition(AUTH_CEREMONY_MACHINE, ceremonyStateRef.current, "RESET");
+        if (resetResult.ok) {
+          ceremonyStateRef.current = resetResult.to;
+          setCeremonyState(resetResult.to);
+        }
+      } else if (requested === "reset") {
+        setEntryMode("reset");
+        const resetResult = transition(AUTH_CEREMONY_MACHINE, ceremonyStateRef.current, "RESET");
+        if (resetResult.ok) {
+          ceremonyStateRef.current = resetResult.to;
+          setCeremonyState(resetResult.to);
+        }
+      } else if (requested === "bootstrap") {
         setEntryMode("bootstrap");
         const resetResult = transition(AUTH_CEREMONY_MACHINE, ceremonyStateRef.current, "RESET");
         if (resetResult.ok) {
@@ -216,6 +307,65 @@ export function AuthSecurityView({
       }
     }
   }, [initialMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function hydrateAuthContext() {
+      const [brandingRes, statusRes] = await Promise.all([
+        fetch("/api/v1/branding", { headers: { Accept: "application/json" } }).catch(() => null),
+        fetch("/api/v1/auth/status", { headers: { Accept: "application/json" } }).catch(() => null),
+      ]);
+
+      if (cancelled) return;
+
+      if (brandingRes?.ok) {
+        const branding = (await brandingRes.json().catch(() => null)) as {
+          appName?: string;
+          hasCustomLogo?: boolean;
+          logoUrl?: string | null;
+        } | null;
+        if (!cancelled && branding) {
+          if (typeof branding.appName === "string" && branding.appName.trim().length > 0) {
+            setBrandName(branding.appName.trim());
+          }
+          if (branding.hasCustomLogo && branding.logoUrl) {
+            setCustomLogoUrl(branding.logoUrl);
+            setLogoLoadFailed(false);
+          } else {
+            setCustomLogoUrl(null);
+          }
+        }
+      }
+
+      if (statusRes?.ok) {
+        const statusData = (await statusRes.json().catch(() => null)) as {
+          bootstrapped?: boolean;
+          upstreamProviders?: RawStatusProvider[];
+          ssoProviders?: RawStatusProvider[];
+        } | null;
+        if (!cancelled && statusData) {
+          if (typeof statusData.bootstrapped === "boolean") {
+            setBootstrappedState(statusData.bootstrapped);
+            if (statusData.bootstrapped) {
+              setEntryMode((prev) => (prev === "bootstrap" ? "signin" : prev));
+            }
+          }
+          const rawList = Array.isArray(statusData.upstreamProviders)
+            ? statusData.upstreamProviders
+            : Array.isArray(statusData.ssoProviders)
+              ? statusData.ssoProviders
+              : [];
+          setLiveSsoProviders(normalizeSsoProviders(rawList));
+        }
+      }
+    }
+
+    void hydrateAuthContext();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (emailOtpCooldown <= 0) return;
@@ -329,6 +479,7 @@ export function AuthSecurityView({
 
       const data = (await res.json()) as {
         mfaRequired?: boolean;
+        nextStep?: string;
         loginTicketId?: string;
         ticketId?: string;
         challengeId?: string;
@@ -337,6 +488,23 @@ export function AuthSecurityView({
         maskedRecoveryEmail?: string;
         targetEmail?: string;
       };
+
+      if (data.nextStep === "mfa_enroll") {
+        setChallengeEmail(normalizedEmail);
+        setEnrollTab("totp");
+        setEnrollDoneMethod(null);
+        setEnrollTotpSecret(null);
+        setEnrollTotpCode("");
+        setEnrollRecoveryCodes([]);
+        setEntryMode("mfa_enroll");
+        dispatchCeremony("RESET");
+        setErrorMessage(null);
+        setStatusMessage(
+          "Your workspace requires two-factor authentication. Enroll an Authenticator App or Passkey below to continue.",
+        );
+        void beginInlineMfaTotpEnroll();
+        return;
+      }
 
       if (data.mfaRequired) {
         const resolvedTicketId = data.loginTicketId ?? data.ticketId ?? data.challengeId ?? "";
@@ -658,6 +826,325 @@ export function AuthSecurityView({
     }
   }
 
+  async function handleForgotPasswordSubmit(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    const normalized = forgotEmail.trim().toLowerCase();
+    const parsed = forgotPasswordSchema.safeParse({ email: normalized });
+    if (!parsed.success) {
+      setErrorMessage("Enter a valid email address to request a password reset.");
+      return;
+    }
+
+    setForgotSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: parsed.data.email }),
+      });
+      if (!res.ok) {
+        const msg = await readErrorMessage(
+          res,
+          "Unable to process password reset request right now.",
+        );
+        setErrorMessage(msg);
+        return;
+      }
+      setForgotSubmitted(true);
+      setStatusMessage(
+        "If an account exists for that email address, a password reset link has been sent (valid for 1 hour).",
+      );
+    } catch {
+      setErrorMessage("Unable to reach the authentication service. Check your connection.");
+    } finally {
+      setForgotSubmitting(false);
+    }
+  }
+
+  async function handleResetPasswordSubmit(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    const trimmedToken = resetToken.trim();
+    if (trimmedToken.length < 24) {
+      setErrorMessage("Enter a valid password reset token from your reset email.");
+      return;
+    }
+    if (resetPassword.length < 12) {
+      setErrorMessage("New password must be at least 12 characters.");
+      return;
+    }
+    if (resetPassword !== resetConfirm) {
+      setErrorMessage("Password confirmation does not match.");
+      return;
+    }
+
+    const parsed = resetPasswordSchema.safeParse({
+      token: trimmedToken,
+      newPassword: resetPassword,
+    });
+    if (!parsed.success) {
+      setErrorMessage(
+        parsed.error.issues[0]?.message ?? "Please check your reset token and new password.",
+      );
+      return;
+    }
+
+    setResetSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parsed.data),
+      });
+      if (!res.ok) {
+        const msg = await readErrorMessage(
+          res,
+          "Password reset token is invalid, expired, or already used.",
+        );
+        setErrorMessage(msg);
+        return;
+      }
+      setResetPassword("");
+      setResetConfirm("");
+      setResetToken("");
+      setResetTokenFromQuery(false);
+      if (typeof window !== "undefined") {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete("resetToken");
+        nextUrl.searchParams.delete("token");
+        if (nextUrl.searchParams.get("mode") === "reset") {
+          nextUrl.searchParams.delete("mode");
+        }
+        window.history.replaceState({}, "", `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
+      }
+      setEntryMode("signin");
+      dispatchCeremony("RESET");
+      setStatusMessage("Your password has been reset. You can now sign in with your new password.");
+    } catch {
+      setErrorMessage("Unable to reach the authentication service. Check your connection.");
+    } finally {
+      setResetSubmitting(false);
+    }
+  }
+
+  async function beginInlineMfaTotpEnroll() {
+    setEnrollBusy(true);
+    setErrorMessage(null);
+    try {
+      const res = await fetch("/api/v1/auth/mfa/totp/enroll", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        setErrorMessage(await readErrorMessage(res, "Unable to start Authenticator App setup."));
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        secretBase32?: string;
+        secret?: string;
+        recoveryCodes?: string[];
+      } | null;
+      const secret = data?.secretBase32 ?? data?.secret ?? "";
+      if (secret) {
+        setEnrollTotpSecret(formatBase32Groups(secret));
+      }
+      if (Array.isArray(data?.recoveryCodes) && data.recoveryCodes.length > 0) {
+        setEnrollRecoveryCodes(data.recoveryCodes);
+      }
+    } catch {
+      setErrorMessage("Unable to reach the authentication service for TOTP setup.");
+    } finally {
+      setEnrollBusy(false);
+    }
+  }
+
+  async function handleConfirmInlineMfaTotp(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cleaned = enrollTotpCode.trim();
+    if (!/^\d{6}$/.test(cleaned)) {
+      setErrorMessage("Enter the 6-digit verification code from your authenticator app.");
+      return;
+    }
+    setEnrollBusy(true);
+    setErrorMessage(null);
+    try {
+      const res = await fetch("/api/v1/auth/mfa/totp/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ code: cleaned }),
+      });
+      if (!res.ok) {
+        setErrorMessage(
+          await readErrorMessage(res, "Invalid or expired 6-digit authenticator code."),
+        );
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        recoveryCodes?: string[];
+      } | null;
+      if (Array.isArray(data?.recoveryCodes) && data.recoveryCodes.length > 0) {
+        setEnrollRecoveryCodes(data.recoveryCodes);
+      }
+      setEnrollTotpCode("");
+      setEnrollDoneMethod("totp");
+      setStatusMessage(
+        "Authenticator App (TOTP) enrolled! Save your recovery codes below before continuing.",
+      );
+    } catch {
+      setErrorMessage("Unable to verify authenticator code. Check your connection and try again.");
+    } finally {
+      setEnrollBusy(false);
+    }
+  }
+
+  async function handleInlineMfaPasskeyEnroll(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setErrorMessage(null);
+    if (
+      typeof window === "undefined" ||
+      !window.PublicKeyCredential ||
+      !navigator.credentials?.create
+    ) {
+      setErrorMessage(
+        "This browser does not support WebAuthn Passkeys. Use the Authenticator App tab instead.",
+      );
+      return;
+    }
+    const trimmedLabel = enrollPasskeyLabel.trim() || "My Passkey";
+    setEnrollBusy(true);
+    try {
+      const beginRes = await fetch("/api/v1/auth/passkeys/register/begin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ label: trimmedLabel, authenticatorType: "platform" }),
+      });
+      if (!beginRes.ok) {
+        setErrorMessage(await readErrorMessage(beginRes, "Unable to start passkey registration."));
+        return;
+      }
+      type WebAuthnCreationJson = {
+        challenge: string;
+        rp: { id?: string; name: string };
+        user: { id: string; name: string; displayName: string };
+        pubKeyCredParams?: PublicKeyCredentialParameters[];
+        timeout?: number;
+        attestation?: AttestationConveyancePreference;
+        authenticatorSelection?: AuthenticatorSelectionCriteria;
+        excludeCredentials?: Array<{
+          id: string;
+          type: PublicKeyCredentialType;
+          transports?: AuthenticatorTransport[];
+        }>;
+      };
+      const beginData = (await beginRes.json().catch(() => null)) as {
+        challengeId?: string;
+        publicKey?: WebAuthnCreationJson;
+        options?: WebAuthnCreationJson;
+      } | null;
+      const rawOptions = beginData?.publicKey ?? beginData?.options;
+      if (!beginData?.challengeId || !rawOptions?.challenge || !rawOptions?.user?.id) {
+        setErrorMessage("Server did not return valid WebAuthn registration options.");
+        return;
+      }
+      const credential = (await navigator.credentials.create({
+        publicKey: {
+          challenge: decodeBase64Url(rawOptions.challenge),
+          rp: rawOptions.rp,
+          user: {
+            id: decodeBase64Url(rawOptions.user.id),
+            name: rawOptions.user.name,
+            displayName: rawOptions.user.displayName,
+          },
+          pubKeyCredParams: rawOptions.pubKeyCredParams ?? [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 },
+          ],
+          timeout: rawOptions.timeout ?? 60_000,
+          attestation: rawOptions.attestation ?? "none",
+          authenticatorSelection: rawOptions.authenticatorSelection,
+          excludeCredentials: rawOptions.excludeCredentials?.map((cred) => ({
+            id: decodeBase64Url(cred.id),
+            type: cred.type,
+            transports: cred.transports,
+          })),
+        },
+      })) as PublicKeyCredential | null;
+
+      if (!credential) {
+        setErrorMessage("Passkey registration was cancelled.");
+        return;
+      }
+
+      const attestation = credential.response as AuthenticatorAttestationResponse;
+      const rawId = encodeBase64Url(credential.rawId);
+      const credentialId = credential.id || rawId;
+      const clientDataJSON = encodeBase64Url(attestation.clientDataJSON);
+      const attestationObject = encodeBase64Url(attestation.attestationObject);
+      const authenticatorData =
+        typeof attestation.getAuthenticatorData === "function"
+          ? encodeBase64Url(attestation.getAuthenticatorData())
+          : undefined;
+      const publicKeyBuffer =
+        typeof attestation.getPublicKey === "function" ? attestation.getPublicKey() : null;
+      const publicKeySpki = publicKeyBuffer ? encodeBase64Url(publicKeyBuffer) : undefined;
+      const transports =
+        typeof attestation.getTransports === "function" ? attestation.getTransports() : undefined;
+
+      const finishRes = await fetch("/api/v1/auth/passkeys/register/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          challengeId: beginData.challengeId,
+          label: trimmedLabel,
+          credentialId,
+          rawId,
+          clientDataJSON,
+          attestationObject,
+          ...(authenticatorData ? { authenticatorData } : {}),
+          ...(publicKeySpki ? { publicKeySpki } : {}),
+          ...(transports && transports.length > 0 ? { transports } : {}),
+          authenticatorType: "platform",
+        }),
+      });
+      if (!finishRes.ok) {
+        setErrorMessage(
+          await readErrorMessage(finishRes, "Unable to verify and enroll your passkey."),
+        );
+        return;
+      }
+      setEnrollDoneMethod("passkey");
+      setStatusMessage("Passkey enrolled! Your account now satisfies the workspace MFA policy.");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setErrorMessage("Passkey prompt was dismissed or timed out.");
+      } else {
+        setErrorMessage("Passkey registration could not be completed.");
+      }
+    } finally {
+      setEnrollBusy(false);
+    }
+  }
+
+  async function handleCopyEnrollCodes() {
+    if (enrollRecoveryCodes.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(enrollRecoveryCodes.join("\n"));
+      setCopiedEnrollCodes(true);
+      window.setTimeout(() => setCopiedEnrollCodes(false), 2000);
+    } catch {
+      setErrorMessage("Copy failed — select and copy your recovery codes manually.");
+    }
+  }
+
+  const showBootstrapTab = bootstrappedState !== true || bootstrapCompleted;
+  const topLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/tower.webp";
+  const cardLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/auth.webp";
+
   return (
     <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
       {/* Top minimal FlyCockpit bar */}
@@ -667,13 +1154,14 @@ export function AuthSecurityView({
           className="inline-flex min-h-11 items-center gap-2.5 rounded-lg text-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <img
-            src="/logos/tower.webp"
+            src={topLogoSrc}
             alt=""
             width={36}
             height={36}
-            className="size-9 shrink-0 object-contain"
+            onError={() => setLogoLoadFailed(true)}
+            className="size-9 shrink-0 rounded-md object-contain"
           />
-          <span>{appName}</span>
+          <span className="truncate">{brandName}</span>
         </a>
         <Button
           variant="ghost"
@@ -692,20 +1180,21 @@ export function AuthSecurityView({
       {/* Centered Auth Card */}
       <div className="mx-auto my-6 w-full max-w-md">
         <Card className="p-6 shadow-md sm:p-7">
-          {mode !== "mfa" ? (
+          {mode === "signin" || mode === "bootstrap" ? (
             <div className="mb-5">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex min-w-0 items-start gap-3">
                   <img
-                    src="/logos/auth.webp"
+                    src={cardLogoSrc}
                     alt=""
                     width={40}
                     height={40}
-                    className="mt-0.5 size-10 shrink-0 object-contain"
+                    onError={() => setLogoLoadFailed(true)}
+                    className="mt-0.5 size-10 shrink-0 rounded-md object-contain"
                   />
                   <div className="min-w-0">
                     <h1 className="text-xl font-semibold tracking-tight text-foreground">
-                      {mode === "bootstrap" ? "Operator Bootstrap" : `Sign in to ${appName}`}
+                      {mode === "bootstrap" ? "Operator Bootstrap" : `Sign in to ${brandName}`}
                     </h1>
                     <p className="mt-1 text-xs text-muted-foreground">
                       {mode === "bootstrap"
@@ -722,34 +1211,110 @@ export function AuthSecurityView({
                 </Badge>
               </div>
 
-              <div className="mt-4">
-                <Tabs label="Authentication mode" className="w-full">
-                  <TabButton
-                    active={mode === "signin"}
-                    className="flex-1"
-                    onClick={() => {
-                      setEntryMode("signin");
-                      dispatchCeremony("RESET");
-                      setErrorMessage(null);
-                      setStatusMessage(null);
-                    }}
-                  >
-                    Sign In
-                  </TabButton>
-                  <TabButton
-                    active={mode === "bootstrap"}
-                    className="flex-1"
-                    onClick={() => {
-                      setEntryMode("bootstrap");
-                      dispatchCeremony("RESET");
-                      setErrorMessage(null);
-                      setStatusMessage(null);
-                    }}
-                  >
-                    Operator Bootstrap
-                  </TabButton>
-                </Tabs>
+              {showBootstrapTab ? (
+                <div className="mt-4">
+                  <Tabs label="Authentication mode" className="w-full">
+                    <TabButton
+                      active={mode === "signin"}
+                      className="flex-1"
+                      onClick={() => {
+                        setEntryMode("signin");
+                        dispatchCeremony("RESET");
+                        setErrorMessage(null);
+                        setStatusMessage(null);
+                      }}
+                    >
+                      Sign In
+                    </TabButton>
+                    <TabButton
+                      active={mode === "bootstrap"}
+                      className="flex-1"
+                      onClick={() => {
+                        setEntryMode("bootstrap");
+                        dispatchCeremony("RESET");
+                        setErrorMessage(null);
+                        setStatusMessage(null);
+                      }}
+                    >
+                      Operator Bootstrap
+                    </TabButton>
+                  </Tabs>
+                </div>
+              ) : null}
+            </div>
+          ) : mode === "mfa_enroll" ? (
+            <div className="mb-5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="size-5 text-primary" aria-hidden="true" />
+                  <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                    Enroll Two-Factor Auth
+                  </h1>
+                </div>
+                <Badge tone="warning" className="shrink-0 whitespace-nowrap">
+                  MFA Required
+                </Badge>
               </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Your administrator requires 2FA on{" "}
+                <strong className="font-medium text-foreground">
+                  {challengeEmail || email || "your account"}
+                </strong>
+                . Set up an Authenticator App or Passkey to continue.
+              </p>
+            </div>
+          ) : mode === "forgot" ? (
+            <div className="mb-5">
+              <Button
+                variant="ghost"
+                size="touch"
+                className="-ms-2 mb-2 px-2 text-xs text-muted-foreground"
+                onClick={() => {
+                  setEntryMode("signin");
+                  setForgotSubmitted(false);
+                  setErrorMessage(null);
+                  setStatusMessage(null);
+                }}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                <span>Back to sign in</span>
+              </Button>
+              <div className="flex items-center gap-2">
+                <KeyRound className="size-5 text-primary" aria-hidden="true" />
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  Forgot Password
+                </h1>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Enter your account email and we will dispatch a time-limited reset link to your
+                verified recovery address.
+              </p>
+            </div>
+          ) : mode === "reset" ? (
+            <div className="mb-5">
+              <Button
+                variant="ghost"
+                size="touch"
+                className="-ms-2 mb-2 px-2 text-xs text-muted-foreground"
+                onClick={() => {
+                  setEntryMode("signin");
+                  setErrorMessage(null);
+                  setStatusMessage(null);
+                }}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                <span>Back to sign in</span>
+              </Button>
+              <div className="flex items-center gap-2">
+                <Lock className="size-5 text-primary" aria-hidden="true" />
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  Set a New Password
+                </h1>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Choose a strong new passphrase (minimum 12 characters). All existing sessions will
+                be invalidated upon reset.
+              </p>
             </div>
           ) : (
             <div className="mb-5">
@@ -818,6 +1383,7 @@ export function AuthSecurityView({
                     size="touch"
                     className="flex-1"
                     onClick={() => {
+                      setBootstrappedState(true);
                       setEntryMode("signin");
                       dispatchCeremony("RESET");
                       setBootstrapCompleted(false);
@@ -949,12 +1515,27 @@ export function AuthSecurityView({
                 />
 
                 <div className="space-y-1.5">
-                  <label
-                    htmlFor="signin-password"
-                    className="block text-xs font-medium text-foreground"
-                  >
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="signin-password"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(email.trim());
+                        setForgotSubmitted(false);
+                        setErrorMessage(null);
+                        setStatusMessage(null);
+                        setEntryMode("forgot");
+                      }}
+                      className="inline-flex min-h-11 items-center rounded-md px-1.5 text-xs font-medium text-primary transition-colors duration-150 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <div className="relative flex items-center">
                     <input
                       id="signin-password"
@@ -997,7 +1578,7 @@ export function AuthSecurityView({
               <div className="relative flex items-center py-1">
                 <div className="flex-1 border-t border-border" />
                 <span className="px-3 text-xs font-medium text-muted-foreground">
-                  or passwordless / SSO
+                  {liveSsoProviders.length > 0 ? "or passwordless / SSO" : "or passwordless"}
                 </span>
                 <div className="flex-1 border-t border-border" />
               </div>
@@ -1013,13 +1594,13 @@ export function AuthSecurityView({
                 <span>Sign in with Passkey (WebAuthn)</span>
               </Button>
 
-              {ssoProviders.length > 0 ? (
+              {liveSsoProviders.length > 0 ? (
                 <div className="space-y-2 pt-1">
                   <p className="text-xs font-medium text-muted-foreground">
                     Upstream Enterprise SSO
                   </p>
                   <div className="grid grid-cols-1 gap-2">
-                    {ssoProviders.map((provider) => (
+                    {liveSsoProviders.map((provider) => (
                       <a
                         key={provider.id}
                         href={provider.startUrl}
@@ -1033,6 +1614,331 @@ export function AuthSecurityView({
                 </div>
               ) : null}
             </div>
+          ) : null}
+
+          {/* MODE 2B: FORGOT PASSWORD */}
+          {mode === "forgot" ? (
+            <div className="space-y-4">
+              {forgotSubmitted ? (
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-border bg-muted/40 p-4 text-xs text-muted-foreground">
+                    Check your inbox (or verified recovery address) for a one-time password reset
+                    link. Reset tokens expire after 1 hour.
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Button
+                      variant="primary"
+                      size="touch"
+                      className="flex-1"
+                      onClick={() => {
+                        setEntryMode("signin");
+                        setForgotSubmitted(false);
+                        setErrorMessage(null);
+                      }}
+                    >
+                      Return to Sign In
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      className="flex-1"
+                      onClick={() => {
+                        setResetTokenFromQuery(false);
+                        setEntryMode("reset");
+                        setErrorMessage(null);
+                        setStatusMessage(null);
+                      }}
+                    >
+                      Enter Reset Token
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleForgotPasswordSubmit} className="space-y-3.5" noValidate>
+                  <Input
+                    label="Account email address"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    placeholder="you@yourdomain.com"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    disabled={forgotSubmitting}
+                    className="w-full"
+                  >
+                    <MailCheck className="size-4" aria-hidden="true" />
+                    <span>{forgotSubmitting ? "Sending reset link…" : "Send Reset Link"}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="touch"
+                    className="w-full text-xs text-muted-foreground"
+                    onClick={() => {
+                      setResetTokenFromQuery(false);
+                      setEntryMode("reset");
+                      setErrorMessage(null);
+                      setStatusMessage(null);
+                    }}
+                  >
+                    Already have a reset token? Set new password
+                  </Button>
+                </form>
+              )}
+            </div>
+          ) : null}
+
+          {/* MODE 2C: RESET PASSWORD */}
+          {mode === "reset" ? (
+            <form onSubmit={handleResetPasswordSubmit} className="space-y-3.5" noValidate>
+              {resetTokenFromQuery ? (
+                <div className="rounded-lg border border-state-info/25 bg-state-info-bg p-3 text-xs text-foreground">
+                  Password reset token detected from your link. Enter a new password below.
+                </div>
+              ) : (
+                <Input
+                  label="Reset token"
+                  type="text"
+                  required
+                  autoComplete="off"
+                  value={resetToken}
+                  onChange={(e) => setResetToken(e.target.value)}
+                  placeholder="Paste the reset token from your email"
+                  className="font-mono"
+                />
+              )}
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="reset-new-password"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  New password
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    id="reset-new-password"
+                    type={showResetPassword ? "text" : "password"}
+                    required
+                    minLength={12}
+                    autoComplete="new-password"
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    placeholder="Minimum 12 characters"
+                    className="min-h-11 w-full rounded-lg border border-input bg-background pe-12 ps-3 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon-touch"
+                    aria-label={showResetPassword ? "Hide new password" : "Show new password"}
+                    className="absolute end-0 text-muted-foreground"
+                    onClick={() => setShowResetPassword((v) => !v)}
+                  >
+                    {showResetPassword ? (
+                      <EyeOff className="size-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="size-4" aria-hidden="true" />
+                    )}
+                  </Button>
+                </div>
+              </div>
+
+              <Input
+                label="Confirm new password"
+                type={showResetPassword ? "text" : "password"}
+                required
+                minLength={12}
+                autoComplete="new-password"
+                value={resetConfirm}
+                onChange={(e) => setResetConfirm(e.target.value)}
+                placeholder="Re-enter new password"
+              />
+
+              <Button
+                type="submit"
+                variant="primary"
+                size="touch"
+                disabled={resetSubmitting}
+                className="w-full"
+              >
+                <Lock className="size-4" aria-hidden="true" />
+                <span>{resetSubmitting ? "Resetting password…" : "Reset Password"}</span>
+              </Button>
+            </form>
+          ) : null}
+
+          {/* MODE 2D: INLINE MFA ENROLLMENT (nextStep === "mfa_enroll") */}
+          {mode === "mfa_enroll" ? (
+            enrollDoneMethod ? (
+              <div className="space-y-4">
+                {enrollRecoveryCodes.length > 0 ? (
+                  <div className="rounded-xl border border-border bg-muted/40 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-medium text-foreground">
+                        Single-Use Recovery Codes (save now)
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="touch"
+                        onClick={() => void handleCopyEnrollCodes()}
+                      >
+                        {copiedEnrollCodes ? (
+                          <Check className="size-4 text-state-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="size-4" aria-hidden="true" />
+                        )}
+                        <span>{copiedEnrollCodes ? "Copied" : "Copy codes"}</span>
+                      </Button>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      {enrollRecoveryCodes.map((rc) => (
+                        <code
+                          key={rc}
+                          className="rounded-md border border-border bg-card px-2 py-1.5 text-center font-mono text-xs text-foreground"
+                        >
+                          {rc}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="touch"
+                  className="w-full"
+                  onClick={() =>
+                    finishAuth(challengeEmail || email || "workspace user", enrollDoneMethod)
+                  }
+                >
+                  Continue to Workspace
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <Tabs label="MFA enrollment method" className="w-full">
+                  <TabButton
+                    active={enrollTab === "totp"}
+                    className="flex-1"
+                    onClick={() => {
+                      setEnrollTab("totp");
+                      setErrorMessage(null);
+                      if (!enrollTotpSecret && !enrollBusy) {
+                        void beginInlineMfaTotpEnroll();
+                      }
+                    }}
+                  >
+                    <Smartphone className="size-4" aria-hidden="true" />
+                    <span>Authenticator App</span>
+                  </TabButton>
+                  <TabButton
+                    active={enrollTab === "passkey"}
+                    className="flex-1"
+                    onClick={() => {
+                      setEnrollTab("passkey");
+                      setErrorMessage(null);
+                    }}
+                  >
+                    <Fingerprint className="size-4" aria-hidden="true" />
+                    <span>Passkey</span>
+                  </TabButton>
+                </Tabs>
+
+                {enrollTab === "totp" ? (
+                  <form onSubmit={handleConfirmInlineMfaTotp} className="space-y-3.5" noValidate>
+                    {enrollTotpSecret ? (
+                      <div className="rounded-lg border border-border bg-muted/40 p-3.5 text-xs">
+                        <p className="font-medium text-foreground">Manual Setup Key (Base32)</p>
+                        <code className="mt-1.5 block break-all font-mono text-sm tracking-wider text-primary">
+                          {enrollTotpSecret}
+                        </code>
+                        <p className="mt-1.5 text-muted-foreground">
+                          Add this key to your authenticator app, then enter the 6-digit code below.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+                        {enrollBusy
+                          ? "Generating authenticator setup key…"
+                          : "Click retry to generate a new authenticator setup key."}
+                      </div>
+                    )}
+
+                    <Input
+                      label="6-digit authenticator code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={enrollTotpCode}
+                      onChange={(e) => setEnrollTotpCode(e.target.value)}
+                      placeholder="123456"
+                      className="text-center font-mono text-base tracking-widest"
+                    />
+
+                    <div className="flex flex-col gap-2">
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="touch"
+                        disabled={enrollBusy || !enrollTotpSecret}
+                        className="w-full"
+                      >
+                        {enrollBusy ? "Verifying…" : "Verify & Enroll Authenticator"}
+                      </Button>
+                      {!enrollTotpSecret ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="touch"
+                          disabled={enrollBusy}
+                          className="w-full"
+                          onClick={() => void beginInlineMfaTotpEnroll()}
+                        >
+                          Generate Setup Key
+                        </Button>
+                      ) : null}
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleInlineMfaPasskeyEnroll} className="space-y-3.5" noValidate>
+                    <Input
+                      label="Passkey label"
+                      type="text"
+                      value={enrollPasskeyLabel}
+                      onChange={(e) => setEnrollPasskeyLabel(e.target.value)}
+                      placeholder="MacBook Touch ID / Security Key"
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="touch"
+                      disabled={enrollBusy}
+                      className="w-full"
+                    >
+                      <Fingerprint className="size-4" aria-hidden="true" />
+                      <span>{enrollBusy ? "Waiting for authenticator…" : "Enroll Passkey"}</span>
+                    </Button>
+                  </form>
+                )}
+
+                <div className="border-t border-border pt-3 text-center">
+                  <a
+                    href="/#settings"
+                    className="inline-flex min-h-11 items-center justify-center rounded-lg px-3 text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    Or finish MFA setup in Security Settings
+                  </a>
+                </div>
+              </div>
+            )
           ) : null}
 
           {/* MODE 3: 2FA CHALLENGE STEP */}

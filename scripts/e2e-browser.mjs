@@ -506,7 +506,11 @@ async function runScenario1(baseUrl) {
   const loginUrl = ab(["get", "url"]);
   assert(loginUrl.includes("/login"), `Expected browser URL to include /login, got ${loginUrl}`);
 
-  // Switch to Operator Bootstrap tab
+  // Wait for Astro island hydration before clicking Operator Bootstrap tab
+  await waitForCondition('Boolean(document.querySelector("astro-island:not([ssr])"))', {
+    timeoutMs: 10_000,
+    label: "login island hydration",
+  });
   ab(["find", "role", "tab", "click", "--name", "Operator Bootstrap"]);
   await waitForCondition('Boolean(document.querySelector("#bootstrap-secret"))', {
     label: "Operator Bootstrap form fields",
@@ -811,9 +815,9 @@ async function runScenario4() {
     `(() => {
       const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
         .map((el) => el.textContent ?? "")
-        .join(" ");
-      const full = (alerts + " " + (document.body?.innerText ?? "")).toLowerCase();
-      return full.includes("anti-lockout") || full.includes("cannot match") || full.includes("same");
+        .join(" ")
+        .toLowerCase();
+      return alerts.includes("anti-lockout") || alerts.includes("cannot match") || alerts.includes("same") || alerts.includes("locked");
     })()`,
     { timeoutMs: 15_000, label: "recovery email anti-lockout rejection" },
   );

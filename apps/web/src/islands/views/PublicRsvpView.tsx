@@ -42,26 +42,9 @@ export interface PublicRsvpViewProps {
   initialInvitation?: PublicRsvpInvitation;
 }
 
-function buildFallbackInvitation(token: string): PublicRsvpInvitation {
-  const shortId = token.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12) || "sync-room";
-
-  return {
-    token,
-    eventTitle: "Quarterly Architecture & Deliverability Review",
-    startsAt: "2026-11-29T16:00:00.000Z",
-    endsAt: "2026-11-29T16:45:00.000Z",
-    timezone: "UTC",
-    organizerName: "Alex Rivera",
-    organizerEmail: "alex@partner-example.org",
-    organizerAuthAligned: false,
-    attendeeEmail: "guest@recipient-example.com",
-    location: "Tower Video Room",
-    videoMeetingUrl: `/meet/${shortId}`,
-    description:
-      "Review outbound transport failover, DMARC alignment posture, and next sprint milestones.",
-    currentStatus: null,
-    expired: token.toLowerCase() === "expired",
-  };
+interface RsvpLoadError {
+  kind: "expired" | "not_found" | "error";
+  message: string;
 }
 
 function isSafeMeetingHref(url: string | null): string | null {
@@ -165,10 +148,19 @@ export function PublicRsvpView({
 }: PublicRsvpViewProps) {
   const [dark, setDark] = useState(false);
   const [hydrated, setHydrated] = useState(false);
-  const [invitation, setInvitation] = useState<PublicRsvpInvitation>(
-    () => initialInvitation ?? buildFallbackInvitation(token),
+  const [invitation, setInvitation] = useState<PublicRsvpInvitation | null>(() =>
+    initialInvitation && !initialInvitation.expired ? initialInvitation : null,
   );
-  const [loading, setLoading] = useState(!initialInvitation && token.length > 0);
+  const [loadError, setLoadError] = useState<RsvpLoadError | null>(() => {
+    if (initialInvitation?.expired) {
+      return { kind: "expired", message: "This invitation link has expired." };
+    }
+    if (!initialInvitation && !token.trim()) {
+      return { kind: "not_found", message: "Invitation not found or invalid." };
+    }
+    return null;
+  });
+  const [loading, setLoading] = useState(!initialInvitation && token.trim().length > 0);
   const [note, setNote] = useState("");
   const [submittingStatus, setSubmittingStatus] = useState<RsvpStatus | null>(null);
   const [confirmedStatus, setConfirmedStatus] = useState<RsvpStatus | null>(
@@ -184,12 +176,14 @@ export function PublicRsvpView({
   }, []);
 
   useEffect(() => {
-    if (initialInvitation || !token) {
+    if (initialInvitation || !token.trim()) {
       setLoading(false);
       return;
     }
 
     let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
 
     async function loadInvitation() {
       try {
@@ -199,26 +193,71 @@ export function PublicRsvpView({
         if (cancelled) return;
 
         if (res.status === 410) {
-          setInvitation((prev) => ({ ...prev, expired: true }));
+          setInvitation(null);
+          setLoadError({ kind: "expired", message: "This invitation link has expired." });
           return;
         }
-        if (res.ok) {
-          const data = (await res.json()) as { invitation?: Partial<PublicRsvpInvitation> };
-          if (data.invitation) {
-            const loaded = data.invitation;
-            setInvitation((prev) => ({
-              ...prev,
-              ...loaded,
-              token,
-              organizerAuthAligned: Boolean(loaded.organizerAuthAligned),
-            }));
-            if (loaded.currentStatus) {
-              setConfirmedStatus(loaded.currentStatus);
-            }
-          }
+        if (res.status === 404 || res.status === 400) {
+          setInvitation(null);
+          setLoadError({ kind: "not_found", message: "Invitation not found or invalid." });
+          return;
+        }
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+          setInvitation(null);
+          setLoadError({
+            kind: "error",
+            message: errData?.error ?? "Unable to load this invitation right now.",
+          });
+          return;
+        }
+
+        const data = (await res.json()) as {
+          invitation?: Partial<PublicRsvpInvitation>;
+        } & Partial<PublicRsvpInvitation>;
+        const loaded = data.invitation ?? data;
+        if (!loaded || typeof loaded.eventTitle !== "string") {
+          setInvitation(null);
+          setLoadError({ kind: "not_found", message: "Invitation not found or invalid." });
+          return;
+        }
+        if (loaded.expired) {
+          setInvitation(null);
+          setLoadError({ kind: "expired", message: "This invitation link has expired." });
+          return;
+        }
+
+        const resolved: PublicRsvpInvitation = {
+          token,
+          eventTitle: loaded.eventTitle,
+          startsAt: typeof loaded.startsAt === "string" ? loaded.startsAt : "",
+          endsAt: typeof loaded.endsAt === "string" ? loaded.endsAt : "",
+          timezone: typeof loaded.timezone === "string" ? loaded.timezone : "UTC",
+          organizerName:
+            typeof loaded.organizerName === "string" ? loaded.organizerName : "Event Organizer",
+          organizerEmail: typeof loaded.organizerEmail === "string" ? loaded.organizerEmail : "",
+          organizerAuthAligned: Boolean(loaded.organizerAuthAligned),
+          attendeeEmail: typeof loaded.attendeeEmail === "string" ? loaded.attendeeEmail : "",
+          location: typeof loaded.location === "string" ? loaded.location : "",
+          videoMeetingUrl:
+            typeof loaded.videoMeetingUrl === "string" ? loaded.videoMeetingUrl : null,
+          description: typeof loaded.description === "string" ? loaded.description : "",
+          currentStatus: loaded.currentStatus ?? null,
+          expired: false,
+        };
+        setInvitation(resolved);
+        setLoadError(null);
+        if (resolved.currentStatus) {
+          setConfirmedStatus(resolved.currentStatus);
         }
       } catch {
-        // Fallback invitation remains rendered for offline/preview contexts.
+        if (!cancelled) {
+          setInvitation(null);
+          setLoadError({
+            kind: "error",
+            message: "Unable to reach the server to load this invitation. Please try again.",
+          });
+        }
       } finally {
         if (!cancelled) {
           setLoading(false);
@@ -242,6 +281,7 @@ export function PublicRsvpView({
   }
 
   async function handleSubmitRsvp(status: RsvpStatus) {
+    if (!invitation) return;
     setErrorMessage(null);
 
     const trimmedNote = note.trim();
@@ -264,12 +304,18 @@ export function PublicRsvpView({
       });
 
       if (res.status === 410) {
-        setInvitation((prev) => ({ ...prev, expired: true }));
-        setErrorMessage("This one-time RSVP link has expired.");
+        setInvitation(null);
+        setLoadError({ kind: "expired", message: "This invitation link has expired." });
         return;
       }
 
-      if (res.status === 400 || res.status === 422) {
+      if (res.status === 404) {
+        setInvitation(null);
+        setLoadError({ kind: "not_found", message: "Invitation not found or invalid." });
+        return;
+      }
+
+      if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setErrorMessage(body.error ?? "Unable to record your RSVP response.");
         return;
@@ -279,17 +325,16 @@ export function PublicRsvpView({
       setConfirmedNote(trimmedNote);
       setConfirmedAt(new Date().toISOString());
     } catch {
-      // Allow clean confirmation preview when backend endpoint is not reachable in standalone mode.
-      setConfirmedStatus(status);
-      setConfirmedNote(trimmedNote);
-      setConfirmedAt(new Date().toISOString());
+      setErrorMessage("Network error while submitting your RSVP. Please try again.");
     } finally {
       setSubmittingStatus(null);
     }
   }
 
-  const schedule = formatEventSchedule(invitation.startsAt, invitation.endsAt, hydrated);
-  const safeVideoHref = isSafeMeetingHref(invitation.videoMeetingUrl);
+  const schedule = invitation
+    ? formatEventSchedule(invitation.startsAt, invitation.endsAt, hydrated)
+    : null;
+  const safeVideoHref = invitation ? isSafeMeetingHref(invitation.videoMeetingUrl) : null;
   const isExternalVideo = Boolean(safeVideoHref?.startsWith("https://"));
   const statusMeta = confirmedStatus ? getStatusMeta(confirmedStatus) : null;
 
@@ -327,18 +372,54 @@ export function PublicRsvpView({
       {/* Centered RSVP Card */}
       <div className="mx-auto my-6 w-full max-w-lg">
         <Card className="p-5 shadow-md sm:p-7">
-          {invitation.expired ? (
-            <div className="space-y-4 text-center">
-              <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-state-warning-bg text-state-warning">
-                <Clock className="size-6" aria-hidden="true" />
+          {loading ? (
+            <div className="space-y-4 py-4 text-center">
+              <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted text-primary">
+                <Calendar className="size-6" aria-hidden="true" />
               </div>
               <div className="space-y-1.5">
                 <h1 className="text-xl font-semibold tracking-tight text-foreground">
-                  RSVP link expired
+                  Loading invitation…
                 </h1>
                 <p className="text-sm text-muted-foreground">
-                  This one-time calendar invitation link is no longer valid. Ask the organizer to
-                  resend the invitation if you still need to respond.
+                  Verifying your one-time calendar RSVP link.
+                </p>
+              </div>
+            </div>
+          ) : loadError || !invitation || !schedule ? (
+            <div
+              role={loadError?.kind === "expired" ? "status" : "alert"}
+              className="space-y-4 text-center"
+            >
+              <div
+                className={cn(
+                  "mx-auto flex size-12 items-center justify-center rounded-xl",
+                  loadError?.kind === "expired"
+                    ? "bg-state-warning-bg text-state-warning"
+                    : "bg-destructive/10 text-destructive",
+                )}
+              >
+                {loadError?.kind === "expired" ? (
+                  <Clock className="size-6" aria-hidden="true" />
+                ) : (
+                  <XCircle className="size-6" aria-hidden="true" />
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  {loadError?.kind === "expired"
+                    ? "RSVP link expired"
+                    : loadError?.kind === "not_found"
+                      ? "Invitation not found"
+                      : "Unable to load invitation"}
+                </h1>
+                <p className="text-sm font-medium text-foreground">
+                  {loadError?.message ?? "Invitation not found or invalid."}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {loadError?.kind === "expired"
+                    ? "Ask the organizer to resend the invitation if you still need to respond."
+                    : "Check that you copied the full invitation link or ask the organizer for a new one."}
                 </p>
               </div>
             </div>

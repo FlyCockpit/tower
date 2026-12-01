@@ -292,3 +292,61 @@ export interface AuthChallengeView {
   allowedMethods: StepUpMethod[];
   issuedAt: string;
 }
+
+export const forgotPasswordSchema = z.object({
+  email: z.string().email().max(254),
+});
+
+export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
+
+export const resetPasswordSchema = z.object({
+  token: z.string().min(24).max(256),
+  newPassword: z.string().min(12).max(256),
+});
+
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
+
+export const adminUpdateUserSchema = z.object({
+  email: z.string().email().max(254).optional(),
+  displayName: z.string().trim().min(1).max(120).optional(),
+  role: presetRoleSchema.optional(),
+  disabled: z.boolean().optional(),
+  mfaRequired: z.boolean().optional(),
+  localOverride: z.boolean().optional(),
+  directoryOptIn: z.boolean().optional(),
+  directoryDepartment: z.string().max(120).optional(),
+  directoryTitle: z.string().max(120).optional(),
+});
+
+export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
+
+export const selfProfileUpdateSchema = z.object({
+  displayName: z.string().trim().min(1).max(120).optional(),
+  directoryVisible: z.boolean().optional(),
+  directoryOptIn: z.boolean().optional(),
+  department: z.string().max(120).optional(),
+  title: z.string().max(120).optional(),
+});
+
+export type SelfProfileUpdateInput = z.infer<typeof selfProfileUpdateSchema>;
+
+export const emergencyRevokeAllSchema = z.object({
+  stepUpProof: idSchema.optional(),
+  stepUpProofId: idSchema.optional(),
+  confirmPhrase: z.string().max(64).optional(),
+  password: z.string().min(1).max(256).optional(),
+  keepCurrentSession: z.boolean().default(false),
+});
+
+export type EmergencyRevokeAllInput = z.infer<typeof emergencyRevokeAllSchema>;
+
+export const breakGlassIpResetSchema = z.object({
+  bootstrapSecret: z.string().min(1).max(256),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(256),
+  totpCode: totpCodeSchema.optional(),
+  allowCidr: cidrSchema.optional(),
+  clearExisting: z.boolean().default(true),
+});
+
+export type BreakGlassIpResetInput = z.infer<typeof breakGlassIpResetSchema>;

@@ -1,0 +1,18 @@
+---
+export const prerender = false;
+
+import InviteAcceptView from "../../islands/views/InviteAcceptView.tsx";
+import Layout from "../../layouts/Layout.astro";
+
+const token = Astro.params.token ?? "";
+---
+
+<Layout title="Accept Invitation — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="invite-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-background text-foreground"
+  >
+    <InviteAcceptView client:load token={token} />
+  </main>
+</Layout>

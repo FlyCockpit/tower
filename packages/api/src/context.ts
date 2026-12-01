@@ -18,6 +18,7 @@ import {
   type PrivateEs256Jwk,
   type PublicEs256Jwk,
   randomBytes,
+  resolveKekRing,
   type SealedEnvelope,
   sealAesGcm,
   sha256Hex,
@@ -172,6 +173,28 @@ export function isDemoModeAllowed(
   return options.db !== undefined || options.seedDemo === true;
 }
 
+export function getRoleRank(role: string): number {
+  switch (role) {
+    case "super_admin":
+    case "owner":
+    case "admin":
+      return 100;
+    case "mail_admin":
+      return 80;
+    case "compliance_manager":
+    case "hold_manager":
+    case "dsar_operator":
+    case "dlp_reviewer":
+      return 60;
+    case "helpdesk":
+      return 40;
+    case "user":
+      return 10;
+    default:
+      return 0;
+  }
+}
+
 export function isAdminOrOwner(actor: ActorContext): boolean {
   const role = actor.user.role as string;
   return role === "super_admin" || role === "owner" || role === "admin";
@@ -179,6 +202,10 @@ export function isAdminOrOwner(actor: ActorContext): boolean {
 
 export function requireInteractiveSession(actor: ActorContext | null): boolean {
   return actor !== null && (actor.kind === "session" || actor.kind === "demo");
+}
+
+export function requireInteractiveAdmin(actor: ActorContext | null): boolean {
+  return actor !== null && requireInteractiveSession(actor) && isAdminOrOwner(actor);
 }
 
 export function getScopesForRole(role: string): Set<string> {
@@ -319,27 +346,43 @@ export function isClientIpAllowed(clientIp: string | null, allowlist: readonly s
   return allowlist.some((entry) => isIpMatchingEntry(clientIp, entry));
 }
 
-function isTowerApiAudience(audience: string, requestOrigin: string): boolean {
+export function isMcpAudience(audience: string, requestOrigin: string): boolean {
   const normalized = audience.trim().replace(/\/+$/, "");
   const normalizedOrigin = requestOrigin.trim().replace(/\/+$/, "");
+  return normalized === `${normalizedOrigin}/mcp`;
+}
+
+export function isDavAudience(audience: string, requestOrigin: string): boolean {
+  const normalized = audience.trim().replace(/\/+$/, "");
+  const normalizedOrigin = requestOrigin.trim().replace(/\/+$/, "");
+  return normalized === `${normalizedOrigin}/dav` || normalized === `${normalizedOrigin}/api/v1`;
+}
+
+export function isTowerApiAudience(audience: string, requestOrigin: string): boolean {
+  const normalized = audience.trim().replace(/\/+$/, "");
+  const normalizedOrigin = requestOrigin.trim().replace(/\/+$/, "");
+  if (normalized === `${normalizedOrigin}/mcp` || normalized === `${normalizedOrigin}/dav`) {
+    return false;
+  }
   return (
     normalized === normalizedOrigin ||
     normalized === `${normalizedOrigin}/api` ||
+    normalized === `${normalizedOrigin}/api/v1` ||
     normalized === "tower:api"
   );
 }
 
 async function unwrapMailboxDek(
-  encKey: string,
+  encKeys: readonly string[],
   mailboxId: string,
   wrappedJson: string,
 ): Promise<string> {
+  let envelope: SealedEnvelope;
   try {
-    const envelope = JSON.parse(wrappedJson) as SealedEnvelope;
+    envelope = JSON.parse(wrappedJson) as SealedEnvelope;
     if (envelope?.v !== 1 || typeof envelope.ct !== "string" || typeof envelope.iv !== "string") {
       throw new Error("Invalid DEK envelope format");
     }
-    return await openAesGcmText(encKey, envelope, `mailbox_dek:${mailboxId}`);
   } catch {
     throw new TowerHttpError(
       503,
@@ -347,6 +390,19 @@ async function unwrapMailboxDek(
       "DEK_UNWRAP_FAILED",
     );
   }
+
+  for (const key of encKeys) {
+    try {
+      return await openAesGcmText(key, envelope, `mailbox_dek:${mailboxId}`);
+    } catch {
+      // Try next KEK in ring (e.g., TOWER_KEK_PREVIOUS)
+    }
+  }
+  throw new TowerHttpError(
+    503,
+    "Mailbox encryption key could not be unwrapped",
+    "DEK_UNWRAP_FAILED",
+  );
 }
 
 export class TowerRuntime {
@@ -528,7 +584,7 @@ export class TowerRuntime {
     const cached = this.#mailboxDeks.get(mailboxId);
     if (cached) return cached;
 
-    const encKey = await this.getEncryptionKey();
+    const kekRing = await this.getEncryptionKeyRing();
     const mailbox = await repos.mail.getMailboxById(mailboxId);
     if (!mailbox) {
       throw new TowerHttpError(404, "Mailbox not found", "MAILBOX_NOT_FOUND");
@@ -536,13 +592,18 @@ export class TowerRuntime {
 
     const existingWrapped = mailbox.wrappedDekJson?.trim() ?? "";
     if (existingWrapped && existingWrapped !== "{}") {
-      const dek = await unwrapMailboxDek(encKey, mailboxId, existingWrapped);
+      const dek = await unwrapMailboxDek(kekRing.keys, mailboxId, existingWrapped);
       this.#mailboxDeks.set(mailboxId, dek);
       return dek;
     }
 
     const candidateDek = generateStorageDek();
-    const sealed = await sealAesGcm(encKey, "kek_v1", candidateDek, `mailbox_dek:${mailboxId}`);
+    const sealed = await sealAesGcm(
+      kekRing.primary,
+      "kek_v1",
+      candidateDek,
+      `mailbox_dek:${mailboxId}`,
+    );
     const claim = await repos.mail.claimMailboxDek(mailboxId, JSON.stringify(sealed));
     if (claim.claimed) {
       this.#mailboxDeks.set(mailboxId, candidateDek);
@@ -557,7 +618,7 @@ export class TowerRuntime {
         "DEK_PROVISION_FAILED",
       );
     }
-    const winningDek = await unwrapMailboxDek(encKey, mailboxId, winningWrapped);
+    const winningDek = await unwrapMailboxDek(kekRing.keys, mailboxId, winningWrapped);
     this.#mailboxDeks.set(mailboxId, winningDek);
     return winningDek;
   }
@@ -655,38 +716,60 @@ export class TowerRuntime {
     };
   }
 
-  async getEncryptionKey(): Promise<string> {
-    if (!this.#encryptionKeyPromise) {
-      const promise = (async () => {
-        const env = this.getEnv();
-        const envRec = env as Record<string, unknown>;
-        const rawEncKey =
-          typeof envRec.TOWER_ENCRYPTION_KEY === "string" ? envRec.TOWER_ENCRYPTION_KEY.trim() : "";
-        const seed =
-          rawEncKey || env.TOWER_KEK_PRIMARY?.trim() || env.TOWER_AUTH_SECRET?.trim() || "";
-        if (seed.length >= 16) {
-          const digest = new Uint8Array(
-            await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed)),
-          );
-          return toBase64Url(digest);
-        }
-        if (env.TOWER_DB && !isDemoModeAllowed(env, this.#options)) {
-          throw new TowerHttpError(
-            503,
-            "TOWER_ENCRYPTION_KEY (or TOWER_KEK_PRIMARY) must be configured when TOWER_DB is bound",
-            "ENCRYPTION_KEY_UNCONFIGURED",
-          );
-        }
-        return generateKey256();
-      })();
-      this.#encryptionKeyPromise = promise;
-      promise.catch(() => {
-        if (this.#encryptionKeyPromise === promise) {
-          this.#encryptionKeyPromise = null;
-        }
-      });
+  async getEncryptionKeyRing(): Promise<{ primary: string; keys: string[] }> {
+    const env = this.getEnv();
+    const envRec = env as Record<string, unknown>;
+    const ring = await resolveKekRing({
+      TOWER_ENCRYPTION_KEY:
+        typeof envRec.TOWER_ENCRYPTION_KEY === "string" ? envRec.TOWER_ENCRYPTION_KEY : undefined,
+      TOWER_KEK_PRIMARY: env.TOWER_KEK_PRIMARY,
+      TOWER_KEK_PREVIOUS:
+        typeof envRec.TOWER_KEK_PREVIOUS === "string" ? envRec.TOWER_KEK_PREVIOUS : undefined,
+      TOWER_AUTH_SECRET: env.TOWER_AUTH_SECRET,
+    });
+    if (ring.primary) {
+      return { primary: ring.primary, keys: ring.keys };
     }
-    return this.#encryptionKeyPromise;
+    if (env.TOWER_DB && !isDemoModeAllowed(env, this.#options)) {
+      throw new TowerHttpError(
+        503,
+        "TOWER_ENCRYPTION_KEY (or TOWER_KEK_PRIMARY) must be configured when TOWER_DB is bound",
+        "ENCRYPTION_KEY_UNCONFIGURED",
+      );
+    }
+    if (!this.#encryptionKeyPromise) {
+      this.#encryptionKeyPromise = Promise.resolve(generateKey256());
+    }
+    const ephemeral = await this.#encryptionKeyPromise;
+    return {
+      primary: ephemeral,
+      keys: [ephemeral, ...ring.keys.filter((k) => k !== ephemeral)],
+    };
+  }
+
+  async openWithKekRing(envelopeInput: string | SealedEnvelope, aad: string): Promise<string> {
+    const envelope: SealedEnvelope =
+      typeof envelopeInput === "string"
+        ? (JSON.parse(envelopeInput) as SealedEnvelope)
+        : envelopeInput;
+    if (envelope?.v !== 1 || typeof envelope.ct !== "string" || typeof envelope.iv !== "string") {
+      throw new Error("Invalid sealed envelope format");
+    }
+    const ring = await this.getEncryptionKeyRing();
+    let lastError: unknown;
+    for (const key of ring.keys) {
+      try {
+        return await openAesGcmText(key, envelope, aad);
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError ?? new Error("Failed to unwrap envelope with any KEK in ring");
+  }
+
+  async getEncryptionKey(): Promise<string> {
+    const ring = await this.getEncryptionKeyRing();
+    return ring.primary;
   }
 
   async getSigningKeyPair(): Promise<Es256KeyPair> {
@@ -710,8 +793,10 @@ export class TowerRuntime {
             }>();
           if (row) {
             try {
-              const envObj = JSON.parse(row.private_key_envelope_json) as SealedEnvelope;
-              const privateJson = await openAesGcmText(encKey, envObj, `idp_key:${row.kid}`);
+              const privateJson = await this.openWithKekRing(
+                row.private_key_envelope_json,
+                `idp_key:${row.kid}`,
+              );
               const privateJwk = JSON.parse(privateJson) as PrivateEs256Jwk;
               const publicJwk = JSON.parse(row.public_jwk_json) as Es256KeyPair["publicJwk"];
               return { kid: row.kid, publicJwk, privateJwk };
@@ -847,6 +932,63 @@ export class TowerRuntime {
     return this.#signingCertPemPromise;
   }
 
+  async #enforceGlobalIpAllowlists(
+    c: Context,
+    env: TowerEnvBindings,
+    repos: TowerRepositories,
+    actor: ActorContext,
+  ): Promise<void> {
+    const allRules = await repos.auth.listIpAllowlists();
+    if (allRules.length === 0) return;
+
+    const orgCidrs = allRules.filter((r) => r.enabled && r.scopeType === "org").map((r) => r.cidr);
+    const adminCidrs = allRules
+      .filter((r) => r.enabled && r.scopeType === "admin")
+      .map((r) => r.cidr);
+    const credentialCidrs = actor.credentialId
+      ? allRules
+          .filter(
+            (r) => r.enabled && r.scopeType === "credential" && r.scopeId === actor.credentialId,
+          )
+          .map((r) => r.cidr)
+      : [];
+
+    if (orgCidrs.length === 0 && adminCidrs.length === 0 && credentialCidrs.length === 0) return;
+
+    const clientIp = extractTrustedClientIp(c, env);
+    if (orgCidrs.length > 0 && !isClientIpAllowed(clientIp, orgCidrs)) {
+      throw new TowerHttpError(
+        403,
+        "Client IP is not permitted by organization IP allowlist",
+        "IP_ALLOWLIST_DENIED",
+      );
+    }
+
+    if (adminCidrs.length > 0) {
+      let isAdminPath = false;
+      try {
+        isAdminPath = new URL(c.req.url).pathname.startsWith("/api/v1/admin");
+      } catch {
+        isAdminPath = false;
+      }
+      if ((isAdminOrOwner(actor) || isAdminPath) && !isClientIpAllowed(clientIp, adminCidrs)) {
+        throw new TowerHttpError(
+          403,
+          "Client IP is not permitted by admin IP allowlist",
+          "IP_ALLOWLIST_DENIED",
+        );
+      }
+    }
+
+    if (credentialCidrs.length > 0 && !isClientIpAllowed(clientIp, credentialCidrs)) {
+      throw new TowerHttpError(
+        403,
+        "Client IP is not permitted by credential IP allowlist",
+        "IP_ALLOWLIST_DENIED",
+      );
+    }
+  }
+
   async resolveActor(
     c: Context,
     repos: TowerRepositories,
@@ -857,11 +999,35 @@ export class TowerRuntime {
       allowRpOidcToken?: boolean;
       rejectCookie?: boolean;
       rejectDevicePassword?: boolean;
+      requireMcpAudience?: boolean;
+      allowedAudience?: "api" | "mcp" | "dav";
     } = {},
+  ): Promise<ActorContext | null> {
+    const env = this.getEnv();
+    const actor = await this.#resolveActorInternal(c, repos, env, options);
+    if (actor) {
+      await this.#enforceGlobalIpAllowlists(c, env, repos, actor);
+    }
+    return actor;
+  }
+
+  async #resolveActorInternal(
+    c: Context,
+    repos: TowerRepositories,
+    env: TowerEnvBindings,
+    options: {
+      allowDemoFallback?: boolean;
+      allowBasic?: boolean;
+      allowScim?: boolean;
+      allowRpOidcToken?: boolean;
+      rejectCookie?: boolean;
+      rejectDevicePassword?: boolean;
+      requireMcpAudience?: boolean;
+      allowedAudience?: "api" | "mcp" | "dav";
+    },
   ): Promise<ActorContext | null> {
     const authHeader = c.req.header("Authorization") ?? "";
     const now = nowIso();
-    const env = this.getEnv();
 
     // 1. Authorization: Bearer <token>
     if (authHeader.startsWith("Bearer ")) {
@@ -869,10 +1035,10 @@ export class TowerRuntime {
       if (rawToken.length < 8) return null;
       const tokenHash = await sha256Hex(rawToken);
 
-      // 1a. API Key / Device Password
+      // 1a. API Key (device_password is ONLY permitted via HTTP Basic auth for JMAP/DAV/SMTP gateway)
       const apiKey = await repos.auth.getActiveApiKeyBySecretHash(tokenHash, now);
       if (apiKey) {
-        if (options.rejectDevicePassword && apiKey.kind === "device_password") {
+        if (apiKey.kind === "device_password") {
           return null;
         }
         if (apiKey.ipAllowlist.length > 0) {
@@ -889,7 +1055,7 @@ export class TowerRuntime {
         if (!user || user.disabled) return null;
         await repos.auth.touchApiKey(apiKey.id, { currentTimestamp: apiKey.lastUsedAt });
         return {
-          kind: apiKey.kind === "device_password" ? "device_password" : "api_key",
+          kind: "api_key",
           user,
           apiKey,
           credentialId: apiKey.id,
@@ -914,14 +1080,61 @@ export class TowerRuntime {
           return null;
         }
 
-        const requestOrigin = new URL(c.req.url).origin;
+        const reqUrl = new URL(c.req.url);
+        const requestOrigin = reqUrl.origin;
+        const requestPath = reqUrl.pathname;
+        const audienceMatchesMcp = isMcpAudience(oauthToken.audience, requestOrigin);
+        const audienceMatchesDav = isDavAudience(oauthToken.audience, requestOrigin);
         const audienceMatchesTower = isTowerApiAudience(oauthToken.audience, requestOrigin);
-        if (!audienceMatchesTower && !options.allowRpOidcToken) {
-          return null;
+        const isDavPath =
+          requestPath === "/dav" ||
+          requestPath.startsWith("/dav/") ||
+          requestPath === "/.well-known/caldav" ||
+          requestPath === "/.well-known/carddav";
+        const effectiveAudience =
+          options.allowedAudience ??
+          (options.requireMcpAudience ? "mcp" : isDavPath ? "dav" : "api");
+
+        if (effectiveAudience === "mcp") {
+          if (!audienceMatchesMcp) {
+            throw new TowerHttpError(401, "invalid_audience", "invalid_audience");
+          }
+        } else if (effectiveAudience === "dav") {
+          if (
+            audienceMatchesMcp ||
+            (!audienceMatchesDav && !audienceMatchesTower && !options.allowRpOidcToken)
+          ) {
+            throw new TowerHttpError(
+              401,
+              "OAuth token audience is not permitted for DAV endpoints",
+              "INVALID_AUDIENCE",
+            );
+          }
+        } else {
+          if (audienceMatchesMcp) {
+            return null;
+          }
+          if (!audienceMatchesTower && !options.allowRpOidcToken) {
+            return null;
+          }
         }
 
         const user = await repos.auth.getUserById(oauthToken.userId);
         if (!user || user.disabled) return null;
+
+        // Enforce live OAuth consent narrowing & revocation on every token verification
+        const liveConsent = await repos.auth.getLatestConsentForAppUser(
+          oauthToken.appId,
+          oauthToken.userId,
+          oauthToken.audience,
+        );
+        if (liveConsent?.revokedAt) {
+          return null;
+        }
+        const liveConsentScopes = liveConsent ? new Set<string>(liveConsent.scopes) : null;
+        const liveConsentMailboxes = liveConsent
+          ? new Set<string>(liveConsent.mailboxAllowlist)
+          : null;
 
         const appAllowedScopes = new Set<string>(appRecord.allowedScopes);
         if (appRecord.allowedGrants.includes("refresh_token")) {
@@ -931,13 +1144,35 @@ export class TowerRuntime {
         const boundedScopes = new Set<string>();
         for (const s of oauthToken.scopes) {
           if (!appAllowedScopes.has(s)) continue;
+          if (liveConsentScopes && !liveConsentScopes.has(s)) continue;
           if (OIDC_PASSTHROUGH_SCOPES.has(s) || roleScopes.has(s)) {
             boundedScopes.add(s);
           }
         }
 
-        // SEC-02: Bind mailbox access strictly to the token's persisted mailbox_allowlist_json (default-deny []).
-        const mailboxAllowlist = audienceMatchesTower ? [...oauthToken.mailboxAllowlist] : [];
+        // SEC-02: Bind mailbox access strictly to the token's persisted mailbox_allowlist_json
+        // intersected with live consent (default-deny []).
+        const rawMailboxes =
+          audienceMatchesTower || (effectiveAudience === "mcp" && audienceMatchesMcp)
+            ? [...oauthToken.mailboxAllowlist]
+            : [];
+        const mailboxAllowlist = liveConsentMailboxes
+          ? rawMailboxes.filter((id) => liveConsentMailboxes.has(id))
+          : rawMailboxes;
+
+        // Hydrate collection_grants_json from idp_tokens intersected with live consent
+        const tokenCollectionGrants = await repos.auth.getIdpTokenCollectionGrants(oauthToken.id);
+        const effectiveCollectionGrants: Record<string, "read" | "write"> = {};
+        for (const [collectionId, tokenAccess] of Object.entries(tokenCollectionGrants)) {
+          if (liveConsent) {
+            const consentAccess = liveConsent.collectionGrants[collectionId];
+            if (!consentAccess) continue;
+            effectiveCollectionGrants[collectionId] =
+              tokenAccess === "write" && consentAccess === "write" ? "write" : "read";
+          } else {
+            effectiveCollectionGrants[collectionId] = tokenAccess;
+          }
+        }
 
         return {
           kind: "oauth",
@@ -946,26 +1181,101 @@ export class TowerRuntime {
           credentialId: oauthToken.id,
           scopes: boundedScopes,
           mailboxAllowlist,
-          collectionGrants: {},
+          collectionGrants: effectiveCollectionGrants,
           mfaMethods: [],
         };
       }
 
-      // 1c. First-Class Agent Identity Credential
-      const agentCred = await repos.db
+      // 1c. First-Class Agent Identity Credential (independently indexed current + overlap lookups)
+      let agentCred = await repos.db
         .prepare(
-          `SELECT id, agent_id, scopes_json
+          `SELECT id, agent_id, scopes_json, collection_grants_json, last_used_at
            FROM agent_credentials
-           WHERE secret_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+           WHERE secret_hash = ?
+             AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > ?)`,
         )
         .bind(tokenHash, now)
-        .first<{ id: string; agent_id: string; scopes_json: string }>();
+        .first<{
+          id: string;
+          agent_id: string;
+          scopes_json: string;
+          collection_grants_json?: string;
+          last_used_at: string | null;
+        }>();
+      if (!agentCred) {
+        agentCred = await repos.db
+          .prepare(
+            `SELECT id, agent_id, scopes_json, collection_grants_json, last_used_at
+             FROM agent_credentials
+             WHERE previous_secret_hash = ?
+               AND overlap_expires_at IS NOT NULL
+               AND overlap_expires_at > ?
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)`,
+          )
+          .bind(tokenHash, now, now)
+          .first<{
+            id: string;
+            agent_id: string;
+            scopes_json: string;
+            collection_grants_json?: string;
+            last_used_at: string | null;
+          }>();
+      }
       if (agentCred) {
         const agent = await repos.chat.getAgentById(agentCred.agent_id);
         if (!agent) return null;
+        if (agent.paused) {
+          let pathname = "";
+          try {
+            pathname = new URL(c.req.url).pathname;
+          } catch {
+            pathname = "";
+          }
+          if (c.req.method.toUpperCase() === "PATCH" && pathname === `/api/v1/agents/${agent.id}`) {
+            throw new TowerHttpError(
+              403,
+              "Agents cannot unpause themselves; ask your sponsor or an admin",
+              "AGENT_SELF_UNPAUSE_FORBIDDEN",
+            );
+          }
+          throw new TowerHttpError(
+            403,
+            "Agent is paused and cannot access Tower APIs",
+            "AGENT_PAUSED",
+          );
+        }
         const sponsor = await repos.auth.getUserById(agent.sponsorUserId);
         if (!sponsor || sponsor.disabled) return null;
+        const touchCutoff = new Date(Date.now() - 5 * 60_000).toISOString();
+        if (!agentCred.last_used_at || agentCred.last_used_at < touchCutoff) {
+          await repos.db
+            .prepare(
+              `UPDATE agent_credentials
+               SET last_used_at = ?
+               WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)`,
+            )
+            .bind(now, agentCred.id, touchCutoff)
+            .run();
+        }
         const scopes = JSON.parse(agentCred.scopes_json) as string[];
+        const parsedAgentGrants: Record<string, "read" | "write"> = {};
+        if (agentCred.collection_grants_json) {
+          try {
+            const rawGrants = JSON.parse(agentCred.collection_grants_json) as Record<
+              string,
+              unknown
+            >;
+            for (const [k, v] of Object.entries(rawGrants)) {
+              if ((v === "read" || v === "write") && k.trim().length > 0) {
+                parsedAgentGrants[k.trim()] = v;
+              }
+            }
+          } catch {
+            // Default to empty grants on malformed JSON
+          }
+        }
         return {
           kind: "agent",
           user: sponsor,
@@ -973,7 +1283,7 @@ export class TowerRuntime {
           credentialId: agentCred.id,
           scopes: new Set(scopes),
           mailboxAllowlist: agent.mailboxId ? [agent.mailboxId] : [],
-          collectionGrants: {},
+          collectionGrants: parsedAgentGrants,
           mfaMethods: [],
         };
       }
@@ -1009,7 +1319,7 @@ export class TowerRuntime {
     }
 
     // 2. Authorization: Basic <base64(email:devicePassword)>
-    if (authHeader.startsWith("Basic ") && options.allowBasic) {
+    if (authHeader.startsWith("Basic ") && options.allowBasic && !options.rejectDevicePassword) {
       try {
         const decoded = atob(authHeader.slice(6).trim());
         const colon = decoded.indexOf(":");
@@ -1238,13 +1548,16 @@ export function canAccessMailbox(actor: ActorContext, mailboxId: string): boolea
  * Fail-closed check for whether an actor may view private Bcc headers in EML/mbox exports.
  * - Explicit `?redactBcc=1` / `redactBcc: true` always strips Bcc.
  * - Read-only API credentials (missing `mail:write`) always strip Bcc.
- * - Only mailbox owners, mail/super admins, or `full_access` delegates may receive private Bcc.
+ * - Requires explicit mailbox ownership, `full_access`/`manage` delegation, OR explicit
+ *   compliance scope (`compliance:read` / `compliance:write` / `compliance:review` / `audit:read`)
+ *   on an interactive compliance session (NO ambient admin bypass on normal mail reads).
  */
 export async function canViewPrivateBcc(
   repos: TowerRepositories,
   actor: ActorContext,
   mailboxId: string,
   redactRequested = false,
+  options: { complianceContext?: boolean } = {},
 ): Promise<boolean> {
   if (redactRequested) return false;
   if (!canAccessMailbox(actor, mailboxId)) return false;
@@ -1253,15 +1566,24 @@ export async function canViewPrivateBcc(
   }
   const mailbox = await repos.mail.getMailboxById(mailboxId);
   if (!mailbox) return false;
-  if (
-    mailbox.ownerUserId === actor.user.id ||
-    isAdminOrOwner(actor) ||
-    actor.user.role === "mail_admin"
-  ) {
+  if (mailbox.ownerUserId === actor.user.id) {
     return true;
   }
   const delegation = await repos.mail.getMailboxDelegation(mailboxId, actor.user.id);
-  return delegation?.permission === "full_access" || delegation?.permission === "manage";
+  if (delegation?.permission === "full_access" || delegation?.permission === "manage") {
+    return true;
+  }
+  if (
+    options.complianceContext &&
+    requireInteractiveSession(actor) &&
+    (actor.scopes.has("compliance:read") ||
+      actor.scopes.has("compliance:write") ||
+      actor.scopes.has("compliance:review") ||
+      actor.scopes.has("audit:read"))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isLocalLoopbackHostname(hostname: string): boolean {
@@ -1476,10 +1798,14 @@ export async function resolveAuthorizedMailbox(
   actor: ActorContext,
   requestedMailboxId?: string | null,
   requiredAccess: "read" | "send" | "manage" = "read",
+  options: { allowDisabledAdminOverride?: boolean } = {},
 ): Promise<
   | { mailbox: MailboxRecord; error?: never; status?: never }
   | { mailbox?: never; error: string; status: 403 | 404 }
 > {
+  const canBypassDisabled =
+    options.allowDisabledAdminOverride === true && requireInteractiveAdmin(actor);
+
   if (requestedMailboxId) {
     let mailbox = await repos.mail.getMailboxById(requestedMailboxId);
     // Compatibility alias for legacy UI "mb_primary" ONLY for interactive sessions/demo
@@ -1489,10 +1815,13 @@ export async function resolveAuthorizedMailbox(
       (actor.kind === "session" || actor.kind === "demo")
     ) {
       const owned = await repos.mail.listMailboxesForUser(actor.user.id);
-      mailbox = owned[0] ?? null;
+      mailbox = owned.find((m) => !m.disabled || canBypassDisabled) ?? owned[0] ?? null;
     }
     if (!mailbox) {
       return { error: "Mailbox not found", status: 404 };
+    }
+    if (mailbox.disabled && !canBypassDisabled) {
+      return { error: "Mailbox is disabled", status: 403 };
     }
 
     const authorizedByOwnerOrDelegation = await userHasMailboxAccess(
@@ -1521,7 +1850,12 @@ export async function resolveAuthorizedMailbox(
     ...mailboxes.filter((m) => m.ownerUserId !== actor.user.id),
   ];
 
+  let sawDisabled = false;
   for (const candidate of ownedFirst) {
+    if (candidate.disabled && !canBypassDisabled) {
+      sawDisabled = true;
+      continue;
+    }
     if (actor.mailboxAllowlist !== null && !actor.mailboxAllowlist.includes(candidate.id)) {
       continue;
     }
@@ -1536,6 +1870,9 @@ export async function resolveAuthorizedMailbox(
       error: "Credential has 0 granted mailboxes (default-deny allowlist)",
       status: 403,
     };
+  }
+  if (sawDisabled && mailboxes.every((m) => m.disabled)) {
+    return { error: "Mailbox is disabled", status: 403 };
   }
   if (mailboxes.length > 0) {
     return { error: "Credential not authorized for this mailbox", status: 403 };
@@ -1649,6 +1986,7 @@ export function mapChatMessageToView(
       reactedByMe: r.actorIds.includes(viewerId),
     })),
     replyCount: msg.replyCount,
+    editedAt: msg.editedAt,
     createdAt: msg.createdAt,
   };
 }
@@ -1674,6 +2012,7 @@ export function mapAgentToView(
       visibility: jc.visibility,
     })),
     transportMode: agent.transportMode,
+    webhookUrl: agent.webhookUrl,
     lastActiveAt: agent.lastActiveAt,
   };
 }
@@ -1681,10 +2020,17 @@ export function mapAgentToView(
 export function mapEventToView(evt: CalendarEventRecord): CalendarEventView {
   return {
     id: evt.id,
+    calendarId: evt.calendarId,
     etag: evt.etag,
     title: evt.title,
     startsAt: evt.startsAt,
     endsAt: evt.endsAt,
+    allDay: evt.allDay,
+    timezone: evt.timezone,
+    rrule: evt.rrule,
+    exdates: evt.exdates,
+    privacy: evt.privacy,
+    hideGuestList: evt.hideGuestList,
     location: evt.location,
     description: evt.description,
     attendees: evt.attendees,
@@ -1694,6 +2040,10 @@ export function mapEventToView(evt: CalendarEventRecord): CalendarEventView {
 }
 
 export function mapMeetingToView(mtg: MeetingRoomWithParticipants): MeetingRoomView {
+  const mtgExt = mtg as MeetingRoomWithParticipants & {
+    passcodeHash?: string | null;
+    hasPasscode?: boolean;
+  };
   return {
     id: mtg.id,
     title: mtg.title,
@@ -1702,6 +2052,8 @@ export function mapMeetingToView(mtg: MeetingRoomWithParticipants): MeetingRoomV
     waitingRoomEnabled: mtg.waitingRoomEnabled,
     allowGuests: mtg.allowGuests,
     recordingEnabled: mtg.recordingEnabled,
+    locked: mtg.locked,
+    hasPasscode: Boolean(mtgExt.passcodeHash || mtgExt.hasPasscode),
     joinUrl: `/#meetings/${mtg.id}`,
     participants: mtg.participants.map((p) => ({
       id: p.id,
@@ -1715,11 +2067,14 @@ export function mapMeetingToView(mtg: MeetingRoomWithParticipants): MeetingRoomV
   };
 }
 
-export function mapIdpAppToView(app: IdpApplicationRecord): IdpAppView {
+export function mapIdpAppToView(
+  app: IdpApplicationRecord & { clientType?: "confidential" | "public" },
+): IdpAppView {
   return {
     id: app.id,
     name: app.name,
     protocol: app.protocol,
+    ...(app.clientType ? { clientType: app.clientType } : {}),
     launchUrl: app.launchUrl,
     description: app.description,
     mfaPolicy: app.mfaPolicy,

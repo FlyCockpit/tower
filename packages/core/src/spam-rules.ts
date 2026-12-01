@@ -23,9 +23,14 @@ export interface ParseAuthResultsOptions {
   /**
    * Expected RFC 8601 `authserv-id` (or list of trusted `authserv-id` hostnames,
    * e.g. `"mx.cloudflare.net"`). When specified, the header's leading `authserv-id`
-   * must match (exact or subdomain) for verdicts to be trusted.
+   * must match for verdicts to be trusted.
    */
   trustedAuthservId?: string | readonly string[];
+  /**
+   * When true, requires an exact hostname match against `trustedAuthservId` rather than
+   * allowing arbitrary subdomains.
+   */
+  exactAuthservMatch?: boolean;
 }
 
 export interface ParsedAuthenticationResults extends TrustedAuthResults {
@@ -104,20 +109,151 @@ function extractAuthservId(headerValue: string): string | null {
   return token;
 }
 
+const MAX_RAW_HEADER_SCAN_BYTES = 128 * 1024;
+const asciiHeaderDecoder = new TextDecoder("latin1");
+
+/**
+ * Extracts ONLY the first/topmost `Authentication-Results:` header field value directly
+ * from a raw RFC 5322 MIME header block (unfolding continuation lines).
+ * Unlike `Headers.get("authentication-results")`, this never coalesces multiple headers
+ * so attacker-supplied headers lower in the MIME stack cannot inject spoofed verdicts.
+ */
+export function extractTopmostAuthenticationResultsHeader(
+  rawMime: Uint8Array | string | null | undefined,
+): string | null {
+  if (!rawMime) return null;
+  const text =
+    typeof rawMime === "string"
+      ? rawMime.slice(0, MAX_RAW_HEADER_SCAN_BYTES)
+      : asciiHeaderDecoder.decode(
+          rawMime.byteLength > MAX_RAW_HEADER_SCAN_BYTES
+            ? rawMime.subarray(0, MAX_RAW_HEADER_SCAN_BYTES)
+            : rawMime,
+        );
+
+  // Locate the end of the header block (\r\n\r\n or \n\n)
+  const crlfSep = text.indexOf("\r\n\r\n");
+  const lfSep = text.indexOf("\n\n");
+  let headerEnd = text.length;
+  if (crlfSep >= 0 && (lfSep < 0 || crlfSep < lfSep)) {
+    headerEnd = crlfSep;
+  } else if (lfSep >= 0) {
+    headerEnd = lfSep;
+  }
+  const headerBlock = text.slice(0, headerEnd);
+  if (!headerBlock) return null;
+
+  const lines = headerBlock.split(/\r?\n/);
+  let capturing = false;
+  const capturedParts: string[] = [];
+
+  for (const line of lines) {
+    if (line.length === 0) break;
+    if (line[0] === " " || line[0] === "\t") {
+      if (capturing) {
+        const folded = line.trim();
+        if (folded) capturedParts.push(folded);
+      }
+      continue;
+    }
+    if (capturing) {
+      // Reached the next top-level header field; stop after the first/topmost match.
+      break;
+    }
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const fieldName = line.slice(0, colonIdx).trim().toLowerCase();
+    if (fieldName === "authentication-results") {
+      capturing = true;
+      const firstVal = line.slice(colonIdx + 1).trim();
+      if (firstVal) capturedParts.push(firstVal);
+    }
+  }
+
+  if (!capturing) return null;
+  const unfolded = capturedParts.join(" ").replace(/\s+/g, " ").trim();
+  return unfolded.length > 0 ? unfolded : null;
+}
+
 function matchesTrustedAuthservId(
   actual: string | null,
   expected: string | readonly string[],
+  exactOnly = false,
 ): boolean {
   if (!actual) return false;
   const list = typeof expected === "string" ? [expected] : expected;
   for (const rawTarget of list) {
     const target = rawTarget.trim().toLowerCase().replace(/^\.+/, "");
     if (!target) continue;
-    if (actual === target || actual.endsWith(`.${target}`)) {
+    if (actual === target || (!exactOnly && actual.endsWith(`.${target}`))) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Strips RFC 5322 comments `( ... )` and detects coalesced second headers
+ * (e.g., `, evil.mx; dkim=pass` produced by `Headers.get()`) so only the first
+ * header field's `resinfo` clauses are parsed.
+ */
+function sanitizeSingleAuthResultsBody(headerValue: string): string {
+  const firstSemi = headerValue.indexOf(";");
+  if (firstSemi < 0) return "";
+  const afterAuthserv = headerValue.slice(firstSemi + 1);
+
+  // Strip comments and quoted-strings while watching for unquoted `, <authserv-id>;` coalescing
+  let out = "";
+  let inQuotes = false;
+  let commentDepth = 0;
+  for (let i = 0; i < afterAuthserv.length; i++) {
+    const ch = afterAuthserv[i] ?? "";
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < afterAuthserv.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (commentDepth > 0) {
+      if (ch === "\\" && i + 1 < afterAuthserv.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "(") commentDepth += 1;
+      else if (ch === ")") commentDepth -= 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === "(") {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === ",") {
+      // Detect Fetch Headers.get() coalescing of a second Authentication-Results header: `, <authserv-id>;`
+      const rest = afterAuthserv.slice(i + 1).trimStart();
+      const nextSemi = rest.indexOf(";");
+      if (nextSemi > 0) {
+        const candidateAuthserv = rest.slice(0, nextSemi).trim().split(/\s+/)[0]?.toLowerCase();
+        if (
+          candidateAuthserv &&
+          !candidateAuthserv.includes("=") &&
+          AUTHSERV_ID_RE.test(candidateAuthserv)
+        ) {
+          break;
+        }
+      }
+    }
+    out += ch;
+  }
+
+  return out;
 }
 
 function parseRawAuthVerdicts(headerValue: string): {
@@ -130,27 +266,38 @@ function parseRawAuthVerdicts(headerValue: string): {
     dkim: TrustedAuthResults["dkim"];
     dmarc: TrustedAuthResults["dmarc"];
   } = { spf: "none", dkim: "none", dmarc: "none" };
-  const lower = headerValue.toLowerCase();
 
-  const spfMatch = /\bspf=(pass|fail|softfail|hardfail|temperror|permerror|neutral|none)\b/.exec(
-    lower,
-  );
-  if (spfMatch?.[1]) {
-    if (spfMatch[1] === "pass") result.spf = "pass";
-    else if (spfMatch[1] === "softfail") result.spf = "softfail";
-    else if (spfMatch[1] === "fail" || spfMatch[1] === "hardfail") result.spf = "fail";
-  }
+  const body = sanitizeSingleAuthResultsBody(headerValue);
+  if (!body) return result;
 
-  const dkimMatch = /\bdkim=(pass|fail|permerror|temperror|neutral|none)\b/.exec(lower);
-  if (dkimMatch?.[1]) {
-    if (dkimMatch[1] === "pass") result.dkim = "pass";
-    else if (dkimMatch[1] === "fail" || dkimMatch[1] === "permerror") result.dkim = "fail";
-  }
+  // Parse RFC 8601 semicolon-delimited resinfo entries (and tolerate space-delimited legacy clauses
+  // inside a single verified header while ignoring propspecs like `header.d=...` or `smtp.mailfrom=...`).
+  const segments = body.split(";");
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim().toLowerCase();
+    if (!seg || seg === "none") continue;
 
-  const dmarcMatch = /\bdmarc=(pass|fail|bestguesspass|none)\b/.exec(lower);
-  if (dmarcMatch?.[1]) {
-    if (dmarcMatch[1] === "pass" || dmarcMatch[1] === "bestguesspass") result.dmarc = "pass";
-    else if (dmarcMatch[1] === "fail") result.dmarc = "fail";
+    for (const token of seg.split(/\s+/)) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const rawMethod = token.slice(0, eqIdx);
+      // Ignore RFC 8601 propspecs (e.g. smtp.mailfrom=..., header.d=..., policy.dkim=...)
+      if (rawMethod.includes(".")) continue;
+      const method = rawMethod.replace(/\/\d+$/, "");
+      const verdict = token.slice(eqIdx + 1).replace(/[^a-z0-9_-].*$/, "");
+
+      if (method === "spf" && result.spf === "none") {
+        if (verdict === "pass") result.spf = "pass";
+        else if (verdict === "softfail") result.spf = "softfail";
+        else if (verdict === "fail" || verdict === "hardfail") result.spf = "fail";
+      } else if (method === "dkim" && result.dkim === "none") {
+        if (verdict === "pass") result.dkim = "pass";
+        else if (verdict === "fail" || verdict === "permerror") result.dkim = "fail";
+      } else if (method === "dmarc" && result.dmarc === "none") {
+        if (verdict === "pass" || verdict === "bestguesspass") result.dmarc = "pass";
+        else if (verdict === "fail") result.dmarc = "fail";
+      }
+    }
   }
 
   return result;
@@ -182,7 +329,7 @@ export function parseAuthenticationResults(
   const authservId = extractAuthservId(headerValue);
   if (
     options.trustedAuthservId !== undefined &&
-    !matchesTrustedAuthservId(authservId, options.trustedAuthservId)
+    !matchesTrustedAuthservId(authservId, options.trustedAuthservId, options.exactAuthservMatch)
   ) {
     return untrusted;
   }

@@ -13,6 +13,7 @@
       "!**/.astro",
       "!**/.turbo",
       "!**/.wrangler",
+      "!**/target",
       "!**/node_modules",
       "!bts.jsonc",
       "!**/wrangler.jsonc"

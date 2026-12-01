@@ -7,7 +7,7 @@
  *  2. Zero `transition-all` usage in UI code (FlyCockpit shell rule).
  *  3. Zero copyleft (GPL/AGPL/LGPL) direct dependencies in workspace package.json files.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -63,6 +63,68 @@ for (const file of manifestFiles) {
     }
   } catch {
     // Optional subdirs like gateways/ may not have package.json yet
+  }
+}
+
+// 3. Check Rust gateway Cargo.toml (and Cargo.lock if present) for forbidden copyleft crates/licenses
+const rustGatewayDir = join(ROOT, "packages/gateways/rust");
+const cargoTomlPath = join(rustGatewayDir, "Cargo.toml");
+const cargoLockPath = join(rustGatewayDir, "Cargo.lock");
+const forbiddenCratePatterns = [
+  /\bstalwart\b/i,
+  /\bgpl\b/i,
+  /\bagpl\b/i,
+  /\blgpl\b/i,
+  /\bcopyleft\b/i,
+];
+const forbiddenLicenseRe = /\b(A?GPL|LGPL)(-\d(\.\d)?)?\b/i;
+
+if (existsSync(cargoTomlPath)) {
+  const cargoToml = readFileSync(cargoTomlPath, "utf8");
+  const licenseMatch = cargoToml.match(/^\s*license\s*=\s*"([^"]+)"/m);
+  if (!licenseMatch) {
+    errors.push(`${cargoTomlPath}: missing explicit permissive package.license field`);
+  } else if (forbiddenLicenseRe.test(licenseMatch[1])) {
+    errors.push(`${cargoTomlPath}: forbidden copyleft license "${licenseMatch[1]}"`);
+  }
+
+  let inDepsSection = false;
+  for (const rawLine of cargoToml.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    if (line.startsWith("[")) {
+      inDepsSection = /^\[(.*dependencies)\]/i.test(line);
+      continue;
+    }
+    if (forbiddenLicenseRe.test(line)) {
+      errors.push(`${cargoTomlPath}: forbidden copyleft license reference "${line}"`);
+    }
+    if (inDepsSection) {
+      const crateName = line.split("=")[0]?.trim() ?? "";
+      for (const pat of forbiddenCratePatterns) {
+        if (pat.test(crateName)) {
+          errors.push(`${cargoTomlPath}: forbidden copyleft crate dependency "${crateName}"`);
+        }
+      }
+    }
+  }
+}
+
+if (existsSync(cargoLockPath)) {
+  const cargoLock = readFileSync(cargoLockPath, "utf8");
+  for (const match of cargoLock.matchAll(/^\s*name\s*=\s*"([^"]+)"/gm)) {
+    const crateName = match[1] ?? "";
+    for (const pat of forbiddenCratePatterns) {
+      if (pat.test(crateName)) {
+        errors.push(`${cargoLockPath}: forbidden copyleft locked crate "${crateName}"`);
+      }
+    }
+  }
+  for (const match of cargoLock.matchAll(/^\s*license\s*=\s*"([^"]+)"/gm)) {
+    const lic = match[1] ?? "";
+    if (forbiddenLicenseRe.test(lic)) {
+      errors.push(`${cargoLockPath}: forbidden copyleft license "${lic}"`);
+    }
   }
 }
 

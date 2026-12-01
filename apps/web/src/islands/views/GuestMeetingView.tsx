@@ -39,6 +39,7 @@ type GuestMeetingRoomState = Pick<
   hostName?: string;
   locked?: boolean;
   passcodeRequired?: boolean;
+  hasPasscode?: boolean;
 };
 
 interface GuestJoinResponsePayload {
@@ -220,7 +221,7 @@ export function GuestMeetingView({
         });
         if (cancelled) return;
 
-        if (res.status === 410) {
+        if (res.status === 409 || res.status === 410) {
           clearGuestSessionCredentials(meetingId);
           setErrorMessage("This meeting has ended.");
           dispatchMeeting("ROOM_ENDED");
@@ -243,10 +244,13 @@ export function GuestMeetingView({
           room?: Partial<GuestMeetingRoomState>;
         } & Partial<GuestMeetingRoomState>;
         const loadedRoom = data.room ?? data;
+        const requiresPasscode = Boolean(loadedRoom.passcodeRequired || loadedRoom.hasPasscode);
         setRoom((prev) => ({
           ...prev,
           ...loadedRoom,
           id: meetingId,
+          passcodeRequired: requiresPasscode,
+          hasPasscode: requiresPasscode,
         }));
 
         if (loadedRoom.status === "ended") {
@@ -461,7 +465,7 @@ export function GuestMeetingView({
           return;
         }
 
-        if (res.status === 410) {
+        if (res.status === 409 || res.status === 410) {
           const errData = (await res.json().catch(() => null)) as { error?: string } | null;
           clearGuestSessionCredentials(room.id);
           setErrorMessage(errData?.error ?? "This meeting has ended.");
@@ -535,11 +539,12 @@ export function GuestMeetingView({
 
     const trimmedName = displayName.trim();
     const trimmedPasscode = passcode.trim();
+    const passcodeNeeded = Boolean(room.passcodeRequired || room.hasPasscode);
     if (trimmedName.length < 2) {
       setNameError("Enter a display name (at least 2 characters) to join as a guest.");
       return;
     }
-    if (room.passcodeRequired && trimmedPasscode.length === 0) {
+    if (passcodeNeeded && trimmedPasscode.length === 0) {
       setPasscodeError("Enter the meeting passcode to join this room.");
       return;
     }
@@ -568,7 +573,7 @@ export function GuestMeetingView({
         }
       }
 
-      if (res.status === 410) {
+      if (res.status === 409 || res.status === 410) {
         const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
         clearGuestSessionCredentials(room.id);
         setErrorMessage(errBody?.error ?? "This meeting has ended.");
@@ -577,7 +582,10 @@ export function GuestMeetingView({
       }
 
       if (res.status === 403) {
-        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        const errBody = (await res.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+        } | null;
         const msg =
           errBody?.error ??
           "Guest access is disabled for this room. Sign in with your workspace account.";
@@ -587,8 +595,12 @@ export function GuestMeetingView({
           dispatchMeeting("DENIED");
           return;
         }
-        if (msg.toLowerCase().includes("passcode")) {
-          setRoom((prev) => (prev.passcodeRequired ? prev : { ...prev, passcodeRequired: true }));
+        if (errBody?.code === "PASSCODE_REQUIRED" || msg.toLowerCase().includes("passcode")) {
+          setRoom((prev) =>
+            prev.passcodeRequired && prev.hasPasscode
+              ? prev
+              : { ...prev, passcodeRequired: true, hasPasscode: true },
+          );
           setPasscodeError(msg);
         }
         setErrorMessage(msg);
@@ -769,7 +781,7 @@ export function GuestMeetingView({
                     <Radio className="size-3.5" aria-hidden="true" />
                     <span>{room.recordingEnabled ? "Recording enabled" : "Recording off"}</span>
                   </Badge>
-                  {room.passcodeRequired ? (
+                  {room.passcodeRequired || room.hasPasscode ? (
                     <Badge tone="warning">
                       <Lock className="size-3.5" aria-hidden="true" />
                       <span>Passcode required</span>
@@ -891,7 +903,7 @@ export function GuestMeetingView({
                       placeholder="Your name shown to participants"
                     />
 
-                    {room.passcodeRequired ? (
+                    {room.passcodeRequired || room.hasPasscode ? (
                       <Input
                         label="Meeting passcode (required)"
                         type="password"
@@ -1174,6 +1186,14 @@ export function GuestMeetingView({
                 variant="destructive"
                 size="touch"
                 onClick={() => {
+                  const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
+                  if (activeGuestToken) {
+                    void fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/leave`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ guestToken: activeGuestToken }),
+                    }).catch(() => {});
+                  }
                   setMediaToken(null);
                   setStatusMessage(`You left ${room.title}. Adjust your devices to rejoin.`);
                   dispatchMeeting("LEAVE");
@@ -1215,7 +1235,7 @@ export function GuestMeetingView({
               </div>
               <div className="space-y-1.5">
                 <h1 className="text-xl font-semibold tracking-tight text-foreground">
-                  Meeting ended
+                  This meeting has ended
                 </h1>
                 <p className="text-xs text-muted-foreground">
                   {errorMessage ?? `${room.title} is no longer active.`} Your guest session token

@@ -18,6 +18,7 @@ import {
   seedDemoWorkspace,
   sha256Hex,
 } from "./index.ts";
+import { DraftRevisionConflictError } from "./repositories/mail-repo.ts";
 
 describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
   let db: LocalD1Database;
@@ -2833,5 +2834,900 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
     expect(activeSuppressed).toEqual(
       new Set(["permanent@example.org", "temp-active@example.org", "clean-58@example.org"]),
     );
+  });
+
+  it("supports Mail message metadata, threading, and enhanced FTS5 queries (after:, before:, phrases, -negation, listMessages q)", async () => {
+    const user = await authRepo.bootstrapAdmin({
+      email: "search@tower.local",
+      displayName: "Search Owner",
+      passwordHash: "hash",
+    });
+    const domain = await mailRepo.createDomain({
+      hostname: "search.tower.local",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const mailbox = await mailRepo.createMailbox({
+      ownerUserId: user.id,
+      domainId: domain.id,
+      localPart: "owner",
+      displayName: "Search Owner",
+    });
+
+    const msg1 = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      threadId: "thr_alpha",
+      rfcMessageId: "<root@example.com>",
+      inReplyTo: null,
+      references: [],
+      direction: "inbound",
+      status: "received",
+      fromName: "Alice",
+      fromAddress: "alice@example.com",
+      to: ["owner@search.tower.local"],
+      subject: "Quarterly Cloud Budget Review",
+      textBody: "Please review the exact phrase quarterly budget forecast before Friday.",
+      spamScore: 15,
+      spamVerdict: "suspicious",
+      spamReasons: ["bulk_sender", "missing_dmarc"],
+      listUnsubscribe: "<mailto:unsub@example.com>",
+      receivedAt: "2026-06-05T10:00:00.000Z",
+    });
+
+    expect(msg1.spamReasons).toEqual(["bulk_sender", "missing_dmarc"]);
+    expect(msg1.listUnsubscribe).toBe("<mailto:unsub@example.com>");
+    expect(msg1.rfcMessageId).toBe("<root@example.com>");
+    expect(msg1.version).toBe(1);
+
+    const msg2 = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      threadId: "thr_alpha",
+      rfcMessageId: "<reply@example.com>",
+      inReplyTo: "<root@example.com>",
+      references: ["<root@example.com>"],
+      direction: "inbound",
+      status: "received",
+      fromName: "Bob",
+      fromAddress: "bob@example.com",
+      to: ["owner@search.tower.local"],
+      subject: "Re: Quarterly Cloud Budget Review",
+      textBody: "Budget forecast looks great, excluding promotional newsletter noise.",
+      receivedAt: "2026-06-20T10:00:00.000Z",
+    });
+    expect(msg2.inReplyTo).toBe("<root@example.com>");
+    expect(msg2.references).toEqual(["<root@example.com>"]);
+
+    const msg3 = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      direction: "inbound",
+      status: "received",
+      fromName: "Promo",
+      fromAddress: "promo@shop.example",
+      to: ["owner@search.tower.local"],
+      subject: "Weekly Newsletter",
+      textBody: "Big newsletter sale on quarterly items and forecast tools.",
+      receivedAt: "2026-07-10T10:00:00.000Z",
+    });
+
+    // Thread listing in chronological order
+    const thread = await mailRepo.listThreadMessages(mailbox.id, "thr_alpha");
+    expect(thread.map((m) => m.id)).toEqual([msg1.id, msg2.id]);
+
+    // Quoted exact phrase search
+    const phraseHits = await mailRepo.searchMessages(mailbox.id, '"quarterly budget forecast"');
+    expect(phraseHits.map((m) => m.id)).toEqual([msg1.id]);
+
+    // Date range after: and before:
+    const juneHits = await mailRepo.searchMessages(
+      mailbox.id,
+      "after:2026-06-01 before:2026-06-30",
+    );
+    expect(juneHits.map((m) => m.id)).toEqual([msg2.id, msg1.id]);
+
+    const earlyJune = await mailRepo.searchMessages(mailbox.id, "before:2026-06-10");
+    expect(earlyJune.map((m) => m.id)).toEqual([msg1.id]);
+
+    const lateHits = await mailRepo.searchMessages(mailbox.id, "after:2026-07-01");
+    expect(lateHits.map((m) => m.id)).toEqual([msg3.id]);
+
+    // Negated term with positive term
+    const budgetNotNewsletter = await mailRepo.searchMessages(mailbox.id, "budget -newsletter");
+    expect(budgetNotNewsletter.map((m) => m.id)).toEqual([msg1.id]);
+
+    // Standalone negated term (no positive FTS term)
+    const noNewsletter = await mailRepo.searchMessages(mailbox.id, "-newsletter");
+    expect(noNewsletter.map((m) => m.id)).toEqual([msg1.id]);
+
+    // listMessages with q combines structured query + status filter
+    const listed = await mailRepo.listMessages({
+      mailboxId: mailbox.id,
+      status: "received",
+      q: '"quarterly budget" after:2026-06-01 -newsletter',
+    });
+    expect(listed.items.map((m) => m.id)).toEqual([msg1.id]);
+  });
+
+  it("supports Drafts CRUD with optimistic revision concurrency and staged/inbound attachment binding", async () => {
+    const user = await authRepo.bootstrapAdmin({
+      email: "drafts@tower.local",
+      displayName: "Draft Author",
+      passwordHash: "hash",
+    });
+    const domain = await mailRepo.createDomain({
+      hostname: "drafts.tower.local",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const mailbox = await mailRepo.createMailbox({
+      ownerUserId: user.id,
+      domainId: domain.id,
+      localPart: "writer",
+      displayName: "Draft Author",
+    });
+
+    // Create draft at revision 1
+    const d1 = await mailRepo.upsertDraft({
+      mailboxId: mailbox.id,
+      ownerUserId: user.id,
+      fromAddress: "writer@drafts.tower.local",
+      to: ["peer@example.com"],
+      subject: "Draft v1",
+      textBody: "First version",
+      expectedRevision: 0,
+    });
+    expect(d1.version).toBe(1);
+    expect(d1.revision).toBe(1);
+    expect((await mailRepo.listDrafts(mailbox.id)).map((d) => d.id)).toEqual([d1.id]);
+    expect((await mailRepo.getDraft(mailbox.id, d1.id))?.subject).toBe("Draft v1");
+
+    // Stale expectedRevision throws DraftRevisionConflictError
+    await expect(
+      mailRepo.upsertDraft({
+        id: d1.id,
+        mailboxId: mailbox.id,
+        ownerUserId: user.id,
+        subject: "Stale update",
+        expectedRevision: 99,
+      }),
+    ).rejects.toThrow(DraftRevisionConflictError);
+
+    // Matching expectedRevision succeeds and increments revision to 2
+    const d2 = await mailRepo.upsertDraft({
+      id: d1.id,
+      mailboxId: mailbox.id,
+      ownerUserId: user.id,
+      subject: "Draft v2",
+      textBody: "Second version",
+      expectedRevision: 1,
+    });
+    expect(d2.version).toBe(2);
+    expect(d2.subject).toBe("Draft v2");
+
+    // Non-existent draft with expectedRevision > 0 throws conflict
+    await expect(
+      mailRepo.upsertDraft({
+        id: "drf_missing",
+        mailboxId: mailbox.id,
+        ownerUserId: user.id,
+        expectedRevision: 2,
+      }),
+    ).rejects.toThrow(DraftRevisionConflictError);
+
+    // Uploaded / staged attachments + binding to message
+    const up1 = await mailRepo.insertUploadedAttachment({
+      mailboxId: mailbox.id,
+      uploadedByUserId: user.id,
+      draftId: d1.id,
+      filename: "report.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 4096,
+      r2Key: "uploads/report-1.pdf",
+      sha256: "abc123",
+    });
+    const up2 = await mailRepo.insertUploadedAttachment({
+      mailboxId: mailbox.id,
+      uploadedByUserId: user.id,
+      draftId: d1.id,
+      filename: "logo.png",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+      contentId: "cid:logo",
+      isInline: true,
+      r2Key: "uploads/logo-1.png",
+      sha256: "def456",
+    });
+    expect((await mailRepo.getUploadedAttachment(up1.id))?.filename).toBe("report.pdf");
+    expect(
+      (await mailRepo.listUploadedAttachmentsByIds(mailbox.id, [up2.id, up1.id])).map((a) => a.id),
+    ).toEqual([up2.id, up1.id]);
+
+    const outMsg = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      direction: "outbound",
+      status: "sent",
+      fromName: "Draft Author",
+      fromAddress: "writer@drafts.tower.local",
+      to: ["peer@example.com"],
+      subject: "With Attachments",
+      textBody: "See attached.",
+    });
+
+    const bound = await mailRepo.bindUploadedAttachmentsToMessage(
+      mailbox.id,
+      [up1.id, up2.id],
+      outMsg.id,
+    );
+    expect(bound).toHaveLength(2);
+    expect(bound.map((a) => a.filename).sort()).toEqual(["logo.png", "report.pdf"]);
+    expect((await mailRepo.getUploadedAttachment(up1.id))?.messageId).toBe(outMsg.id);
+    expect((await mailRepo.getAttachmentByR2Key("uploads/report-1.pdf"))?.messageId).toBe(
+      outMsg.id,
+    );
+
+    // Inbound attachment direct insert + has:attachment search
+    const inMsg = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      direction: "inbound",
+      status: "received",
+      fromName: "Vendor",
+      fromAddress: "vendor@example.org",
+      to: ["writer@drafts.tower.local"],
+      subject: "Invoice PDF",
+      textBody: "Attached invoice.",
+    });
+    const inAtt = await mailRepo.insertInboundAttachment({
+      messageId: inMsg.id,
+      filename: "invoice.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 2048,
+      r2Key: "inbound/invoice-1.pdf",
+      sha256: "999aaa",
+    });
+    expect(inAtt.messageId).toBe(inMsg.id);
+    const withAtt = await mailRepo.searchMessages(mailbox.id, "has:attachment");
+    expect(withAtt.map((m) => m.id).sort()).toEqual([inMsg.id, outMsg.id].sort());
+
+    expect(await mailRepo.deleteDraft(mailbox.id, d1.id)).toBe(true);
+    expect(await mailRepo.getDraft(mailbox.id, d1.id)).toBeNull();
+  });
+
+  it("supports Mailboxes, Aliases, Send-As mirroring, Delegations, Domain updates, Domain/Mailbox Rules & Distribution List expansion with cycle/depth protection", async () => {
+    const admin = await authRepo.bootstrapAdmin({
+      email: "ops-mail@tower.local",
+      displayName: "Ops Admin",
+      passwordHash: "hash",
+    });
+    const delegate = await authRepo.createUser({
+      email: "delegate@tower.local",
+      displayName: "Delegate",
+    });
+
+    const dom1 = await mailRepo.createDomain({
+      hostname: "alpha.example",
+      status: "pending",
+      inboundEnabled: false,
+      outboundEnabled: false,
+    });
+    const dom2 = await mailRepo.createDomain({
+      hostname: "beta.example",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const dom3 = await mailRepo.createDomain({
+      hostname: "inactive.example",
+      status: "disabled",
+    });
+
+    const activatedDom1 = await mailRepo.updateDomain(dom1.id, {
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+      dnsAuditJson: JSON.stringify({ mx: "verified" }),
+    });
+    expect(activatedDom1?.status).toBe("active");
+    expect(activatedDom1?.inboundEnabled).toBe(true);
+    expect(activatedDom1?.dnsAuditJson).toBe(JSON.stringify({ mx: "verified" }));
+
+    const mbx1 = await mailRepo.createMailbox({
+      ownerUserId: admin.id,
+      domainId: dom1.id,
+      localPart: "alice",
+      displayName: "Alice",
+      mirrorAllDomains: true,
+    });
+    const mbx2 = await mailRepo.createMailbox({
+      ownerUserId: delegate.id,
+      domainId: dom2.id,
+      localPart: "bob",
+      displayName: "Bob",
+    });
+
+    expect((await mailRepo.listAllMailboxes()).map((m) => m.id)).toEqual([mbx1.id, mbx2.id]);
+    const updatedMbx = await mailRepo.updateMailbox(mbx1.id, {
+      displayName: "Alice Updated",
+      oooEnabled: true,
+      oooSubject: "Away",
+      oooBody: "Back Monday",
+    });
+    expect(updatedMbx?.displayName).toBe("Alice Updated");
+    expect(updatedMbx?.oooEnabled).toBe(true);
+
+    // Aliases & Send-As addresses (primary + aliases + mirrored active domains, excluding disabled dom3)
+    const alias = await mailRepo.createMailboxAlias({
+      mailboxId: mbx1.id,
+      domainId: dom1.id,
+      localPart: "support",
+    });
+    expect((await mailRepo.listMailboxAliases(mbx1.id)).map((a) => a.id)).toEqual([alias.id]);
+    const sendAs = await mailRepo.listSendAsAddresses(mbx1.id);
+    expect(sendAs).toEqual(["alice@alpha.example", "support@alpha.example", "alice@beta.example"]);
+    expect(sendAs).not.toContain(`alice@${dom3.hostname}`);
+
+    expect(await mailRepo.deleteMailboxAlias(mbx1.id, alias.id)).toBe(true);
+    expect(await mailRepo.listMailboxAliases(mbx1.id)).toHaveLength(0);
+
+    // Delegations CRUD
+    const grant = await mailRepo.grantMailboxDelegation({
+      mailboxId: mbx1.id,
+      granteeType: "user",
+      granteeId: delegate.id,
+      permission: "send_as",
+      grantedByUserId: admin.id,
+    });
+    expect((await mailRepo.listMailboxGrants(mbx1.id)).map((g) => g.id)).toEqual([grant.id]);
+    expect(await mailRepo.revokeMailboxDelegation(mbx1.id, grant.id)).toBe(true);
+    expect(await mailRepo.listMailboxGrants(mbx1.id)).toHaveLength(0);
+
+    // Domain rules CRUD & hit counter
+    const domRule = await mailRepo.createDomainRule({
+      domainId: dom1.id,
+      priority: 200,
+      matchField: "sender",
+      matchOperator: "ends_with",
+      matchValue: "@spam.invalid",
+      action: "reject",
+      rejectReason: "Blocked domain",
+    });
+    expect((await mailRepo.listDomainRules(dom1.id)).map((r) => r.id)).toEqual([domRule.id]);
+    expect(await mailRepo.recordDomainRuleHit(domRule.id)).toBe(true);
+    const hitRule = (await mailRepo.listDomainRules(dom1.id))[0];
+    expect(hitRule?.hitCount).toBe(1);
+    expect(hitRule?.lastMatchedAt).not.toBeNull();
+    expect(await mailRepo.deleteDomainRule(domRule.id)).toBe(true);
+    expect(await mailRepo.listDomainRules(dom1.id)).toHaveLength(0);
+
+    // Mailbox rules helpers
+    const mRule = await mailRepo.createMailRule({
+      mailboxId: mbx1.id,
+      name: "Archive receipts",
+      matchField: "title",
+      matchOperator: "contains",
+      matchValue: "Receipt",
+      action: "archive",
+    });
+    expect((await mailRepo.listEnabledMailboxRules(mbx1.id)).map((r) => r.id)).toEqual([mRule.id]);
+    expect(await mailRepo.updateMailRuleHit(mRule.id)).toBe(true);
+    expect((await mailRepo.listEnabledMailboxRules(mbx1.id))[0]?.hitCount).toBe(1);
+
+    // Distribution Lists CRUD & nested expansion with cycle detection + depth 8 cap
+    const engList = await mailRepo.createDistributionList({
+      domainId: dom1.id,
+      localPart: "eng",
+      displayName: "Engineering",
+      ownerUserId: admin.id,
+      members: [
+        { memberType: "mailbox", memberValue: mbx1.id },
+        { memberType: "external", memberValue: "contractor@ext.example" },
+      ],
+    });
+    const allList = await mailRepo.createDistributionList({
+      domainId: dom1.id,
+      localPart: "all",
+      displayName: "Everyone",
+      ownerUserId: admin.id,
+      members: [
+        { memberType: "list", memberValue: "eng@alpha.example" },
+        { memberType: "external", memberValue: "bob@beta.example" }, // resolves to mbx2
+        { memberType: "external", memberValue: "contractor@ext.example" }, // duplicate
+      ],
+    });
+    // Introduce a cycle: eng -> all -> eng
+    const updatedEng = await mailRepo.updateDistributionList(engList.id, {
+      members: [
+        { memberType: "mailbox", memberValue: mbx1.id },
+        { memberType: "external", memberValue: "contractor@ext.example" },
+        { memberType: "list", memberValue: "all@alpha.example" },
+      ],
+    });
+    expect(updatedEng?.members).toHaveLength(3);
+    expect((await mailRepo.listDistributionLists(dom1.id)).length).toBe(2);
+
+    const expanded = await mailRepo.expandDistributionList("all@alpha.example");
+    expect(expanded.emails.sort()).toEqual([
+      "alice@alpha.example",
+      "bob@beta.example",
+      "contractor@ext.example",
+    ]);
+    expect(expanded.mailboxIds.sort()).toEqual([mbx1.id, mbx2.id].sort());
+
+    // Build a 10-level deep chain (depth 0 -> 1 -> ... -> 9) to prove depth 8 cap stops recursion
+    for (let i = 9; i >= 0; i--) {
+      const members: Array<{ memberType: string; memberValue: string }> = [
+        { memberType: "external", memberValue: `level-${i}@chain.example` },
+      ];
+      if (i < 9) {
+        members.push({ memberType: "list", memberValue: `chain-${i + 1}@alpha.example` });
+      }
+      await mailRepo.createDistributionList({
+        domainId: dom1.id,
+        localPart: `chain-${i}`,
+        displayName: `Chain ${i}`,
+        ownerUserId: admin.id,
+        members,
+      });
+    }
+    const chainExpanded = await mailRepo.expandDistributionList("chain-0@alpha.example");
+    expect(chainExpanded.emails).toContain("level-0@chain.example");
+    expect(chainExpanded.emails).toContain("level-8@chain.example");
+    expect(chainExpanded.emails).not.toContain("level-9@chain.example");
+
+    expect(await mailRepo.deleteDistributionList(allList.id)).toBe(true);
+  });
+
+  it("supports Naive Bayes, Sender Reputation, Contacts/Blocklist, OOO Cooldown, Send Rate Counts, Storage Quotas, Snooze Wake, JMAP State & Dual-Slot FTS5 Rebuild", async () => {
+    const user = await authRepo.bootstrapAdmin({
+      email: "suite@tower.local",
+      displayName: "Suite Owner",
+      passwordHash: "hash",
+    });
+    const domain = await mailRepo.createDomain({
+      hostname: "suite.tower.local",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const mailbox = await mailRepo.createMailbox({
+      ownerUserId: user.id,
+      domainId: domain.id,
+      localPart: "suite",
+      displayName: "Suite Owner",
+    });
+
+    // Naive Bayes training + class reclassification
+    await mailRepo.trainMessageSpamFeedback(mailbox.id, ["crypto", "jackpot", "crypto"], "spam");
+    await mailRepo.trainMessageSpamFeedback(mailbox.id, ["invoice", "crypto"], "ham");
+    let bayes = await mailRepo.loadMailboxBayesModel(mailbox.id);
+    expect(bayes.tokens.crypto).toEqual({ spam: 1, ham: 1 });
+    expect(bayes.tokens.jackpot).toEqual({ spam: 1, ham: 0 });
+    expect(bayes.tokens.invoice).toEqual({ spam: 0, ham: 1 });
+
+    // Reclassify previous spam -> ham
+    await mailRepo.trainMessageSpamFeedback(mailbox.id, ["jackpot"], "ham", "spam");
+    bayes = await mailRepo.loadMailboxBayesModel(mailbox.id);
+    expect(bayes.tokens.jackpot).toEqual({ spam: 0, ham: 1 });
+
+    // Sender reputation
+    const rep1 = await mailRepo.updateSenderReputation(mailbox.id, "sender", "hash_bad", true);
+    expect(rep1.spamCount).toBe(1);
+    expect(rep1.scoreAdjustment).toBe(5);
+    const rep2 = await mailRepo.updateSenderReputation(mailbox.id, "domain", "hash_good", false);
+    expect(rep2.hamCount).toBe(1);
+    expect(rep2.scoreAdjustment).toBe(-5);
+    await mailRepo.updateSenderReputation(mailbox.id, "sender", "hash_bad", true);
+    expect(await mailRepo.getSenderReputationScore(mailbox.id, ["hash_bad", "hash_good"])).toBe(5);
+
+    // Personal contacts (2-arg overload), blocklist & correspondent auto-collection
+    const manualContact = await mailRepo.upsertPersonalContact(user.id, {
+      email: "Partner@Example.Org",
+      displayName: "Key Partner",
+      source: "manual",
+      notes: "VIP",
+    });
+    expect(manualContact.email).toBe("partner@example.org");
+    expect(manualContact.source).toBe("manual");
+
+    const collected = await mailRepo.collectCorrespondentsFromMessage(user.id, [
+      "Key Partner Override <partner@example.org>",
+      "New Friend <friend@example.org>",
+      { email: "colleague@example.org", displayName: "Colleague" },
+    ]);
+    expect(collected).toBe(3);
+    // Manual display name preserved over collected update
+    const contacts = await mailRepo.listPersonalContacts(user.id, "partner");
+    expect(contacts[0]?.displayName).toBe("Key Partner");
+
+    expect(await mailRepo.isSenderBlocked(user.id, "spammer@evil.test")).toBe(false);
+    await mailRepo.setSenderBlocked(user.id, "spammer@evil.test", true);
+    expect(await mailRepo.isSenderBlocked(user.id, "spammer@evil.test")).toBe(true);
+    await mailRepo.setSenderBlocked(user.id, "spammer@evil.test", false);
+    expect(await mailRepo.isSenderBlocked(user.id, "spammer@evil.test")).toBe(false);
+    expect(await mailRepo.deletePersonalContact(user.id, manualContact.id)).toBe(true);
+
+    // OOO cooldown
+    const t0 = Date.UTC(2026, 10, 1, 12, 0, 0);
+    expect(await mailRepo.canSendOooReply(mailbox.id, "sender@ext.test", t0)).toBe(true);
+    await mailRepo.recordOooReply(mailbox.id, "sender@ext.test", new Date(t0).toISOString());
+    expect(
+      await mailRepo.canSendOooReply(mailbox.id, "sender@ext.test", t0 + 2 * 60 * 60 * 1000),
+    ).toBe(false);
+    expect(
+      await mailRepo.canSendOooReply(mailbox.id, "sender@ext.test", t0 + 25 * 60 * 60 * 1000),
+    ).toBe(true);
+
+    // Send rate counts
+    const nowMs = Date.UTC(2026, 10, 15, 15, 0, 0);
+    await mailRepo.recordSendRateEvent(
+      user.id,
+      mailbox.id,
+      3,
+      new Date(nowMs - 30_000).toISOString(),
+    );
+    await mailRepo.recordSendRateEvent(
+      user.id,
+      mailbox.id,
+      5,
+      new Date(nowMs - 20 * 60_000).toISOString(),
+    );
+    await mailRepo.recordSendRateEvent(
+      user.id,
+      mailbox.id,
+      10,
+      new Date(nowMs - 5 * 3_600_000).toISOString(),
+    );
+    const rates = await mailRepo.getSendRateCounts(user.id, mailbox.id, nowMs);
+    expect(rates).toEqual({
+      userLastMinute: 3,
+      userLastHour: 8,
+      userLastDay: 18,
+      mailboxLastHour: 8,
+      mailboxLastDay: 18,
+    });
+
+    // Storage quotas recount + Snooze wake + Dual-slot FTS5 rebuild
+    const m1 = await mailRepo.insertMessage({
+      mailboxId: mailbox.id,
+      direction: "inbound",
+      status: "archived",
+      fromName: "Snooze Sender",
+      fromAddress: "snooze@example.org",
+      to: ["suite@suite.tower.local"],
+      subject: "Wake Me Up",
+      textBody: "Important reminder about phoenix deployment.",
+    });
+    await mailRepo.updateMessage(mailbox.id, m1.id, {
+      snoozedUntil: "2026-11-15T14:00:00.000Z",
+    });
+    await mailRepo.insertInboundAttachment({
+      messageId: m1.id,
+      filename: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 500,
+      r2Key: "inbound/notes-quota.txt",
+    });
+
+    const usedBytes = await mailRepo.recountMailboxStorageUsed(mailbox.id);
+    expect(usedBytes).toBe(m1.sizeBytes + 500);
+    const allUsed = await mailRepo.recountAllMailboxStorageUsed();
+    expect(allUsed[mailbox.id]).toBe(usedBytes);
+    expect((await mailRepo.getMailboxById(mailbox.id))?.storageUsedBytes).toBe(usedBytes);
+
+    // Snooze wake
+    expect(await mailRepo.wakeExpiredSnoozes("2026-11-15T13:00:00.000Z")).toBe(0);
+    expect(await mailRepo.wakeExpiredSnoozes("2026-11-15T14:30:00.000Z")).toBe(1);
+    const woken = await mailRepo.getMessageById(mailbox.id, m1.id);
+    expect(woken?.status).toBe("received");
+    expect(woken?.snoozedUntil).toBeNull();
+
+    // JMAP state counters
+    const initState = await mailRepo.getJmapState(mailbox.id);
+    expect(initState.emailState).toBe(1);
+    expect(initState.mailboxState).toBe(1);
+    const bumpedEmail = await mailRepo.bumpJmapState(mailbox.id, "email");
+    expect(bumpedEmail.emailState).toBe(2);
+    expect(bumpedEmail.mailboxState).toBe(1);
+    const bumpedMbx = await mailRepo.bumpJmapState(mailbox.id, "mailbox");
+    expect(bumpedMbx.emailState).toBe(2);
+    expect(bumpedMbx.mailboxState).toBe(2);
+
+    // Dual-slot FTS5 rebuild: a -> b -> a
+    const beforeFts = await mailRepo.getFtsStatus();
+    expect(beforeFts.activeSlot).toBe("a");
+    expect(beforeFts.indexedCount).toBe(1);
+
+    const job1 = await mailRepo.rebuildFtsIndex(user.id);
+    expect(job1.status).toBe("completed");
+    expect(job1.targetSlot).toBe("b");
+    expect(job1.processedCount).toBe(1);
+
+    const afterFts1 = await mailRepo.getFtsStatus();
+    expect(afterFts1.activeSlot).toBe("b");
+    expect(afterFts1.rebuildingSlot).toBeNull();
+    expect(afterFts1.indexedCount).toBe(1);
+    expect(afterFts1.recentJobs[0]?.id).toBe(job1.id);
+    expect((await mailRepo.searchMessages(mailbox.id, "phoenix")).map((m) => m.id)).toEqual([
+      m1.id,
+    ]);
+
+    const job2 = await mailRepo.rebuildFtsIndex(user.id);
+    expect(job2.targetSlot).toBe("a");
+    expect((await mailRepo.getFtsStatus()).activeSlot).toBe("a");
+    expect(await mailRepo.deleteMessage(mailbox.id, m1.id)).toBe(true);
+    expect(await mailRepo.searchMessages(mailbox.id, "phoenix")).toEqual([]);
+  });
+
+  it("supports Calendar/Sharing/Events/FreeBusy, AddressBooks/vCards CRUD & Meeting Moderation", async () => {
+    const owner = await authRepo.bootstrapAdmin({
+      email: "cal-owner@tower.local",
+      displayName: "Cal Owner",
+      passwordHash: "hash",
+    });
+    const guest = await authRepo.createUser({
+      email: "cal-guest@tower.local",
+      displayName: "Cal Guest",
+    });
+
+    // Calendar CRUD & sharing grants
+    const cal = await calRepo.createCalendar({
+      ownerUserId: owner.id,
+      name: "Work",
+      color: "#0ea5e9",
+      timezone: "America/Chicago",
+    });
+    expect((await calRepo.getCalendarById(cal.id))?.name).toBe("Work");
+    const updatedCal = await calRepo.updateCalendar(cal.id, { name: "Engineering" });
+    expect(updatedCal?.name).toBe("Engineering");
+    expect(updatedCal?.ctag).not.toBe(cal.ctag);
+
+    // Guest cannot see unshared calendar yet
+    expect(await calRepo.listCalendarsForUser(guest.id)).toHaveLength(0);
+
+    const grant = await calRepo.upsertCalendarGrant({
+      calendarId: cal.id,
+      granteeType: "user",
+      granteeId: guest.id,
+      permission: "read",
+      grantedByUserId: owner.id,
+    });
+    expect(grant.permission).toBe("read");
+    const upgradedGrant = await calRepo.upsertCalendarGrant({
+      calendarId: cal.id,
+      granteeType: "user",
+      granteeId: guest.id,
+      permission: "write",
+      grantedByUserId: owner.id,
+    });
+    expect(upgradedGrant.permission).toBe("write");
+    expect(await calRepo.listCalendarGrants(cal.id)).toHaveLength(1);
+    expect((await calRepo.listCalendarsForUser(guest.id)).map((c) => c.id)).toEqual([cal.id]);
+
+    // Events CRUD, getEventByUid, listEventsInRange, updateEvent (with & without etag), deleteEvent bumping ctag, queryFreeBusy
+    const evt1 = await calRepo.createEvent({
+      calendarId: cal.id,
+      ownerUserId: owner.id,
+      uid: "standup-1@tower.local",
+      title: "Daily Standup",
+      startsAt: "2026-12-01T14:00:00.000Z",
+      endsAt: "2026-12-01T14:30:00.000Z",
+      hideGuestList: true,
+      exdates: ["2026-12-25T14:00:00.000Z"],
+    });
+    expect(evt1.hideGuestList).toBe(true);
+    expect(evt1.exdates).toEqual(["2026-12-25T14:00:00.000Z"]);
+    expect((await calRepo.getEventByUid(cal.id, "standup-1@tower.local"))?.id).toBe(evt1.id);
+
+    const evt2 = await calRepo.createEvent({
+      calendarId: cal.id,
+      ownerUserId: owner.id,
+      title: "Design Sync",
+      startsAt: "2026-12-01T16:00:00.000Z",
+      endsAt: "2026-12-01T17:00:00.000Z",
+    });
+
+    const inRange = await calRepo.listEventsInRange(
+      [cal.id],
+      "2026-12-01T13:00:00.000Z",
+      "2026-12-01T18:00:00.000Z",
+    );
+    expect(inRange.map((e) => e.id)).toEqual([evt1.id, evt2.id]);
+
+    const freeBusy = await calRepo.queryFreeBusy(
+      [cal.id],
+      "2026-12-01T13:00:00.000Z",
+      "2026-12-01T15:00:00.000Z",
+    );
+    expect(freeBusy).toEqual([
+      {
+        calendarId: cal.id,
+        busy: [{ startsAt: "2026-12-01T14:00:00.000Z", endsAt: "2026-12-01T14:30:00.000Z" }],
+      },
+    ]);
+
+    const ctagBeforeUpdate = (await calRepo.getCalendarById(cal.id))?.ctag;
+    const mismatchRes = await calRepo.updateEvent(evt1.id, { title: "Nope" }, '"bad-etag"');
+    expect(mismatchRes.ok).toBe(false);
+
+    const updateRes = await calRepo.updateEvent(evt1.id, { title: "Morning Standup" });
+    expect(updateRes.ok).toBe(true);
+    if (updateRes.ok) expect(updateRes.event.title).toBe("Morning Standup");
+    const ctagAfterUpdate = (await calRepo.getCalendarById(cal.id))?.ctag;
+    expect(ctagAfterUpdate).not.toBe(ctagBeforeUpdate);
+
+    const delRes = await calRepo.deleteEvent(evt1.id);
+    expect(delRes.ok).toBe(true);
+    expect((await calRepo.getCalendarById(cal.id))?.ctag).not.toBe(ctagAfterUpdate);
+
+    expect(await calRepo.deleteCalendarGrant(cal.id, upgradedGrant.id)).toBe(true);
+    expect(await calRepo.listCalendarsForUser(guest.id)).toHaveLength(0);
+    expect(await calRepo.deleteCalendar(cal.id)).toBe(true);
+
+    // Address Books & vCard Cards CRUD
+    const ab = await calRepo.createAddressBook({
+      ownerUserId: owner.id,
+      name: "Team Contacts",
+      description: "Internal directory",
+    });
+    expect((await calRepo.getAddressBookById(ab.id))?.name).toBe("Team Contacts");
+    expect((await calRepo.listAddressBooksForUser(owner.id)).map((a) => a.id)).toEqual([ab.id]);
+    const abUpdated = await calRepo.updateAddressBook(ab.id, { name: "Engineering Contacts" });
+    expect(abUpdated?.name).toBe("Engineering Contacts");
+    expect(abUpdated?.ctag).not.toBe(ab.ctag);
+
+    const ctagBeforeCard = abUpdated?.ctag;
+    const card = await calRepo.upsertContactCard({
+      addressBookId: ab.id,
+      uid: "card-ada@tower.local",
+      fullName: "Ada Lovelace",
+      email: "ada@example.org",
+      organization: "Analytical Engines",
+      rawVcard: "BEGIN:VCARD\nVERSION:4.0\nFN:Ada Lovelace\nEND:VCARD",
+    });
+    expect((await calRepo.getContactCardByUid(ab.id, "card-ada@tower.local"))?.id).toBe(card.id);
+    expect((await calRepo.listContactCards(ab.id, "analytical")).map((c) => c.id)).toEqual([
+      card.id,
+    ]);
+    const ctagAfterCard = (await calRepo.getAddressBookById(ab.id))?.ctag;
+    expect(ctagAfterCard).not.toBe(ctagBeforeCard);
+
+    // Delete contact card by UID bumps ctag
+    expect(await calRepo.deleteContactCard(ab.id, "card-ada@tower.local")).toBe(true);
+    expect((await calRepo.getAddressBookById(ab.id))?.ctag).not.toBe(ctagAfterCard);
+    expect(await calRepo.deleteAddressBook(ab.id)).toBe(true);
+
+    // Meeting Moderation
+    const room = await calRepo.createMeetingRoom({
+      title: "Incident Bridge",
+      hostUserId: owner.id,
+    });
+    const hostP = await calRepo.joinMeetingParticipant({
+      meetingId: room.id,
+      userId: owner.id,
+      displayName: "Cal Owner",
+      role: "host",
+    });
+    const guestP = await calRepo.joinMeetingParticipant({
+      meetingId: room.id,
+      userId: guest.id,
+      displayName: "Cal Guest",
+      role: "participant",
+    });
+    expect((await calRepo.listMeetingParticipants(room.id)).map((p) => p.id)).toEqual([
+      hostP.id,
+      guestP.id,
+    ]);
+
+    const lockedRoom = await calRepo.updateMeetingRoomSettings(room.id, {
+      locked: true,
+      recordingEnabled: true,
+      status: "live",
+    });
+    expect(lockedRoom?.locked).toBe(true);
+    expect(lockedRoom?.recordingEnabled).toBe(true);
+    expect(lockedRoom?.status).toBe("live");
+
+    expect(await calRepo.removeMeetingParticipant(room.id, guestP.id)).toBe(true);
+    expect((await calRepo.listMeetingParticipants(room.id)).map((p) => p.id)).toEqual([hostP.id]);
+    const removedGuest = await calRepo.getParticipantById(room.id, guestP.id);
+    expect(removedGuest?.admissionState).toBe("denied");
+    expect(removedGuest?.leftAt).not.toBeNull();
+
+    const endedRoom = await calRepo.updateMeetingRoomSettings(room.id, { status: "ended" });
+    expect(endedRoom?.status).toBe("ended");
+    expect(endedRoom?.endedAt).not.toBeNull();
+  });
+
+  it("supports Chat message edit/delete, Channel update, and Agent credential list/revoke", async () => {
+    const admin = await authRepo.bootstrapAdmin({
+      email: "chat-admin@tower.local",
+      displayName: "Chat Admin",
+      passwordHash: "hash",
+    });
+    const member = await authRepo.createUser({
+      email: "chat-member@tower.local",
+      displayName: "Chat Member",
+    });
+
+    const channel = await chatRepo.createChannel({
+      slug: "releases",
+      name: "releases",
+      kind: "public",
+      createdBy: admin.id,
+    });
+
+    const updatedCh = await chatRepo.updateChannel(channel.id, {
+      topic: "Release coordination",
+      description: "All release announcements",
+      postingPolicy: "moderators",
+    });
+    expect(updatedCh?.topic).toBe("Release coordination");
+    expect(updatedCh?.description).toBe("All release announcements");
+    expect(updatedCh?.postingPolicy).toBe("moderators");
+
+    const msg = await chatRepo.postMessage({
+      channelId: channel.id,
+      authorId: member.id,
+      authorName: member.displayName,
+      authorHandle: "chat-member",
+      authorType: "human",
+      body: "Initial release note",
+    });
+
+    // Non-author cannot edit
+    expect(await chatRepo.editMessage(channel.id, msg.id, admin.id, "Tampered")).toBeNull();
+
+    // Author can edit
+    const edited = await chatRepo.editMessage(
+      channel.id,
+      msg.id,
+      member.id,
+      "Updated release note",
+    );
+    expect(edited?.body).toBe("Updated release note");
+    expect(edited?.editedAt).not.toBeNull();
+
+    // Non-author non-admin cannot delete
+    expect(await chatRepo.deleteMessage(channel.id, msg.id, admin.id, false)).toBe(false);
+    // Admin can delete any message
+    expect(await chatRepo.deleteMessage(channel.id, msg.id, admin.id, true)).toBe(true);
+    expect(await chatRepo.getMessageInChannel(channel.id, msg.id)).toBeNull();
+
+    // Author can delete own message
+    const msg2 = await chatRepo.postMessage({
+      channelId: channel.id,
+      authorId: member.id,
+      authorName: member.displayName,
+      authorHandle: "chat-member",
+      authorType: "human",
+      body: "Self delete",
+    });
+    expect(await chatRepo.deleteMessage(channel.id, msg2.id, member.id, false)).toBe(true);
+
+    // Archive channel
+    const archived = await chatRepo.updateChannel(channel.id, { archived: true });
+    expect(archived?.archived).toBe(true);
+
+    // Agent credentials list & revoke
+    const agent = await chatRepo.createAgentIdentity({
+      handle: "release-bot",
+      displayName: "Release Bot",
+      sponsorUserId: admin.id,
+    });
+    const cred = await chatRepo.createAgentCredential({
+      agentId: agent.id,
+      name: "CI Key",
+      prefix: "twr_agt",
+      secretHash: await sha256Hex("secret-ci-key"),
+      scopes: ["chat:read", "chat:write"],
+    });
+    const creds = await chatRepo.listAgentCredentials(agent.id);
+    expect(creds.map((c) => c.id)).toEqual([cred.id]);
+    expect(creds[0]?.revokedAt).toBeNull();
+
+    expect(await chatRepo.revokeAgentCredential(agent.id, cred.id)).toBe(true);
+    expect(await chatRepo.revokeAgentCredential(agent.id, cred.id)).toBe(false); // already revoked
+    const afterRevoke = await chatRepo.listAgentCredentials(agent.id);
+    expect(afterRevoke[0]?.revokedAt).not.toBeNull();
   });
 });

@@ -19,18 +19,25 @@ import {
   ArrowDown,
   ArrowUp,
   BellRing,
+  BookUser,
+  Calendar,
   Check,
   Copy,
+  Download,
   FileText,
   Filter,
   Fingerprint,
   Folder,
+  Forward,
+  HardDrive,
+  ImagePlus,
   KeyRound,
   Laptop,
   Lock,
   Mail,
   MailCheck,
   MonitorSmartphone,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
@@ -40,9 +47,12 @@ import {
   SlidersHorizontal,
   Smartphone,
   Tag,
+  Terminal,
   Trash2,
+  Upload,
+  Users,
 } from "lucide-react";
-import { type SyntheticEvent, useEffect, useState } from "react";
+import { type ChangeEvent, type SyntheticEvent, useEffect, useState } from "react";
 
 export type SettingsTab = "security" | "connections" | "mail";
 
@@ -98,6 +108,7 @@ interface AgentApiKeyRecord {
   prefix: string;
   scopes: TowerScope[];
   mailboxIds: string[];
+  collectionGrants: Record<string, "read" | "write">;
   expiresAt: string;
   status: "active" | "rotating";
   overlapEndsAt?: string;
@@ -106,20 +117,125 @@ interface AgentApiKeyRecord {
 interface OAuthConsentRecord {
   id: string;
   appName: string;
-  clientType: "public" | "confidential";
-  audience: "MCP" | "Public API" | "DAV";
+  clientId?: string;
+  audience: string;
   scopes: TowerScope[];
   mailboxIds: string[];
   grantedAt: string;
 }
+
+interface CollectionItem {
+  key: string;
+  id: string;
+  kind: "calendar" | "addressbook";
+  name: string;
+}
+
+interface MailboxQuotaRecord {
+  id: string;
+  address: string;
+  displayName: string;
+  kind: "personal" | "shared";
+  storageUsedBytes: number;
+  storageQuotaBytes: number;
+}
+
+interface MailImportSummary {
+  imported: number;
+  duplicates: number;
+  totalRecords: number;
+  quarantinedErrors: Array<{ lineNumber?: number; reason?: string }>;
+}
+
+type DevicePresetId = "full" | "mail_only" | "dav_only" | "read_only";
 
 interface DevicePasswordRecord {
   id: string;
   label: string;
   prefix: string;
   protocolScope: "jmap" | "caldav_carddav" | "all_sync";
+  scopes: TowerScope[];
+  mailboxIds: string[];
+  collectionGrants: Record<string, "read" | "write">;
+  status?: "active" | "rotating";
+  overlapEndsAt?: string;
   lastUsedAt: string;
 }
+
+interface MailboxForwardingRecord {
+  id: string;
+  mailboxId: string;
+  forwardToEmail: string;
+  keepCopy: boolean;
+  enabled: boolean;
+  verifiedAt: string | null;
+  expiresAt?: string | null;
+}
+
+const DEVICE_PASSWORD_PRESETS: Record<
+  DevicePresetId,
+  {
+    label: string;
+    description: string;
+    scopes: TowerScope[];
+    defaultCollectionAccess: "" | "read" | "write";
+    includeMailboxes: boolean;
+  }
+> = {
+  full: {
+    label: "Full Mail + CalDAV/CardDAV",
+    description: "IMAP/SMTP/JMAP send & sync plus read/write Calendars and Address Books.",
+    scopes: [
+      "mail:read",
+      "mail:write",
+      "mail:send",
+      "jmap:access",
+      "dav:access",
+      "calendar:read",
+      "calendar:write",
+      "contacts:read",
+      "contacts:write",
+    ],
+    defaultCollectionAccess: "write",
+    includeMailboxes: true,
+  },
+  mail_only: {
+    label: "IMAP/SMTP Mail Only",
+    description: "Full mailbox read, organize, and outbound SMTP/JMAP send without DAV access.",
+    scopes: ["mail:read", "mail:write", "mail:send", "jmap:access"],
+    defaultCollectionAccess: "",
+    includeMailboxes: true,
+  },
+  dav_only: {
+    label: "CalDAV/CardDAV Only",
+    description: "Read/write Calendars and Contacts sync without mailbox access.",
+    scopes: ["dav:access", "calendar:read", "calendar:write", "contacts:read", "contacts:write"],
+    defaultCollectionAccess: "write",
+    includeMailboxes: false,
+  },
+  read_only: {
+    label: "Read-Only",
+    description: "Read-only Mail, Calendar, and Contacts sync (no sending or modifications).",
+    scopes: ["mail:read", "jmap:access", "dav:access", "calendar:read", "contacts:read"],
+    defaultCollectionAccess: "read",
+    includeMailboxes: true,
+  },
+};
+
+const DEVICE_PASSWORD_SELECTABLE_SCOPES: TowerScope[] = [
+  "mail:read",
+  "mail:write",
+  "mail:send",
+  "jmap:access",
+  "dav:access",
+  "calendar:read",
+  "calendar:write",
+  "contacts:read",
+  "contacts:write",
+];
+
+const MAILBOX_AVATAR_MAX_BYTES = 512 * 1024;
+const ALLOWED_AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 interface EmailTemplateRecord {
   id: string;
@@ -171,17 +287,88 @@ function formatIsoDateShort(value: string | null | undefined, fallback: string):
   return value.length >= 10 ? value.slice(0, 10) : value;
 }
 
-function mapDeviceScopeToTowerScopes(scope: DevicePasswordRecord["protocolScope"]): TowerScope[] {
-  if (scope === "jmap") return ["jmap:access"];
-  if (scope === "caldav_carddav") return ["dav:access"];
-  return ["jmap:access", "dav:access"];
+function formatIsoDateTimeShort(value: string | null | undefined): string {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(d);
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  const decimals = unitIdx === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${units[unitIdx]}`;
+}
+
+function wrapEmlAsMboxrd(rawText: string): string {
+  const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (/^From\s+\S+/m.test(normalized.split("\n")[0] ?? "")) {
+    return normalized;
+  }
+  const fromMatch = /^From:\s*(?:.*<([^>\s]+)>|([^\s,<>]+@[^\s,<>]+))/im.exec(normalized);
+  const sender = (fromMatch?.[1] ?? fromMatch?.[2] ?? "MAILER-DAEMON").replace(/\s+/g, "");
+  const now = new Date();
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const months = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+  ];
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const ctime = `${days[now.getUTCDay()]} ${months[now.getUTCMonth()]} ${String(now.getUTCDate()).padStart(2, " ")} ${pad2(now.getUTCHours())}:${pad2(now.getUTCMinutes())}:${pad2(now.getUTCSeconds())} ${now.getUTCFullYear()}`;
+  const escaped = normalized.replace(/^(>*From )/gm, ">$1");
+  return `From ${sender} ${ctime}\n${escaped.endsWith("\n") ? escaped : `${escaped}\n`}\n`;
+}
+
+function extractAttachmentFilename(contentDisposition: string | null, fallback: string): string {
+  if (!contentDisposition) return fallback;
+  const match = /filename="?([^";\r\n]+)"?/i.exec(contentDisposition);
+  return match?.[1]?.trim() || fallback;
+}
+
+function extractEndpointHost(endpoint: string): string {
+  try {
+    return new URL(endpoint).hostname;
+  } catch {
+    return "push-service";
+  }
 }
 
 function inferDeviceScopeFromTowerScopes(scopes: string[]): DevicePasswordRecord["protocolScope"] {
-  const hasJmap = scopes.includes("jmap:access");
-  const hasDav = scopes.includes("dav:access");
-  if (hasJmap && !hasDav) return "jmap";
-  if (hasDav && !hasJmap) return "caldav_carddav";
+  const hasMail =
+    scopes.includes("jmap:access") ||
+    scopes.includes("mail:read") ||
+    scopes.includes("mail:write") ||
+    scopes.includes("mail:send");
+  const hasDav =
+    scopes.includes("dav:access") ||
+    scopes.includes("calendar:read") ||
+    scopes.includes("calendar:write") ||
+    scopes.includes("contacts:read") ||
+    scopes.includes("contacts:write");
+  if (hasMail && !hasDav) return "jmap";
+  if (hasDav && !hasMail) return "caldav_carddav";
   return "all_sync";
 }
 
@@ -322,7 +509,6 @@ export function SettingsConnectionsView({
   imapGatewayHost,
   smtpGatewayHost,
   initialTab = "security",
-  onEnablePush,
   onNotify,
 }: SettingsConnectionsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -377,6 +563,21 @@ export function SettingsConnectionsView({
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>(INITIAL_RECOVERY_CODES);
   const [showRecoveryCodes, setShowRecoveryCodes] = useState(false);
 
+  // TOTP Disable modal state
+  const [totpDisableModalOpen, setTotpDisableModalOpen] = useState(false);
+  const [totpDisablePassword, setTotpDisablePassword] = useState("");
+  const [totpDisableCode, setTotpDisableCode] = useState("");
+  const [totpDisableUseRecovery, setTotpDisableUseRecovery] = useState(false);
+  const [totpDisableError, setTotpDisableError] = useState<string | null>(null);
+  const [totpDisabling, setTotpDisabling] = useState(false);
+
+  // Recovery Codes Regeneration modal state
+  const [regenCodesModalOpen, setRegenCodesModalOpen] = useState(false);
+  const [regenCodesPassword, setRegenCodesPassword] = useState("");
+  const [regenCodesTotp, setRegenCodesTotp] = useState("");
+  const [regenCodesError, setRegenCodesError] = useState<string | null>(null);
+  const [regenCodesLoading, setRegenCodesLoading] = useState(false);
+
   const [recoveryEmail, setRecoveryEmail] = useState("chris.recovery@external-mail.example");
   const [recoveryEmailEnabled, setRecoveryEmailEnabled] = useState(
     user.mfaMethods.includes("email_otp"),
@@ -423,68 +624,99 @@ export function SettingsConnectionsView({
   const [passwordError, setPasswordError] = useState<string | null>(null);
 
   // ==================== TAB 2: CONNECTIONS & CLIENTS STATE ====================
-  const [apiKeys, setApiKeys] = useState<AgentApiKeyRecord[]>([
-    {
-      id: "key_1",
-      name: "Triage Agent (MCP)",
-      prefix: "twr_ag_9f41a2",
-      scopes: ["mail:read", "chat:read", "chat:write", "mcp:access"],
-      mailboxIds: ["mb_ops"],
-      expiresAt: "2027-05-01",
-      status: "active",
-    },
-  ]);
+  const [originUrl, setOriginUrl] = useState(`https://${primaryDomain}`);
+
+  const [apiKeys, setApiKeys] = useState<AgentApiKeyRecord[]>([]);
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyExpiryDays, setNewKeyExpiryDays] = useState("90");
   const [newKeyScopes, setNewKeyScopes] = useState<TowerScope[]>(["mail:read", "mcp:access"]);
-  // Default-deny: always starts at 0 mailboxes selected!
+  // Default-deny: always starts at 0 mailboxes and 0 collections selected!
   const [newKeyMailboxes, setNewKeyMailboxes] = useState<string[]>([]);
+  const [newKeyCollectionGrants, setNewKeyCollectionGrants] = useState<
+    Record<string, "read" | "write">
+  >({});
+  const [availableCollections, setAvailableCollections] = useState<CollectionItem[]>([]);
+  const [rotatingKey, setRotatingKey] = useState<{
+    id: string;
+    name: string;
+    kind: "agent_api_key" | "device_password";
+  } | null>(null);
+  const [rotateOverlapHours, setRotateOverlapHours] = useState("24");
+  const [rotatingBusy, setRotatingBusy] = useState(false);
   const [revealedToken, setRevealedToken] = useState<{ label: string; value: string } | null>(null);
 
-  const [oauthConsents, setOauthConsents] = useState<OAuthConsentRecord[]>([
-    {
-      id: "oauth_1",
-      appName: "Cockpit Code Desktop",
-      clientType: "public",
-      audience: "MCP",
-      scopes: ["mail:read", "chat:read", "chat:write", "mcp:access"],
-      mailboxIds: ["mb_primary"],
-      grantedAt: "2026-11-10",
-    },
-    {
-      id: "oauth_2",
-      appName: "Calendar Sync Companion",
-      clientType: "confidential",
-      audience: "DAV",
-      scopes: ["calendar:read", "calendar:write", "contacts:read"],
-      mailboxIds: ["mb_primary"],
-      grantedAt: "2026-11-18",
-    },
-  ]);
+  const [oauthConsents, setOauthConsents] = useState<OAuthConsentRecord[]>([]);
   const [narrowingConsentId, setNarrowingConsentId] = useState<string | null>(null);
   const [narrowScopesDraft, setNarrowScopesDraft] = useState<TowerScope[]>([]);
   const [narrowMailboxesDraft, setNarrowMailboxesDraft] = useState<string[]>([]);
+  const [savingConsent, setSavingConsent] = useState(false);
 
-  const [devicePasswords, setDevicePasswords] = useState<DevicePasswordRecord[]>([
-    {
-      id: "dp_1",
-      label: "Apple Mail & Calendar (macOS)",
-      prefix: "twr_dv_4c88e1",
-      protocolScope: "all_sync",
-      lastUsedAt: "15 minutes ago",
-    },
-  ]);
+  const [devicePasswords, setDevicePasswords] = useState<DevicePasswordRecord[]>([]);
   const [newDeviceLabel, setNewDeviceLabel] = useState("");
-  const [newDeviceScope, setNewDeviceScope] =
-    useState<DevicePasswordRecord["protocolScope"]>("all_sync");
+  const [newDevicePreset, setNewDevicePreset] = useState<DevicePresetId>("full");
+  const [newDeviceScopes, setNewDeviceScopes] = useState<TowerScope[]>(() => [
+    ...DEVICE_PASSWORD_PRESETS.full.scopes,
+  ]);
+  const [newDeviceMailboxes, setNewDeviceMailboxes] = useState<string[]>(() =>
+    mailboxes[0]?.id ? [mailboxes[0].id] : [],
+  );
+  const [newDeviceCollectionGrants, setNewDeviceCollectionGrants] = useState<
+    Record<string, "read" | "write">
+  >({});
+  const [devicePasswordCreating, setDevicePasswordCreating] = useState(false);
 
   // ==================== TAB 3: MAIL & NOTIFICATIONS STATE ====================
+  const [mailboxQuotas, setMailboxQuotas] = useState<MailboxQuotaRecord[]>([]);
   const [signatureMailboxId, setSignatureMailboxId] = useState(mailboxes[0]?.id ?? "mb_primary");
   const [signatureEnabled, setSignatureEnabled] = useState(true);
   const [signatureBody, setSignatureBody] = useState(
     `${user.displayName}\nFlyCockpit · ${primaryDomain}`,
   );
+
+  // Self-service Org Directory & Profile state
+  const [directoryDisplayName, setDirectoryDisplayName] = useState(user.displayName);
+  const [idpManagedProfile, setIdpManagedProfile] = useState(false);
+  const [directoryOptIn, setDirectoryOptIn] = useState(false);
+  const [directoryDepartment, setDirectoryDepartment] = useState("");
+  const [directoryTitle, setDirectoryTitle] = useState("");
+  const [directorySaving, setDirectorySaving] = useState(false);
+
+  // External Forwarding state (per selected mailbox)
+  const [forwarding, setForwarding] = useState<MailboxForwardingRecord | null>(null);
+  const [forwardingLoading, setForwardingLoading] = useState(false);
+  const [forwardingEmailInput, setForwardingEmailInput] = useState("");
+  const [forwardingKeepCopy, setForwardingKeepCopy] = useState(true);
+  const [forwardingVerifyToken, setForwardingVerifyToken] = useState("");
+  const [forwardingDevTokenHint, setForwardingDevTokenHint] = useState<string | null>(null);
+  const [forwardingSaving, setForwardingSaving] = useState(false);
+  const [forwardingVerifying, setForwardingVerifying] = useState(false);
+
+  // Mailbox Avatar Upload state (per selected mailbox)
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarVersion, setAvatarVersion] = useState(0);
+  const [avatarLoadError, setAvatarLoadError] = useState(false);
+
+  // Inline Mail Rule Edit state
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editRuleName, setEditRuleName] = useState("");
+  const [editRuleField, setEditRuleField] = useState<MailRuleRecord["field"]>("sender");
+  const [editRuleOperator, setEditRuleOperator] = useState<MailRuleRecord["operator"]>("contains");
+  const [editRuleValue, setEditRuleValue] = useState("");
+  const [editRuleAction, setEditRuleAction] = useState<MailRuleRecord["action"]>("move_folder");
+  const [editRuleTargetFolderId, setEditRuleTargetFolderId] = useState("");
+  const [editRulePriority, setEditRulePriority] = useState("100");
+  const [savingRuleId, setSavingRuleId] = useState<string | null>(null);
+
+  // Mail Import & Export state
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importFolderId, setImportFolderId] = useState("");
+  const [importingMail, setImportingMail] = useState(false);
+  const [importSummary, setImportSummary] = useState<MailImportSummary | null>(null);
+  const [exportFolder, setExportFolder] = useState("all");
+  const [exportRedactBcc, setExportRedactBcc] = useState(false);
+  const [exportingMail, setExportingMail] = useState(false);
 
   const [oooEnabled, setOooEnabled] = useState(false);
   const [oooStartDate, setOooStartDate] = useState("2026-12-23");
@@ -558,36 +790,82 @@ export function SettingsConnectionsView({
   const [keyboardShortcutsEnabled, setKeyboardShortcutsEnabled] = useState(true);
   const [blockRemoteImages, setBlockRemoteImages] = useState(true);
 
-  const [pushDevices, setPushDevices] = useState<PushDeviceRecord[]>([
-    {
-      id: "push_1",
-      label: "This Browser (PWA)",
-      endpointHost: "fcm.googleapis.com",
-      subscribedAt: "2026-11-26",
-    },
-  ]);
+  const [livePushConfig, setLivePushConfig] = useState({
+    configured: push.configured,
+    vapidPublicKey: push.vapidPublicKey,
+    subscriptionCount: push.subscriptionCount,
+  });
+  const [pushDevices, setPushDevices] = useState<PushDeviceRecord[]>([]);
+  const [pushBusy, setPushBusy] = useState(false);
 
   // ==================== LIVE API HYDRATION ====================
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      setOriginUrl(window.location.origin);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
 
     const hydrateSecurityAndConnections = async () => {
-      const [meRes, sessionsRes, passkeysRes, keysRes] = await Promise.all([
+      const [
+        meRes,
+        sessionsRes,
+        passkeysRes,
+        keysRes,
+        consentsRes,
+        calendarsRes,
+        booksRes,
+        mailboxesRes,
+        directoryRes,
+        vapidRes,
+      ] = await Promise.all([
         fetch("/api/v1/auth/me").catch(() => null),
         fetch("/api/v1/auth/sessions").catch(() => null),
         fetch("/api/v1/auth/passkeys").catch(() => null),
         fetch("/api/v1/connections/keys").catch(() => null),
+        fetch("/api/v1/oauth/consents").catch(() => null),
+        fetch("/api/v1/calendar/calendars").catch(() => null),
+        fetch("/api/v1/contacts/books").catch(() => null),
+        fetch("/api/v1/mail/mailboxes").catch(() => null),
+        fetch("/api/v1/directory").catch(() => null),
+        fetch("/api/v1/push/vapid-public-key").catch(() => null),
       ]);
 
       if (cancelled) return;
 
+      let resolvedUserId = user.id;
+      let resolvedUserEmail = user.email.toLowerCase();
+
       if (meRes?.ok) {
         const meData = (await meRes.json().catch(() => null)) as {
-          user?: { recoveryEmail?: string | null; recoveryEmailVerified?: boolean };
+          user?: {
+            id?: string;
+            email?: string;
+            displayName?: string;
+            idpManaged?: boolean;
+            recoveryEmail?: string | null;
+            recoveryEmailVerified?: boolean;
+            directoryOptIn?: boolean;
+            directoryFields?: { department?: string; title?: string };
+          };
           totpEnabled?: boolean;
         } | null;
         if (!cancelled && meData) {
+          if (meData.user?.id) {
+            resolvedUserId = meData.user.id;
+          }
+          if (meData.user?.email) {
+            resolvedUserEmail = meData.user.email.toLowerCase();
+          }
+          if (typeof meData.user?.displayName === "string" && meData.user.displayName.trim()) {
+            setDirectoryDisplayName(meData.user.displayName);
+          }
+          if (typeof meData.user?.idpManaged === "boolean") {
+            setIdpManagedProfile(meData.user.idpManaged);
+          }
           if (typeof meData.totpEnabled === "boolean") {
             setTotpEnrolled(meData.totpEnabled);
           }
@@ -596,6 +874,15 @@ export function SettingsConnectionsView({
           }
           if (typeof meData.user?.recoveryEmailVerified === "boolean") {
             setRecoveryEmailEnabled(meData.user.recoveryEmailVerified);
+          }
+          if (typeof meData.user?.directoryOptIn === "boolean") {
+            setDirectoryOptIn(meData.user.directoryOptIn);
+          }
+          if (typeof meData.user?.directoryFields?.department === "string") {
+            setDirectoryDepartment(meData.user.directoryFields.department);
+          }
+          if (typeof meData.user?.directoryFields?.title === "string") {
+            setDirectoryTitle(meData.user.directoryFields.title);
           }
         }
       }
@@ -653,7 +940,9 @@ export function SettingsConnectionsView({
             prefix: string;
             scopes: string[];
             mailboxAllowlist?: string[];
+            collectionGrants?: Record<string, "read" | "write">;
             expiresAt?: string | null;
+            overlapExpiresAt?: string | null;
             lastUsedAt?: string | null;
             revokedAt?: string | null;
           }>;
@@ -668,8 +957,15 @@ export function SettingsConnectionsView({
               prefix: k.prefix,
               scopes: k.scopes as TowerScope[],
               mailboxIds: Array.isArray(k.mailboxAllowlist) ? k.mailboxAllowlist : [],
+              collectionGrants:
+                k.collectionGrants && typeof k.collectionGrants === "object"
+                  ? k.collectionGrants
+                  : {},
               expiresAt: formatIsoDateShort(k.expiresAt, "No expiry"),
-              status: "active",
+              status: k.overlapExpiresAt ? "rotating" : "active",
+              overlapEndsAt: k.overlapExpiresAt
+                ? formatIsoDateTimeShort(k.overlapExpiresAt)
+                : undefined,
             }));
           const devices: DevicePasswordRecord[] = activeKeys
             .filter((k) => k.kind === "device_password")
@@ -678,6 +974,16 @@ export function SettingsConnectionsView({
               label: k.name,
               prefix: k.prefix,
               protocolScope: inferDeviceScopeFromTowerScopes(k.scopes),
+              scopes: k.scopes as TowerScope[],
+              mailboxIds: Array.isArray(k.mailboxAllowlist) ? k.mailboxAllowlist : [],
+              collectionGrants:
+                k.collectionGrants && typeof k.collectionGrants === "object"
+                  ? k.collectionGrants
+                  : {},
+              status: k.overlapExpiresAt ? "rotating" : "active",
+              overlapEndsAt: k.overlapExpiresAt
+                ? formatIsoDateTimeShort(k.overlapExpiresAt)
+                : undefined,
               lastUsedAt: k.lastUsedAt
                 ? formatIsoDateShort(k.lastUsedAt, "Recently")
                 : "Never used",
@@ -686,28 +992,230 @@ export function SettingsConnectionsView({
           setDevicePasswords(devices);
         }
       }
+
+      if (consentsRes?.ok) {
+        const data = (await consentsRes.json().catch(() => null)) as {
+          consents?: Array<{
+            id: string;
+            appName?: string;
+            clientId?: string;
+            audience?: string;
+            scopes?: string[];
+            mailboxAllowlist?: string[];
+            grantedAt?: string;
+            revokedAt?: string | null;
+          }>;
+        } | null;
+        if (!cancelled && Array.isArray(data?.consents)) {
+          setOauthConsents(
+            data.consents
+              .filter((c) => !c.revokedAt)
+              .map((c) => ({
+                id: c.id,
+                appName: c.appName || c.clientId || "Connected App",
+                clientId: c.clientId,
+                audience: c.audience?.trim() || "Public API",
+                scopes: (Array.isArray(c.scopes) ? c.scopes : []) as TowerScope[],
+                mailboxIds: Array.isArray(c.mailboxAllowlist) ? c.mailboxAllowlist : [],
+                grantedAt: formatIsoDateShort(c.grantedAt, "Recently"),
+              })),
+          );
+        }
+      }
+
+      const collections: CollectionItem[] = [];
+      if (calendarsRes?.ok) {
+        const data = (await calendarsRes.json().catch(() => null)) as {
+          calendars?: Array<{ id: string; name: string }>;
+        } | null;
+        if (Array.isArray(data?.calendars)) {
+          for (const cal of data.calendars) {
+            collections.push({
+              key: `calendar:${cal.id}`,
+              id: cal.id,
+              kind: "calendar",
+              name: cal.name || "Calendar",
+            });
+          }
+        }
+      }
+      if (booksRes?.ok) {
+        const data = (await booksRes.json().catch(() => null)) as {
+          books?: Array<{ id: string; name: string }>;
+        } | null;
+        if (Array.isArray(data?.books)) {
+          for (const book of data.books) {
+            collections.push({
+              key: `addressbook:${book.id}`,
+              id: book.id,
+              kind: "addressbook",
+              name: book.name || "Address Book",
+            });
+          }
+        }
+      }
+      if (!cancelled) {
+        setAvailableCollections(collections);
+        if (collections.length > 0) {
+          setNewDeviceCollectionGrants((prev) => {
+            if (Object.keys(prev).length > 0) return prev;
+            const defaults: Record<string, "read" | "write"> = {};
+            for (const col of collections) {
+              defaults[col.id] = "write";
+            }
+            return defaults;
+          });
+        }
+      }
+
+      if (mailboxesRes?.ok) {
+        const data = (await mailboxesRes.json().catch(() => null)) as {
+          mailboxes?: Array<{
+            id: string;
+            primaryAddress?: string;
+            address?: string;
+            displayName?: string;
+            kind?: string;
+            storageUsedBytes?: number;
+            storageQuotaBytes?: number;
+            usedBytes?: number;
+            quotaBytes?: number;
+          }>;
+        } | null;
+        if (!cancelled && Array.isArray(data?.mailboxes) && data.mailboxes.length > 0) {
+          const mapped: MailboxQuotaRecord[] = data.mailboxes.map((mb) => ({
+            id: mb.id,
+            address: mb.primaryAddress || mb.address || mb.id,
+            displayName: mb.displayName || mb.primaryAddress || mb.id,
+            kind: mb.kind === "shared" ? "shared" : "personal",
+            storageUsedBytes: Number(mb.storageUsedBytes ?? mb.usedBytes ?? 0),
+            storageQuotaBytes: Number(
+              mb.storageQuotaBytes ?? mb.quotaBytes ?? MAIL_LIMITS.defaultQuotaBytes,
+            ),
+          }));
+          setMailboxQuotas(mapped);
+          const primaryMailbox = mapped.find((m) => m.kind === "personal") ?? mapped[0];
+          setSignatureMailboxId((prev) =>
+            mapped.some((m) => m.id === prev) ? prev : (primaryMailbox?.id ?? prev),
+          );
+          if (primaryMailbox) {
+            setNewDeviceMailboxes((prev) => {
+              const validExisting = prev.filter((id) => mapped.some((m) => m.id === id));
+              return validExisting.length > 0 ? validExisting : [primaryMailbox.id];
+            });
+          }
+        }
+      }
+
+      if (directoryRes?.ok) {
+        const data = (await directoryRes.json().catch(() => null)) as {
+          users?: Array<{
+            id: string;
+            email?: string;
+            directoryFields?: { department?: string; title?: string };
+          }>;
+        } | null;
+        if (!cancelled && Array.isArray(data?.users)) {
+          const match = data.users.find(
+            (u) =>
+              u.id === resolvedUserId || (u.email && u.email.toLowerCase() === resolvedUserEmail),
+          );
+          if (match) {
+            setDirectoryOptIn(true);
+            if (match.directoryFields?.department) {
+              setDirectoryDepartment(match.directoryFields.department);
+            }
+            if (match.directoryFields?.title) {
+              setDirectoryTitle(match.directoryFields.title);
+            }
+          }
+        }
+      }
+
+      if (vapidRes?.ok) {
+        const data = (await vapidRes.json().catch(() => null)) as {
+          configured?: boolean;
+          publicKey?: string | null;
+        } | null;
+        if (!cancelled && data) {
+          setLivePushConfig((prev) => ({
+            ...prev,
+            configured: Boolean(data.configured),
+            vapidPublicKey: data.publicKey ?? null,
+          }));
+        }
+      }
+
+      // Inspect existing browser Web Push subscription via Service Worker
+      if (
+        typeof window !== "undefined" &&
+        "serviceWorker" in navigator &&
+        "PushManager" in window
+      ) {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = reg ? await reg.pushManager.getSubscription() : null;
+          if (!cancelled && sub) {
+            setPushDevices([
+              {
+                id: sub.endpoint,
+                label: "This Browser (PWA)",
+                endpointHost: extractEndpointHost(sub.endpoint),
+                endpoint: sub.endpoint,
+                subscribedAt: "Active",
+              },
+            ]);
+          }
+        } catch {
+          // Ignore service worker probe errors in restricted contexts
+        }
+      }
     };
 
     void hydrateSecurityAndConnections();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [user.email, user.id]);
 
   useEffect(() => {
     let cancelled = false;
     const qs = signatureMailboxId ? `?mailboxId=${encodeURIComponent(signatureMailboxId)}` : "";
+    setAvatarLoadError(false);
+    setForwardingDevTokenHint(null);
+    setForwardingLoading(Boolean(signatureMailboxId));
 
     const hydrateMailSettings = async () => {
-      const [settingsRes, foldersRes, labelsRes, rulesRes, templatesRes] = await Promise.all([
-        fetch(`/api/v1/mail/settings${qs}`).catch(() => null),
-        fetch(`/api/v1/mail/folders${qs}`).catch(() => null),
-        fetch(`/api/v1/mail/labels${qs}`).catch(() => null),
-        fetch(`/api/v1/mail/rules${qs}`).catch(() => null),
-        fetch(`/api/v1/mail/templates${qs}`).catch(() => null),
-      ]);
+      const [settingsRes, foldersRes, labelsRes, rulesRes, templatesRes, forwardingRes] =
+        await Promise.all([
+          fetch(`/api/v1/mail/settings${qs}`).catch(() => null),
+          fetch(`/api/v1/mail/folders${qs}`).catch(() => null),
+          fetch(`/api/v1/mail/labels${qs}`).catch(() => null),
+          fetch(`/api/v1/mail/rules${qs}`).catch(() => null),
+          fetch(`/api/v1/mail/templates${qs}`).catch(() => null),
+          signatureMailboxId
+            ? fetch(
+                `/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/forwarding`,
+              ).catch(() => null)
+            : Promise.resolve(null),
+        ]);
 
       if (cancelled) return;
+      setForwardingLoading(false);
+
+      if (forwardingRes?.ok) {
+        const fwdData = (await forwardingRes.json().catch(() => null)) as {
+          forwarding?: MailboxForwardingRecord | null;
+        } | null;
+        if (!cancelled) {
+          const rec = fwdData?.forwarding ?? null;
+          setForwarding(rec);
+          setForwardingEmailInput(rec?.forwardToEmail ?? "");
+          setForwardingKeepCopy(rec ? rec.keepCopy !== false : true);
+        }
+      } else if (!cancelled) {
+        setForwarding(null);
+      }
 
       if (settingsRes?.ok) {
         const raw = (await settingsRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -1201,6 +1709,122 @@ export function SettingsConnectionsView({
     );
   }
 
+  function openDisableTotpModal() {
+    setTotpDisablePassword("");
+    setTotpDisableCode("");
+    setTotpDisableUseRecovery(false);
+    setTotpDisableError(null);
+    setTotpDisableModalOpen(true);
+  }
+
+  async function handleDisableTotp(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cleanedCode = totpDisableCode.trim();
+    if (!totpDisableUseRecovery && !/^\d{6}$/.test(cleanedCode)) {
+      const msg = "Enter the current 6-digit code from your authenticator app.";
+      setTotpDisableError(msg);
+      return;
+    }
+    if (totpDisableUseRecovery && cleanedCode.length < 6) {
+      const msg = "Enter one of your single-use recovery codes.";
+      setTotpDisableError(msg);
+      return;
+    }
+
+    setTotpDisableError(null);
+    setTotpDisabling(true);
+    try {
+      const res = await fetch("/api/v1/auth/mfa/totp/disable", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          ...(totpDisablePassword ? { currentPassword: totpDisablePassword } : {}),
+          ...(totpDisableUseRecovery ? { recoveryCode: cleanedCode } : { code: cleanedCode }),
+        }),
+      });
+      if (!res.ok) {
+        const msg = await readApiError(res, "Unable to disable Authenticator App (TOTP).");
+        setTotpDisableError(msg);
+        emitNotice(msg, "error");
+        return;
+      }
+      setTotpEnrolled(false);
+      setShowRecoveryCodes(false);
+      setTotpDisableModalOpen(false);
+      setTotpDisablePassword("");
+      setTotpDisableCode("");
+      emitNotice("Authenticator App (TOTP) has been disabled on your account.", "success");
+    } catch {
+      const msg = "Unable to reach the authentication service. Check your connection.";
+      setTotpDisableError(msg);
+      emitNotice(msg, "error");
+    } finally {
+      setTotpDisabling(false);
+    }
+  }
+
+  function openRegenRecoveryCodesModal() {
+    setRegenCodesPassword("");
+    setRegenCodesTotp("");
+    setRegenCodesError(null);
+    setRegenCodesModalOpen(true);
+  }
+
+  async function handleRegenerateRecoveryCodes(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const pwd = regenCodesPassword;
+    const totp = regenCodesTotp.trim();
+    if (!pwd && !totp) {
+      setRegenCodesError("Enter your current password or a 6-digit authenticator code.");
+      return;
+    }
+    if (totp && !/^\d{6}$/.test(totp)) {
+      setRegenCodesError("Authenticator code must be 6 digits.");
+      return;
+    }
+
+    setRegenCodesError(null);
+    setRegenCodesLoading(true);
+    try {
+      const res = await fetch("/api/v1/auth/mfa/totp/recovery-codes/regenerate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          ...(pwd ? { currentPassword: pwd } : {}),
+          ...(totp ? { code: totp } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const msg = await readApiError(res, "Unable to regenerate recovery codes.");
+        setRegenCodesError(msg);
+        emitNotice(msg, "error");
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        codes?: string[];
+        recoveryCodes?: string[];
+      } | null;
+      const fresh = data?.recoveryCodes ?? data?.codes ?? [];
+      if (fresh.length > 0) {
+        setRecoveryCodes(fresh);
+      }
+      setShowRecoveryCodes(true);
+      setRegenCodesModalOpen(false);
+      setRegenCodesPassword("");
+      setRegenCodesTotp("");
+      emitNotice(
+        `Generated ${fresh.length || 8} fresh single-use recovery codes (old codes invalidated).`,
+        "success",
+      );
+    } catch {
+      const msg = "Unable to reach the authentication service. Check your connection.";
+      setRegenCodesError(msg);
+      emitNotice(msg, "error");
+    } finally {
+      setRegenCodesLoading(false);
+    }
+  }
+
   async function handleSaveRecoveryEmail(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     const cleaned = recoveryEmail.trim().toLowerCase();
@@ -1440,6 +2064,18 @@ export function SettingsConnectionsView({
     );
   }
 
+  function setNewKeyCollectionGrant(collectionKey: string, level: "" | "read" | "write") {
+    setNewKeyCollectionGrants((prev) => {
+      const next = { ...prev };
+      if (!level) {
+        delete next[collectionKey];
+      } else {
+        next[collectionKey] = level;
+      }
+      return next;
+    });
+  }
+
   async function handleCreateApiKey(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = newKeyName.trim();
@@ -1448,6 +2084,7 @@ export function SettingsConnectionsView({
       return;
     }
     const days = Number.parseInt(newKeyExpiryDays, 10) || 90;
+    const grantsSnapshot = { ...newKeyCollectionGrants };
 
     try {
       const res = await fetch("/api/v1/connections/keys", {
@@ -1458,6 +2095,7 @@ export function SettingsConnectionsView({
           kind: "agent_api_key",
           scopes: [...newKeyScopes],
           mailboxAllowlist: [...newKeyMailboxes],
+          collectionGrants: grantsSnapshot,
           expiresInDays: days,
         }),
       });
@@ -1470,6 +2108,7 @@ export function SettingsConnectionsView({
             prefix: string;
             scopes: TowerScope[];
             mailboxAllowlist: string[];
+            collectionGrants?: Record<string, "read" | "write">;
             expiresAt?: string | null;
           };
           secret: string;
@@ -1480,6 +2119,7 @@ export function SettingsConnectionsView({
           prefix: data.key.prefix,
           scopes: data.key.scopes,
           mailboxIds: data.key.mailboxAllowlist ?? [],
+          collectionGrants: data.key.collectionGrants ?? grantsSnapshot,
           expiresAt: formatIsoDateShort(data.key.expiresAt, "90d"),
           status: "active",
         };
@@ -1488,9 +2128,11 @@ export function SettingsConnectionsView({
         setNewKeyName("");
         setNewKeyScopes(["mail:read", "mcp:access"]);
         setNewKeyMailboxes([]);
+        setNewKeyCollectionGrants({});
         setApiKeyModalOpen(false);
+        const collectionCount = Object.keys(created.collectionGrants).length;
         emitNotice(
-          `Minted "${created.name}" with ${created.scopes.length} scope(s) and ${created.mailboxIds.length} mailbox grant(s).`,
+          `Minted "${created.name}" with ${created.scopes.length} scope(s), ${created.mailboxIds.length} mailbox grant(s), and ${collectionCount} collection grant(s).`,
           "success",
         );
         return;
@@ -1512,6 +2154,7 @@ export function SettingsConnectionsView({
       prefix: token.slice(0, 13),
       scopes: [...newKeyScopes],
       mailboxIds: [...newKeyMailboxes],
+      collectionGrants: grantsSnapshot,
       expiresAt,
       status: "active",
     };
@@ -1520,6 +2163,7 @@ export function SettingsConnectionsView({
     setNewKeyName("");
     setNewKeyScopes(["mail:read", "mcp:access"]);
     setNewKeyMailboxes([]);
+    setNewKeyCollectionGrants({});
     setApiKeyModalOpen(false);
     emitNotice(
       `Minted "${created.name}" with ${created.scopes.length} scope(s) and ${created.mailboxIds.length} mailbox grant(s).`,
@@ -1527,77 +2171,107 @@ export function SettingsConnectionsView({
     );
   }
 
-  async function handleRotateApiKey(id: string) {
-    const target = apiKeys.find((k) => k.id === id);
-    if (!target) return;
-    const overlapEnds = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+  function openRotateKeyModal(target: {
+    id: string;
+    name: string;
+    kind: "agent_api_key" | "device_password";
+  }) {
+    setRotatingKey(target);
+    setRotateOverlapHours("24");
+  }
 
+  async function handleConfirmRotateApiKey(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!rotatingKey) return;
+    const parsedHours = Number.parseInt(rotateOverlapHours, 10);
+    const overlapHours = Number.isFinite(parsedHours)
+      ? Math.min(MAIL_LIMITS.maxRotationOverlapHours, Math.max(0, parsedHours))
+      : 24;
+
+    setRotatingBusy(true);
     try {
-      const res = await fetch("/api/v1/connections/keys", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: `${target.name} (rotated)`,
-          kind: "agent_api_key",
-          scopes: [...target.scopes],
-          mailboxAllowlist: [...target.mailboxIds],
-          expiresInDays: 90,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          key: {
-            id: string;
-            name: string;
-            prefix: string;
-            scopes: TowerScope[];
-            mailboxAllowlist: string[];
-            expiresAt?: string | null;
-          };
-          secret: string;
-        };
-        setApiKeys((prev) => [
-          {
-            id: data.key.id,
-            name: data.key.name,
-            prefix: data.key.prefix,
-            scopes: data.key.scopes,
-            mailboxIds: data.key.mailboxAllowlist ?? [],
-            expiresAt: formatIsoDateShort(data.key.expiresAt, "90d"),
-            status: "active",
-          },
-          ...prev.map((k) =>
-            k.id === id ? { ...k, status: "rotating" as const, overlapEndsAt: overlapEnds } : k,
-          ),
-        ]);
-        setRevealedToken({
-          label: `Rotated Key (${target.name} · 7-day overlap until ${overlapEnds})`,
-          value: data.secret,
-        });
-        emitNotice(`Rotated "${target.name}" with a 7-day overlap window.`, "success");
+      const res = await fetch(
+        `/api/v1/connections/keys/${encodeURIComponent(rotatingKey.id)}/rotate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ overlapHours }),
+        },
+      );
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to rotate credential."), "error");
         return;
       }
-      if (res.status !== 503) {
-        emitNotice(await readApiError(res, "Unable to rotate API key."), "error");
-        return;
-      }
-    } catch {
-      // Preview fallback
-    }
 
-    const token = generateSecretToken("twr_ag");
-    setApiKeys((prev) =>
-      prev.map((k) =>
-        k.id === id
-          ? { ...k, status: "rotating", overlapEndsAt: overlapEnds, prefix: token.slice(0, 13) }
-          : k,
-      ),
-    );
-    setRevealedToken({
-      label: `Rotated Key (${target.name} · 7-day overlap until ${overlapEnds})`,
-      value: token,
-    });
-    emitNotice(`Rotated "${target.name}" with a 7-day overlap window.`, "success");
+      const data = (await res.json()) as {
+        key: {
+          id: string;
+          name: string;
+          prefix: string;
+          scopes: TowerScope[];
+          mailboxAllowlist?: string[];
+          collectionGrants?: Record<string, "read" | "write">;
+          expiresAt?: string | null;
+          overlapExpiresAt?: string | null;
+        };
+        secret?: string;
+        token?: string;
+        overlapExpiresAt?: string | null;
+      };
+      const rotatedSecret = data.secret ?? data.token ?? "";
+      const overlapIso = data.overlapExpiresAt ?? data.key.overlapExpiresAt ?? null;
+      const overlapDisplay = overlapIso ? formatIsoDateTimeShort(overlapIso) : "";
+
+      if (rotatingKey.kind === "device_password") {
+        setDevicePasswords((prev) =>
+          prev.map((dp) =>
+            dp.id === rotatingKey.id
+              ? {
+                  ...dp,
+                  prefix: data.key.prefix,
+                  status: overlapIso ? "rotating" : "active",
+                  overlapEndsAt: overlapDisplay || undefined,
+                }
+              : dp,
+          ),
+        );
+      } else {
+        setApiKeys((prev) =>
+          prev.map((k) =>
+            k.id === rotatingKey.id
+              ? {
+                  ...k,
+                  prefix: data.key.prefix,
+                  status: overlapIso ? "rotating" : "active",
+                  overlapEndsAt: overlapDisplay || undefined,
+                }
+              : k,
+          ),
+        );
+      }
+      const kindLabel =
+        rotatingKey.kind === "device_password" ? "Rotated Device Password" : "Rotated Key";
+      if (rotatedSecret) {
+        setRevealedToken({
+          label:
+            overlapHours > 0 && overlapDisplay
+              ? `${kindLabel} (${rotatingKey.name} · ${overlapHours}h overlap until ${overlapDisplay})`
+              : `${kindLabel} (${rotatingKey.name} · immediate cutover)`,
+          value: rotatedSecret,
+        });
+      }
+      setRotatingKey(null);
+      emitNotice(
+        overlapHours > 0
+          ? `Rotated "${rotatingKey.name}" with a ${overlapHours}-hour overlap window.`
+          : `Rotated "${rotatingKey.name}" with immediate cutover (previous secret invalidated).`,
+        "success",
+      );
+    } catch {
+      emitNotice("Unable to reach the key rotation endpoint. Check your connection.", "error");
+    } finally {
+      setRotatingBusy(false);
+    }
   }
 
   async function handleRevokeApiKey(key: AgentApiKeyRecord) {
@@ -1622,31 +2296,152 @@ export function SettingsConnectionsView({
     setNarrowMailboxesDraft([...consent.mailboxIds]);
   }
 
-  function handleSaveNarrowConsent() {
-    if (!narrowingConsentId) return;
-    if (narrowScopesDraft.length === 0) {
-      setOauthConsents((prev) => prev.filter((c) => c.id !== narrowingConsentId));
-      setNarrowingConsentId(null);
-      emitNotice("All scopes removed — OAuth 2.1 consent revoked.", "success");
-      return;
+  async function handleRevokeConsent(consent: OAuthConsentRecord) {
+    try {
+      const res = await fetch(`/api/v1/oauth/consents/${encodeURIComponent(consent.id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok && res.status !== 404) {
+        emitNotice(await readApiError(res, "Unable to revoke OAuth 2.1 consent."), "error");
+        return;
+      }
+      setOauthConsents((prev) => prev.filter((item) => item.id !== consent.id));
+      emitNotice(`Revoked OAuth 2.1 consent for "${consent.appName}".`, "success");
+    } catch {
+      emitNotice("Unable to reach the OAuth consents endpoint.", "error");
     }
-    setOauthConsents((prev) =>
-      prev.map((c) =>
-        c.id === narrowingConsentId
-          ? { ...c, scopes: [...narrowScopesDraft], mailboxIds: [...narrowMailboxesDraft] }
-          : c,
-      ),
+  }
+
+  async function handleSaveNarrowConsent() {
+    if (!narrowingConsentId) return;
+    setSavingConsent(true);
+    try {
+      if (narrowScopesDraft.length === 0) {
+        const res = await fetch(
+          `/api/v1/oauth/consents/${encodeURIComponent(narrowingConsentId)}`,
+          {
+            method: "DELETE",
+          },
+        );
+        if (!res.ok && res.status !== 404) {
+          emitNotice(await readApiError(res, "Unable to revoke OAuth 2.1 consent."), "error");
+          return;
+        }
+        setOauthConsents((prev) => prev.filter((c) => c.id !== narrowingConsentId));
+        setNarrowingConsentId(null);
+        emitNotice("All scopes removed — OAuth 2.1 consent revoked.", "success");
+        return;
+      }
+
+      const res = await fetch(`/api/v1/oauth/consents/${encodeURIComponent(narrowingConsentId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scopes: [...narrowScopesDraft],
+          mailboxAllowlist: [...narrowMailboxesDraft],
+        }),
+      });
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to narrow OAuth 2.1 consent."), "error");
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        consent?: { scopes?: string[]; mailboxAllowlist?: string[] };
+      } | null;
+      const updatedScopes = (data?.consent?.scopes ?? narrowScopesDraft) as TowerScope[];
+      const updatedMailboxes = data?.consent?.mailboxAllowlist ?? narrowMailboxesDraft;
+      setOauthConsents((prev) =>
+        prev.map((c) =>
+          c.id === narrowingConsentId
+            ? { ...c, scopes: updatedScopes, mailboxIds: updatedMailboxes }
+            : c,
+        ),
+      );
+      setNarrowingConsentId(null);
+      emitNotice("OAuth 2.1 consent narrowed immediately.", "success");
+    } catch {
+      emitNotice("Unable to reach the OAuth consents endpoint.", "error");
+    } finally {
+      setSavingConsent(false);
+    }
+  }
+
+  function applyDevicePreset(presetId: DevicePresetId) {
+    const preset = DEVICE_PASSWORD_PRESETS[presetId];
+    setNewDevicePreset(presetId);
+    setNewDeviceScopes([...preset.scopes]);
+
+    if (preset.includeMailboxes) {
+      const primaryMbx =
+        effectiveMailboxes.find((m) => m.kind === "personal") ?? effectiveMailboxes[0];
+      if (primaryMbx) {
+        setNewDeviceMailboxes((prev) => (prev.length > 0 ? prev : [primaryMbx.id]));
+      }
+    } else {
+      setNewDeviceMailboxes([]);
+    }
+
+    const nextGrants: Record<string, "read" | "write"> = {};
+    if (preset.defaultCollectionAccess) {
+      for (const col of availableCollections) {
+        nextGrants[col.id] = preset.defaultCollectionAccess;
+      }
+    }
+    setNewDeviceCollectionGrants(nextGrants);
+  }
+
+  function toggleNewDeviceScope(scope: TowerScope) {
+    setNewDeviceScopes((prev) =>
+      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope],
     );
-    setNarrowingConsentId(null);
-    emitNotice("OAuth 2.1 consent narrowed immediately.", "success");
+  }
+
+  function toggleNewDeviceMailbox(mailboxId: string) {
+    setNewDeviceMailboxes((prev) =>
+      prev.includes(mailboxId) ? prev.filter((id) => id !== mailboxId) : [...prev, mailboxId],
+    );
+  }
+
+  function setNewDeviceCollectionGrant(collectionId: string, level: "" | "read" | "write") {
+    setNewDeviceCollectionGrants((prev) => {
+      const next = { ...prev };
+      if (!level) {
+        delete next[collectionId];
+      } else {
+        next[collectionId] = level;
+      }
+      return next;
+    });
   }
 
   async function handleCreateDevicePassword(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     const label = newDeviceLabel.trim();
-    if (!label) return;
-    const scopes = mapDeviceScopeToTowerScopes(newDeviceScope);
+    if (!label) {
+      emitNotice("Enter a label for the device password.", "error");
+      return;
+    }
+    if (newDeviceScopes.length === 0) {
+      emitNotice("Select at least one permission scope for this device password.", "error");
+      return;
+    }
 
+    const needsMail = newDeviceScopes.some(
+      (s) => s === "mail:read" || s === "mail:write" || s === "mail:send" || s === "jmap:access",
+    );
+    const primaryMbx =
+      effectiveMailboxes.find((m) => m.kind === "personal") ?? effectiveMailboxes[0];
+    const resolvedMailboxAllowlist =
+      newDeviceMailboxes.length > 0
+        ? [...newDeviceMailboxes]
+        : needsMail && primaryMbx
+          ? [primaryMbx.id]
+          : [];
+    const grantsSnapshot = { ...newDeviceCollectionGrants };
+    const scopesSnapshot = [...newDeviceScopes];
+    const protocolScope = inferDeviceScopeFromTowerScopes(scopesSnapshot);
+
+    setDevicePasswordCreating(true);
     try {
       const res = await fetch("/api/v1/connections/keys", {
         method: "POST",
@@ -1654,27 +2449,42 @@ export function SettingsConnectionsView({
         body: JSON.stringify({
           name: label,
           kind: "device_password",
-          scopes,
-          mailboxAllowlist: [],
+          scopes: scopesSnapshot,
+          mailboxAllowlist: resolvedMailboxAllowlist,
+          collectionGrants: grantsSnapshot,
           expiresInDays: 365,
         }),
       });
       if (res.ok) {
         const data = (await res.json()) as {
-          key: { id: string; name: string; prefix: string };
+          key: {
+            id: string;
+            name: string;
+            prefix: string;
+            scopes?: TowerScope[];
+            mailboxAllowlist?: string[];
+            collectionGrants?: Record<string, "read" | "write">;
+          };
           secret: string;
         };
         const created: DevicePasswordRecord = {
           id: data.key.id,
           label: data.key.name,
           prefix: data.key.prefix,
-          protocolScope: newDeviceScope,
+          protocolScope: inferDeviceScopeFromTowerScopes(data.key.scopes ?? scopesSnapshot),
+          scopes: data.key.scopes ?? scopesSnapshot,
+          mailboxIds: data.key.mailboxAllowlist ?? resolvedMailboxAllowlist,
+          collectionGrants: data.key.collectionGrants ?? grantsSnapshot,
+          status: "active",
           lastUsedAt: "Never used",
         };
         setDevicePasswords((prev) => [created, ...prev]);
         setRevealedToken({ label: `Device Password (${created.label})`, value: data.secret });
         setNewDeviceLabel("");
-        emitNotice(`Device password "${created.label}" generated.`, "success");
+        emitNotice(
+          `Device password "${created.label}" generated (${created.mailboxIds.length} mailbox(es), ${Object.keys(created.collectionGrants).length} collection grant(s)).`,
+          "success",
+        );
         return;
       }
       if (res.status !== 503) {
@@ -1683,6 +2493,8 @@ export function SettingsConnectionsView({
       }
     } catch {
       // Preview fallback
+    } finally {
+      setDevicePasswordCreating(false);
     }
 
     const secret = generateSecretToken("twr_dv");
@@ -1690,7 +2502,11 @@ export function SettingsConnectionsView({
       id: `dp_${crypto.randomUUID().slice(0, 8)}`,
       label,
       prefix: secret.slice(0, 13),
-      protocolScope: newDeviceScope,
+      protocolScope,
+      scopes: scopesSnapshot,
+      mailboxIds: resolvedMailboxAllowlist,
+      collectionGrants: grantsSnapshot,
+      status: "active",
       lastUsedAt: "Never used",
     };
     setDevicePasswords((prev) => [created, ...prev]);
@@ -2148,57 +2964,699 @@ export function SettingsConnectionsView({
     } catch {
       // Preview fallback
     }
+    if (editingRuleId === rule.id) {
+      setEditingRuleId(null);
+    }
     setMailRules((prev) => prev.filter((r) => r.id !== rule.id));
     emitNotice(`Deleted rule "${rule.name}".`, "success");
   }
 
+  async function handleToggleRuleEnabled(rule: MailRuleRecord, checked: boolean) {
+    const prevEnabled = rule.enabled;
+    setMailRules((prev) => prev.map((r) => (r.id === rule.id ? { ...r, enabled: checked } : r)));
+    setSavingRuleId(rule.id);
+    try {
+      const res = await fetch(`/api/v1/mail/rules/${encodeURIComponent(rule.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          mailboxId: signatureMailboxId,
+          enabled: checked,
+        }),
+      });
+      if (!res.ok) {
+        setMailRules((prev) =>
+          prev.map((r) => (r.id === rule.id ? { ...r, enabled: prevEnabled } : r)),
+        );
+        emitNotice(await readApiError(res, "Unable to update mail rule status."), "error");
+        return;
+      }
+      emitNotice(
+        checked ? `Enabled rule "${rule.name}".` : `Paused rule "${rule.name}".`,
+        "success",
+      );
+    } catch {
+      setMailRules((prev) =>
+        prev.map((r) => (r.id === rule.id ? { ...r, enabled: prevEnabled } : r)),
+      );
+      emitNotice("Unable to reach the mail rules endpoint. Check your connection.", "error");
+    } finally {
+      setSavingRuleId(null);
+    }
+  }
+
+  function startEditRule(rule: MailRuleRecord) {
+    setEditingRuleId(rule.id);
+    setEditRuleName(rule.name);
+    setEditRuleField(rule.field);
+    setEditRuleOperator(rule.operator);
+    setEditRuleValue(rule.value);
+    setEditRuleAction(rule.action);
+    setEditRuleTargetFolderId(rule.targetFolderId ?? customFolders[0]?.id ?? "");
+    setEditRulePriority(String(rule.priority));
+  }
+
+  function cancelEditRule() {
+    setEditingRuleId(null);
+  }
+
+  async function handleSaveEditRule(event: SyntheticEvent<HTMLFormElement>, rule: MailRuleRecord) {
+    event.preventDefault();
+    const trimmedName = editRuleName.trim();
+    if (!trimmedName || (!editRuleValue.trim() && editRuleOperator !== "*")) {
+      emitNotice("Enter a rule name and match value.", "error");
+      return;
+    }
+    const priority = Math.min(1000, Math.max(0, Number.parseInt(editRulePriority, 10) || 100));
+    const matchValue = editRuleOperator === "*" ? "*" : editRuleValue.trim();
+    const actionTarget = editRuleAction === "move_folder" ? editRuleTargetFolderId || null : null;
+
+    setSavingRuleId(rule.id);
+    try {
+      const res = await fetch(`/api/v1/mail/rules/${encodeURIComponent(rule.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          mailboxId: signatureMailboxId,
+          name: trimmedName,
+          priority,
+          matchField: editRuleField,
+          matchOperator: editRuleOperator,
+          matchValue,
+          action: editRuleAction,
+          actionTarget,
+        }),
+      });
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to save mail rule changes."), "error");
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        rule?: {
+          id: string;
+          name: string;
+          matchField?: string;
+          matchOperator?: string;
+          matchValue?: string;
+          action?: string;
+          actionTarget?: string | null;
+          priority?: number;
+          enabled?: boolean;
+        };
+      } | null;
+      const updated = data?.rule;
+      setMailRules((prev) =>
+        prev
+          .map((r) =>
+            r.id === rule.id
+              ? {
+                  ...r,
+                  name: updated?.name ?? trimmedName,
+                  field: (updated?.matchField ?? editRuleField) as MailRuleRecord["field"],
+                  operator: (updated?.matchOperator === "wildcard"
+                    ? "*"
+                    : (updated?.matchOperator ?? editRuleOperator)) as MailRuleRecord["operator"],
+                  value: updated?.matchValue ?? matchValue,
+                  action: (updated?.action === "folder"
+                    ? "move_folder"
+                    : (updated?.action ?? editRuleAction)) as MailRuleRecord["action"],
+                  targetFolderId:
+                    updated?.actionTarget !== undefined ? updated.actionTarget : actionTarget,
+                  priority: typeof updated?.priority === "number" ? updated.priority : priority,
+                  enabled: updated?.enabled !== undefined ? updated.enabled : r.enabled,
+                }
+              : r,
+          )
+          .sort((a, b) => b.priority - a.priority),
+      );
+      setEditingRuleId(null);
+      emitNotice(`Updated mail rule "${trimmedName}".`, "success");
+    } catch {
+      emitNotice("Unable to reach the mail rules endpoint. Check your connection.", "error");
+    } finally {
+      setSavingRuleId(null);
+    }
+  }
+
+  async function handleSaveDirectoryPreferences(nextOptIn: boolean, showSavedMessage = true) {
+    const prevOptIn = directoryOptIn;
+    setDirectoryOptIn(nextOptIn);
+    setDirectorySaving(true);
+    try {
+      const trimmedDisplayName = directoryDisplayName.trim();
+      const res = await fetch("/api/v1/auth/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          ...(!idpManagedProfile && trimmedDisplayName ? { displayName: trimmedDisplayName } : {}),
+          directoryVisible: nextOptIn,
+          department: directoryDepartment.trim(),
+          title: directoryTitle.trim(),
+        }),
+      });
+      if (!res.ok) {
+        setDirectoryOptIn(prevOptIn);
+        emitNotice(
+          await readApiError(res, "Unable to update profile and Org Directory preferences."),
+          "error",
+        );
+        return;
+      }
+      if (showSavedMessage) {
+        emitNotice(
+          nextOptIn
+            ? "Profile saved and Org Directory opt-in enabled. Teammates can discover your profile in autocomplete."
+            : "Profile saved. Your profile is hidden from the Org Directory.",
+          "success",
+        );
+      }
+    } catch {
+      setDirectoryOptIn(prevOptIn);
+      emitNotice("Unable to reach the profile service. Check your connection.", "error");
+    } finally {
+      setDirectorySaving(false);
+    }
+  }
+
+  async function handleSaveForwarding(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const destination = forwardingEmailInput.trim().toLowerCase();
+    if (!destination.includes("@")) {
+      emitNotice("Enter a valid destination email address for forwarding.", "error");
+      return;
+    }
+    if (!signatureMailboxId) {
+      emitNotice("Select a mailbox first.", "error");
+      return;
+    }
+
+    setForwardingSaving(true);
+    setForwardingDevTokenHint(null);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/forwarding`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            forwardToEmail: destination,
+            keepCopy: forwardingKeepCopy,
+          }),
+        },
+      );
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to save external forwarding rule."), "error");
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        forwarding?: MailboxForwardingRecord;
+        verificationToken?: string;
+      } | null;
+      if (data?.forwarding) {
+        setForwarding(data.forwarding);
+        setForwardingEmailInput(data.forwarding.forwardToEmail);
+        setForwardingKeepCopy(data.forwarding.keepCopy);
+      }
+      if (data?.verificationToken) {
+        setForwardingDevTokenHint(data.verificationToken);
+        setForwardingVerifyToken(data.verificationToken);
+      }
+      emitNotice(
+        `Forwarding to ${destination} created. Enter the verification token to activate forwarding.`,
+        "info",
+      );
+    } catch {
+      emitNotice("Unable to reach the forwarding endpoint. Check your connection.", "error");
+    } finally {
+      setForwardingSaving(false);
+    }
+  }
+
+  async function handleVerifyForwarding(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const token = forwardingVerifyToken.trim();
+    if (!token) {
+      emitNotice("Enter the forwarding verification token.", "error");
+      return;
+    }
+    setForwardingVerifying(true);
+    try {
+      const res = await fetch("/api/v1/mail/forwarding/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      if (!res.ok) {
+        emitNotice(
+          await readApiError(res, "Invalid or expired forwarding verification token."),
+          "error",
+        );
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        forwarding?: MailboxForwardingRecord;
+      } | null;
+      if (data?.forwarding) {
+        setForwarding(data.forwarding);
+      } else if (forwarding) {
+        setForwarding({ ...forwarding, enabled: true, verifiedAt: new Date().toISOString() });
+      }
+      setForwardingVerifyToken("");
+      setForwardingDevTokenHint(null);
+      emitNotice("External forwarding destination verified and activated.", "success");
+    } catch {
+      emitNotice("Unable to verify forwarding token. Check your connection.", "error");
+    } finally {
+      setForwardingVerifying(false);
+    }
+  }
+
+  async function handleDeleteForwarding() {
+    if (!forwarding || !signatureMailboxId) return;
+    setForwardingSaving(true);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/forwarding/${encodeURIComponent(forwarding.id)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok && res.status !== 404) {
+        emitNotice(await readApiError(res, "Unable to remove forwarding rule."), "error");
+        return;
+      }
+      setForwarding(null);
+      setForwardingEmailInput("");
+      setForwardingVerifyToken("");
+      setForwardingDevTokenHint(null);
+      emitNotice("External forwarding removed for this mailbox.", "success");
+    } catch {
+      emitNotice("Unable to reach the forwarding endpoint. Check your connection.", "error");
+    } finally {
+      setForwardingSaving(false);
+    }
+  }
+
+  function handleAvatarFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] ?? null;
+    if (!file) {
+      setAvatarFile(null);
+      return;
+    }
+    if (!ALLOWED_AVATAR_TYPES.has(file.type)) {
+      emitNotice("Avatar must be a PNG, JPEG, or WebP image.", "error");
+      setAvatarFile(null);
+      return;
+    }
+    if (file.size > MAILBOX_AVATAR_MAX_BYTES) {
+      emitNotice("Avatar file exceeds the 512 KB maximum size limit.", "error");
+      setAvatarFile(null);
+      return;
+    }
+    setAvatarFile(file);
+  }
+
+  async function handleUploadMailboxAvatar(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!avatarFile) {
+      emitNotice("Choose a PNG, JPEG, or WebP image (<= 512 KB) to upload.", "warning");
+      return;
+    }
+    if (!signatureMailboxId) {
+      emitNotice("Select a mailbox first.", "error");
+      return;
+    }
+    setAvatarUploading(true);
+    try {
+      const bytes = await avatarFile.arrayBuffer();
+      const res = await fetch(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/avatar`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": avatarFile.type || "image/png",
+            Accept: "application/json",
+          },
+          body: bytes,
+        },
+      );
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to upload mailbox avatar."), "error");
+        return;
+      }
+      setAvatarFile(null);
+      setAvatarLoadError(false);
+      setAvatarVersion((v) => v + 1);
+      emitNotice("Mailbox avatar updated.", "success");
+    } catch {
+      emitNotice("Unable to reach the mailbox avatar endpoint. Check your connection.", "error");
+    } finally {
+      setAvatarUploading(false);
+    }
+  }
+
+  function handleImportFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] ?? null;
+    setImportFile(file);
+    setImportSummary(null);
+  }
+
+  async function handleImportMail(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!importFile) {
+      emitNotice("Select an .mbox or .eml file to import.", "warning");
+      return;
+    }
+    setImportingMail(true);
+    setImportSummary(null);
+    try {
+      const rawText = await importFile.text();
+      if (!rawText.trim()) {
+        emitNotice("The selected file is empty.", "warning");
+        return;
+      }
+      const lowerName = importFile.name.toLowerCase();
+      const mboxPayload =
+        lowerName.endsWith(".eml") || !/^From\s+\S+/m.test(rawText.split(/\r?\n/)[0] ?? "")
+          ? wrapEmlAsMboxrd(rawText)
+          : rawText;
+
+      const res = await fetch("/api/v1/mail/import/mbox", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mailboxId: signatureMailboxId,
+          folderId: importFolderId || null,
+          mbox: mboxPayload,
+        }),
+      });
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to import mail archive."), "error");
+        return;
+      }
+      const data = (await res.json()) as Partial<MailImportSummary>;
+      const summary: MailImportSummary = {
+        imported: Number(data.imported ?? 0),
+        duplicates: Number(data.duplicates ?? 0),
+        totalRecords: Number(data.totalRecords ?? 0),
+        quarantinedErrors: Array.isArray(data.quarantinedErrors) ? data.quarantinedErrors : [],
+      };
+      setImportSummary(summary);
+      setImportFile(null);
+      emitNotice(
+        `Imported ${summary.imported} message(s) (${summary.duplicates} duplicate(s) skipped${
+          summary.quarantinedErrors.length > 0
+            ? `, ${summary.quarantinedErrors.length} quarantined`
+            : ""
+        }).`,
+        "success",
+      );
+
+      // Refresh storage quota after import
+      const mbxRes = await fetch("/api/v1/mail/mailboxes").catch(() => null);
+      if (mbxRes?.ok) {
+        const mbxData = (await mbxRes.json().catch(() => null)) as {
+          mailboxes?: Array<{
+            id: string;
+            primaryAddress?: string;
+            address?: string;
+            displayName?: string;
+            kind?: string;
+            storageUsedBytes?: number;
+            storageQuotaBytes?: number;
+            usedBytes?: number;
+            quotaBytes?: number;
+          }>;
+        } | null;
+        if (Array.isArray(mbxData?.mailboxes) && mbxData.mailboxes.length > 0) {
+          setMailboxQuotas(
+            mbxData.mailboxes.map((mb) => ({
+              id: mb.id,
+              address: mb.primaryAddress || mb.address || mb.id,
+              displayName: mb.displayName || mb.primaryAddress || mb.id,
+              kind: mb.kind === "shared" ? "shared" : "personal",
+              storageUsedBytes: Number(mb.storageUsedBytes ?? mb.usedBytes ?? 0),
+              storageQuotaBytes: Number(
+                mb.storageQuotaBytes ?? mb.quotaBytes ?? MAIL_LIMITS.defaultQuotaBytes,
+              ),
+            })),
+          );
+        }
+      }
+    } catch {
+      emitNotice("Mail import failed. Verify the file format and try again.", "error");
+    } finally {
+      setImportingMail(false);
+    }
+  }
+
+  async function handleExportMail() {
+    setExportingMail(true);
+    try {
+      const res = await fetch("/api/v1/mail/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mailboxId: signatureMailboxId,
+          ...(exportFolder !== "all" ? { folder: exportFolder } : {}),
+          redactBcc: exportRedactBcc,
+        }),
+      });
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to export mailbox archive."), "error");
+        return;
+      }
+      const blob = await res.blob();
+      const filename = extractAttachmentFilename(
+        res.headers.get("Content-Disposition"),
+        `mailbox-${signatureMailboxId}.mbox`,
+      );
+      const messageCountHeader = res.headers.get("X-Tower-Message-Count");
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+      emitNotice(
+        messageCountHeader
+          ? `Exported ${messageCountHeader} message(s) to ${filename}.`
+          : `Downloaded ${filename}.`,
+        "success",
+      );
+    } catch {
+      emitNotice("Unable to export mailbox right now. Check your connection.", "error");
+    } finally {
+      setExportingMail(false);
+    }
+  }
+
   async function handleEnableDevicePush() {
-    if (onEnablePush) {
-      await onEnablePush();
-    } else if (!("Notification" in window) || !("serviceWorker" in navigator)) {
+    if (
+      typeof window === "undefined" ||
+      !("Notification" in window) ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window)
+    ) {
       emitNotice("Web Push is not supported in this browser.", "warning");
       return;
-    } else if (!push.configured || !push.vapidPublicKey) {
-      emitNotice("VAPID push keys are not configured on this deployment yet.", "warning");
+    }
+
+    let vapidConfigured = livePushConfig.configured;
+    let vapidKey = livePushConfig.vapidPublicKey;
+
+    if (!vapidConfigured || !vapidKey) {
+      const checkRes = await fetch("/api/v1/push/vapid-public-key").catch(() => null);
+      if (checkRes?.ok) {
+        const data = (await checkRes.json().catch(() => null)) as {
+          configured?: boolean;
+          publicKey?: string | null;
+        } | null;
+        vapidConfigured = Boolean(data?.configured);
+        vapidKey = data?.publicKey ?? null;
+        setLivePushConfig((prev) => ({
+          ...prev,
+          configured: vapidConfigured,
+          vapidPublicKey: vapidKey,
+        }));
+      }
+    }
+
+    if (!vapidConfigured || !vapidKey) {
+      emitNotice(
+        "Web Push VAPID keys are not configured on this deployment yet. Configure VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT to enable push notifications.",
+        "warning",
+      );
       return;
-    } else {
+    }
+
+    setPushBusy(true);
+    try {
       const perm = await Notification.requestPermission();
       if (perm !== "granted") {
         emitNotice("Notification permission was not granted.", "warning");
         return;
       }
-      emitNotice("PWA Push notifications enabled for this device.", "success");
+
+      const existingReg = await navigator.serviceWorker.getRegistration();
+      if (!existingReg) {
+        await navigator.serviceWorker.register("/sw.js");
+      }
+      const registration = await navigator.serviceWorker.ready;
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: decodeBase64UrlToUint8Array(vapidKey),
+        });
+      }
+
+      const p256dhBuf = subscription.getKey("p256dh");
+      const authBuf = subscription.getKey("auth");
+      const subJson = typeof subscription.toJSON === "function" ? subscription.toJSON() : null;
+      const p256dh = p256dhBuf ? encodeBufferToBase64Url(p256dhBuf) : (subJson?.keys?.p256dh ?? "");
+      const auth = authBuf ? encodeBufferToBase64Url(authBuf) : (subJson?.keys?.auth ?? "");
+
+      if (!p256dh || !auth) {
+        emitNotice("Browser did not return Web Push encryption keys.", "error");
+        return;
+      }
+
+      const res = await fetch("/api/v1/push/subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          endpoint: subscription.endpoint,
+          keys: { p256dh, auth },
+        }),
+      });
+      if (!res.ok) {
+        emitNotice(await readApiError(res, "Unable to save Web Push subscription."), "error");
+        return;
+      }
+      const resData = (await res.json().catch(() => null)) as { count?: number } | null;
+      if (typeof resData?.count === "number") {
+        setLivePushConfig((prev) => ({
+          ...prev,
+          subscriptionCount: resData.count ?? prev.subscriptionCount,
+        }));
+      }
+      setPushDevices((prev) => {
+        const filtered = prev.filter((d) => d.endpoint !== subscription.endpoint);
+        return [
+          {
+            id: subscription.endpoint,
+            label: "This Browser (PWA)",
+            endpointHost: extractEndpointHost(subscription.endpoint),
+            endpoint: subscription.endpoint,
+            subscribedAt: new Date().toISOString().slice(0, 10),
+          },
+          ...filtered,
+        ];
+      });
+      emitNotice("PWA Web Push notifications enabled for this device.", "success");
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Unable to subscribe this browser to Web Push notifications.";
+      emitNotice(msg, "error");
+    } finally {
+      setPushBusy(false);
     }
-    setPushDevices((prev) => {
-      if (prev.length >= MAIL_LIMITS.maxPushSubscriptionsPerUser) return prev;
-      return [
-        {
-          id: `push_${crypto.randomUUID().slice(0, 6)}`,
-          label: `Browser Device #${prev.length + 1}`,
-          endpointHost: "fcm.googleapis.com",
-          subscribedAt: new Date().toISOString().slice(0, 10),
-        },
-        ...prev,
-      ];
-    });
   }
 
-  async function handleUnsubscribePush(dev: PushDeviceRecord) {
-    if (dev.endpoint) {
-      try {
-        await fetch("/api/v1/push/subscribe", {
+  async function handleUnsubscribePush(dev?: PushDeviceRecord) {
+    setPushBusy(true);
+    try {
+      let targetEndpoint = dev?.endpoint;
+      let browserSub: PushSubscription | null = null;
+      if (
+        typeof window !== "undefined" &&
+        "serviceWorker" in navigator &&
+        "PushManager" in window
+      ) {
+        try {
+          const registration = await navigator.serviceWorker.ready;
+          browserSub = await registration.pushManager.getSubscription();
+          if (!targetEndpoint && browserSub) {
+            targetEndpoint = browserSub.endpoint;
+          }
+        } catch {
+          // Ignore service worker readiness error during unsubscribe
+        }
+      }
+
+      if (targetEndpoint) {
+        const res = await fetch("/api/v1/push/subscribe", {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ endpoint: dev.endpoint }),
+          body: JSON.stringify({ endpoint: targetEndpoint }),
         });
-      } catch {
-        // Ignore network failure during local unsubscribe
+        if (!res.ok && res.status !== 404) {
+          emitNotice(await readApiError(res, "Unable to remove push subscription."), "error");
+          return;
+        }
+        const resData = (await res.json().catch(() => null)) as { count?: number } | null;
+        if (typeof resData?.count === "number") {
+          setLivePushConfig((prev) => ({
+            ...prev,
+            subscriptionCount: resData.count ?? 0,
+          }));
+        }
       }
+
+      if (browserSub && (!targetEndpoint || browserSub.endpoint === targetEndpoint)) {
+        await browserSub.unsubscribe().catch(() => {});
+      }
+
+      setPushDevices((prev) =>
+        dev
+          ? prev.filter((item) => item.id !== dev.id)
+          : targetEndpoint
+            ? prev.filter((item) => item.endpoint !== targetEndpoint)
+            : [],
+      );
+      emitNotice(
+        dev
+          ? `Unsubscribed "${dev.label}" from push notifications.`
+          : "Disabled Web Push notifications on this device.",
+        "success",
+      );
+    } catch {
+      emitNotice("Unable to unsubscribe from push notifications right now.", "error");
+    } finally {
+      setPushBusy(false);
     }
-    setPushDevices((prev) => prev.filter((item) => item.id !== dev.id));
-    emitNotice(`Unsubscribed "${dev.label}" from push notifications.`, "success");
   }
 
+  const effectiveMailboxes: MailboxOption[] =
+    mailboxQuotas.length > 0
+      ? mailboxQuotas.map((m) => ({
+          id: m.id,
+          address: m.address,
+          displayName: m.displayName,
+          kind: m.kind,
+        }))
+      : mailboxes;
+  const activeMailboxQuota =
+    mailboxQuotas.find((m) => m.id === signatureMailboxId) ?? mailboxQuotas[0] ?? null;
+  const browserPushEnabled = pushDevices.length > 0;
+  const mcpEndpointUrl = `${originUrl}/mcp`;
+  const mcpServersSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        "cockpit-tower": {
+          url: mcpEndpointUrl,
+          headers: {
+            Authorization: "Bearer <YOUR_AGENT_API_KEY>",
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
   const narrowingConsent = oauthConsents.find((c) => c.id === narrowingConsentId) ?? null;
   const hasImapGateway = Boolean(imapGatewayHost?.trim());
   const hasSmtpGateway = Boolean(smtpGatewayHost?.trim());
@@ -2367,11 +3825,20 @@ export function SettingsConnectionsView({
                     <Button
                       variant="outline"
                       size="touch"
-                      disabled={totpLoading}
-                      onClick={() => void startTotpEnrollment(false)}
+                      disabled={totpLoading || regenCodesLoading}
+                      onClick={openRegenRecoveryCodesModal}
                     >
                       <RefreshCw className="size-4" aria-hidden="true" />
-                      <span>Regenerate 8 Codes</span>
+                      <span>Regenerate Recovery Codes</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      disabled={totpLoading || totpDisabling}
+                      onClick={openDisableTotpModal}
+                    >
+                      <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                      <span>Disable TOTP</span>
                     </Button>
                   </>
                 ) : (
@@ -2709,19 +4176,43 @@ export function SettingsConnectionsView({
                             {key.mailboxIds.length === 0
                               ? "0 mailboxes (default-deny)"
                               : key.mailboxIds
-                                  .map((id) => mailboxes.find((m) => m.id === id)?.address ?? id)
+                                  .map(
+                                    (id) =>
+                                      effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                  )
                                   .join(", ")}
                           </strong>
                         </p>
+                        {Object.keys(key.collectionGrants).length > 0 ? (
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            Collection grants:{" "}
+                            <strong className="text-foreground">
+                              {Object.entries(key.collectionGrants)
+                                .map(([colKey, level]) => {
+                                  const match = availableCollections.find(
+                                    (col) => col.key === colKey || col.id === colKey,
+                                  );
+                                  return `${match ? match.name : colKey} (${level})`;
+                                })
+                                .join(", ")}
+                            </strong>
+                          </p>
+                        ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <Button
                           variant="outline"
                           size="touch"
-                          onClick={() => void handleRotateApiKey(key.id)}
+                          onClick={() =>
+                            openRotateKeyModal({
+                              id: key.id,
+                              name: key.name,
+                              kind: "agent_api_key",
+                            })
+                          }
                         >
                           <RefreshCw className="size-4" aria-hidden="true" />
-                          <span>Rotate (7d overlap)</span>
+                          <span>Rotate</span>
                         </Button>
                         <Button
                           variant="outline"
@@ -2780,7 +4271,11 @@ export function SettingsConnectionsView({
                             {consent.appName}
                           </span>
                           <Badge tone="info">Audience: {consent.audience}</Badge>
-                          <Badge tone="neutral">{consent.clientType}</Badge>
+                          {consent.clientId ? (
+                            <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                              {consent.clientId}
+                            </code>
+                          ) : null}
                         </div>
                         <p className="mt-1 text-xs text-muted-foreground">
                           Consented {consent.grantedAt} · Mailboxes:{" "}
@@ -2788,7 +4283,10 @@ export function SettingsConnectionsView({
                             {consent.mailboxIds.length === 0
                               ? "0 mailboxes"
                               : consent.mailboxIds
-                                  .map((id) => mailboxes.find((m) => m.id === id)?.address ?? id)
+                                  .map(
+                                    (id) =>
+                                      effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                  )
                                   .join(", ")}
                           </strong>
                         </p>
@@ -2804,12 +4302,7 @@ export function SettingsConnectionsView({
                         <Button
                           variant="outline"
                           size="touch"
-                          onClick={() => {
-                            setOauthConsents((prev) =>
-                              prev.filter((item) => item.id !== consent.id),
-                            );
-                            emitNotice(`Revoked OAuth 2.1 consent for "${consent.appName}".`);
-                          }}
+                          onClick={() => void handleRevokeConsent(consent)}
                         >
                           <Trash2 className="size-4 text-destructive" aria-hidden="true" />
                           <span>Revoke</span>
@@ -2844,75 +4337,317 @@ export function SettingsConnectionsView({
               </p>
             </div>
 
-            <form
-              onSubmit={handleCreateDevicePassword}
-              className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-[1fr_220px_auto] md:items-end"
-            >
-              <Input
-                label="Device label"
-                value={newDeviceLabel}
-                onChange={(e) => setNewDeviceLabel(e.target.value)}
-                placeholder="Thunderbird on Linux / iOS Calendar"
-              />
-              <Select
-                label="Protocol scope"
-                value={newDeviceScope}
-                onChange={(e) =>
-                  setNewDeviceScope(e.target.value as DevicePasswordRecord["protocolScope"])
-                }
-              >
-                <option value="all_sync">JMAP + CalDAV + CardDAV</option>
-                <option value="jmap">JMAP only (Mail)</option>
-                <option value="caldav_carddav">CalDAV &amp; CardDAV only</option>
-              </Select>
-              <Button type="submit" variant="primary" size="touch">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Generate Password</span>
-              </Button>
+            <form onSubmit={handleCreateDevicePassword} className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_auto] md:items-end">
+                <Input
+                  label="Device label"
+                  value={newDeviceLabel}
+                  onChange={(e) => setNewDeviceLabel(e.target.value)}
+                  placeholder="Thunderbird on Linux / Apple Mail & Calendar"
+                />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="touch"
+                  disabled={devicePasswordCreating}
+                >
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>{devicePasswordCreating ? "Generating…" : "Generate Password"}</span>
+                </Button>
+              </div>
+
+              {/* Preset selector */}
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-foreground">Access preset</p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {(["full", "mail_only", "dav_only", "read_only"] as const).map((presetId) => {
+                    const preset = DEVICE_PASSWORD_PRESETS[presetId];
+                    const active = newDevicePreset === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => applyDevicePreset(presetId)}
+                        className={cn(
+                          "flex min-h-11 cursor-pointer flex-col items-start rounded-lg border px-3 py-2 text-start transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                          active
+                            ? "border-primary bg-accent/60 text-foreground"
+                            : "border-border bg-muted/25 text-muted-foreground hover:bg-muted/45 hover:text-foreground",
+                        )}
+                      >
+                        <span className="text-xs font-semibold text-foreground">
+                          {preset.label}
+                        </span>
+                        <span className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
+                          {preset.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Mailbox Allowlist */}
+              <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Allowed Mailboxes (IMAP / SMTP / JMAP)
+                  </span>
+                  <Badge tone={newDeviceMailboxes.length === 0 ? "neutral" : "success"}>
+                    {newDeviceMailboxes.length === 0
+                      ? "0 mailboxes selected"
+                      : `${newDeviceMailboxes.length} mailbox(es) selected`}
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {effectiveMailboxes.map((mb) => {
+                    const selected = newDeviceMailboxes.includes(mb.id);
+                    return (
+                      <label
+                        key={mb.id}
+                        className={cn(
+                          "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                          selected
+                            ? "border-primary bg-accent/60 text-foreground"
+                            : "border-border bg-background text-muted-foreground hover:bg-muted/40",
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={() => toggleNewDeviceMailbox(mb.id)}
+                          className="size-4 shrink-0 accent-primary"
+                        />
+                        <span className="min-w-0 flex-1 truncate">
+                          <strong className="block font-medium text-foreground">
+                            {mb.displayName}
+                          </strong>
+                          <span className="font-mono">{mb.address}</span>
+                        </span>
+                        <Badge tone="neutral" className="shrink-0">
+                          {mb.kind}
+                        </Badge>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Calendar & Address Book Collection Grants */}
+              {availableCollections.length > 0 ? (
+                <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground">
+                      Calendars &amp; Address Books (CalDAV / CardDAV)
+                    </span>
+                    <Badge
+                      tone={
+                        Object.keys(newDeviceCollectionGrants).length === 0 ? "neutral" : "success"
+                      }
+                    >
+                      {Object.keys(newDeviceCollectionGrants).length} collection(s) granted
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {availableCollections.map((col) => {
+                      const currentLevel = newDeviceCollectionGrants[col.id] ?? "";
+                      return (
+                        <div
+                          key={col.id}
+                          className={cn(
+                            "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                            currentLevel
+                              ? "border-primary bg-accent/50 text-foreground"
+                              : "border-border bg-background text-muted-foreground",
+                          )}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {col.kind === "calendar" ? (
+                              <Calendar
+                                className="size-4 shrink-0 text-primary"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <BookUser
+                                className="size-4 shrink-0 text-primary"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-foreground">{col.name}</p>
+                              <p className="text-[11px] text-muted-foreground">
+                                {col.kind === "calendar" ? "Calendar" : "Address Book"}
+                              </p>
+                            </div>
+                          </div>
+                          <select
+                            aria-label={`Device permission for ${col.kind} ${col.name}`}
+                            value={currentLevel}
+                            onChange={(e) =>
+                              setNewDeviceCollectionGrant(
+                                col.id,
+                                e.target.value as "" | "read" | "write",
+                              )
+                            }
+                            className="min-h-11 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          >
+                            <option value="">None</option>
+                            <option value="read">Read</option>
+                            <option value="write">Write</option>
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Explicit Scopes */}
+              <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Protocol &amp; Capability Scopes ({newDeviceScopes.length} selected)
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    Includes <code className="font-mono">mail:send</code> for SMTP/JMAP submission
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {DEVICE_PASSWORD_SELECTABLE_SCOPES.map((scope) => {
+                    const checked = newDeviceScopes.includes(scope);
+                    return (
+                      <label
+                        key={scope}
+                        className={cn(
+                          "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 font-mono text-xs transition-colors duration-150",
+                          checked
+                            ? "border-primary bg-accent font-medium text-primary"
+                            : "border-border bg-background text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleNewDeviceScope(scope)}
+                          className="size-4 accent-primary"
+                        />
+                        <span>{scope}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
             </form>
 
-            <div className="mt-4 space-y-2">
+            <div className="mt-4 space-y-2.5">
               {devicePasswords.map((dp) => (
                 <div
                   key={dp.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-2.5"
+                  className="space-y-2 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
                 >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-foreground">{dp.label}</span>
-                      <code className="font-mono text-xs text-muted-foreground">{dp.prefix}…</code>
-                      <Badge tone="neutral">{dp.protocolScope.replace("_", " + ")}</Badge>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">{dp.label}</span>
+                        <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                          {dp.prefix}…
+                        </code>
+                        <Badge tone={dp.status === "rotating" ? "warning" : "neutral"}>
+                          {dp.status === "rotating"
+                            ? `Rotating (overlap until ${dp.overlapEndsAt})`
+                            : dp.protocolScope.replace("_", " + ")}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Last used: {dp.lastUsedAt} · Mailboxes:{" "}
+                        <strong className="text-foreground">
+                          {dp.mailboxIds.length === 0
+                            ? "0 mailboxes"
+                            : dp.mailboxIds
+                                .map(
+                                  (id) =>
+                                    effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                )
+                                .join(", ")}
+                        </strong>
+                      </p>
+                      {Object.keys(dp.collectionGrants).length > 0 ? (
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          Collections:{" "}
+                          <strong className="text-foreground">
+                            {Object.entries(dp.collectionGrants)
+                              .map(([colKey, level]) => {
+                                const match = availableCollections.find(
+                                  (col) => col.id === colKey || col.key === colKey,
+                                );
+                                return `${match ? match.name : colKey} (${level})`;
+                              })
+                              .join(", ")}
+                          </strong>
+                        </p>
+                      ) : null}
                     </div>
-                    <p className="text-xs text-muted-foreground">Last used: {dp.lastUsedAt}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() =>
+                          openRotateKeyModal({
+                            id: dp.id,
+                            name: dp.label,
+                            kind: "device_password",
+                          })
+                        }
+                      >
+                        <RefreshCw className="size-4" aria-hidden="true" />
+                        <span>Rotate</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => void handleRevokeDevicePassword(dp)}
+                      >
+                        <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                        <span>Revoke</span>
+                      </Button>
+                    </div>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="touch"
-                    onClick={() => void handleRevokeDevicePassword(dp)}
-                  >
-                    Revoke
-                  </Button>
+                  {dp.scopes.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {dp.scopes.map((scope) => (
+                        <Badge key={scope} tone="neutral">
+                          {scope}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>
 
             {/* Native Cloudflare Endpoints */}
-            <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
               {[
+                {
+                  id: "mcp-url",
+                  title: "Remote MCP (Streamable HTTP)",
+                  url: mcpEndpointUrl,
+                },
                 {
                   id: "jmap-url",
                   title: "JMAP Session (RFC 8620)",
-                  url: `https://${primaryDomain}/jmap/session`,
+                  url: `${originUrl}/jmap/session`,
                 },
                 {
                   id: "caldav-url",
                   title: "CalDAV (RFC 4791)",
-                  url: `https://${primaryDomain}/.well-known/caldav`,
+                  url: `${originUrl}/.well-known/caldav`,
                 },
                 {
                   id: "carddav-url",
                   title: "CardDAV (RFC 6352)",
-                  url: `https://${primaryDomain}/.well-known/carddav`,
+                  url: `${originUrl}/.well-known/carddav`,
                 },
               ].map((ep) => (
                 <div
@@ -2940,6 +4675,38 @@ export function SettingsConnectionsView({
                   </Button>
                 </div>
               ))}
+            </div>
+
+            {/* MCP Client Configuration Snippet */}
+            <div className="mt-4 rounded-xl border border-border bg-muted/25 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Terminal className="size-4 text-primary" aria-hidden="true" />
+                  <h4 className="text-xs font-semibold text-foreground">
+                    MCP Client Configuration (mcpServers JSON)
+                  </h4>
+                </div>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  onClick={() => void copyText("mcp-json", mcpServersSnippet, "mcpServers JSON")}
+                >
+                  {copiedKey === "mcp-json" ? (
+                    <Check className="size-4 text-state-success" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-4" aria-hidden="true" />
+                  )}
+                  <span>Copy mcpServers JSON</span>
+                </Button>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Paste into your MCP client config and replace{" "}
+                <code className="font-mono">&lt;YOUR_AGENT_API_KEY&gt;</code> with a scoped Agent
+                API Key minted above (must include <code className="font-mono">mcp:access</code>).
+              </p>
+              <pre className="mt-2.5 overflow-x-auto rounded-lg border border-border bg-card p-3 font-mono text-xs text-foreground">
+                {mcpServersSnippet}
+              </pre>
             </div>
 
             {/* STRICTLY GATED Optional IMAP / SMTP Sidecar Gateway Instructions */}
@@ -3006,6 +4773,161 @@ export function SettingsConnectionsView({
       {/* ================================================================= */}
       {activeTab === "mail" ? (
         <div className="space-y-5">
+          {/* Mailbox Storage Quota & Org Directory Opt-In */}
+          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+            {/* Storage Quota Meter */}
+            <Card className="p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="size-4 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">Mailbox Storage Quota</h3>
+                </div>
+                {activeMailboxQuota ? (
+                  <Badge
+                    tone={
+                      activeMailboxQuota.storageQuotaBytes > 0 &&
+                      activeMailboxQuota.storageUsedBytes / activeMailboxQuota.storageQuotaBytes >=
+                        0.95
+                        ? "destructive"
+                        : activeMailboxQuota.storageQuotaBytes > 0 &&
+                            activeMailboxQuota.storageUsedBytes /
+                              activeMailboxQuota.storageQuotaBytes >=
+                              0.8
+                          ? "warning"
+                          : "success"
+                    }
+                  >
+                    {activeMailboxQuota.storageQuotaBytes > 0
+                      ? `${Math.min(
+                          100,
+                          Math.round(
+                            (activeMailboxQuota.storageUsedBytes /
+                              activeMailboxQuota.storageQuotaBytes) *
+                              100,
+                          ),
+                        )}% used`
+                      : "Active"}
+                  </Badge>
+                ) : null}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Live R2 encrypted object &amp; attachment storage across your authorized mailboxes.
+              </p>
+
+              {mailboxQuotas.length > 0 ? (
+                <div className="mt-4 space-y-3">
+                  {mailboxQuotas.map((mb) => {
+                    const pct =
+                      mb.storageQuotaBytes > 0
+                        ? Math.min(100, (mb.storageUsedBytes / mb.storageQuotaBytes) * 100)
+                        : 0;
+                    const barColor =
+                      pct >= 95 ? "bg-destructive" : pct >= 80 ? "bg-state-warning" : "bg-primary";
+                    return (
+                      <div
+                        key={mb.id}
+                        className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="truncate font-medium text-foreground">
+                            {mb.displayName}{" "}
+                            <span className="font-mono text-muted-foreground">({mb.address})</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-muted-foreground">
+                            {formatBytes(mb.storageUsedBytes)} / {formatBytes(mb.storageQuotaBytes)}
+                          </span>
+                        </div>
+                        <div
+                          className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                          role="progressbar"
+                          aria-label={`Storage used for ${mb.address}`}
+                          aria-valuenow={Math.round(pct)}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          <div
+                            className={cn("h-full rounded-full transition-opacity", barColor)}
+                            style={{ width: `${Math.max(pct > 0 ? 2 : 0, pct)}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="mt-4 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                  Storage telemetry loads automatically from your live mailbox quota.
+                </p>
+              )}
+            </Card>
+
+            {/* Org Directory Opt-In */}
+            <Card className="p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Users className="size-4 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Org Directory Visibility
+                    </h3>
+                    <Badge tone={directoryOptIn ? "success" : "neutral"}>
+                      {directoryOptIn ? "Listed" : "Private"}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Opt in to appear in workspace recipient autocomplete and the internal
+                    organization directory.
+                  </p>
+                </div>
+                <Switch
+                  checked={directoryOptIn}
+                  disabled={directorySaving}
+                  onCheckedChange={(checked) => void handleSaveDirectoryPreferences(checked)}
+                  aria-label="Opt in to Organization Directory"
+                />
+              </div>
+
+              <div className="mt-4 space-y-3">
+                <Input
+                  label="Display name"
+                  value={directoryDisplayName}
+                  disabled={idpManagedProfile || directorySaving}
+                  onChange={(e) => setDirectoryDisplayName(e.target.value)}
+                  placeholder={user.displayName}
+                  hint={
+                    idpManagedProfile
+                      ? "Managed by your external identity provider."
+                      : "Shown to teammates in mail, chat, and the organization directory."
+                  }
+                />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Department (optional)"
+                    value={directoryDepartment}
+                    onChange={(e) => setDirectoryDepartment(e.target.value)}
+                    placeholder="Engineering"
+                  />
+                  <Input
+                    label="Title (optional)"
+                    value={directoryTitle}
+                    onChange={(e) => setDirectoryTitle(e.target.value)}
+                    placeholder="Principal Engineer"
+                  />
+                </div>
+              </div>
+              <div className="mt-3 flex justify-end">
+                <Button
+                  variant="outline"
+                  size="touch"
+                  disabled={directorySaving}
+                  onClick={() => void handleSaveDirectoryPreferences(directoryOptIn)}
+                >
+                  {directorySaving ? "Saving…" : "Save Directory Profile"}
+                </Button>
+              </div>
+            </Card>
+          </div>
+
           {/* Signature Editor */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3033,7 +4955,7 @@ export function SettingsConnectionsView({
                 value={signatureMailboxId}
                 onChange={(e) => setSignatureMailboxId(e.target.value)}
               >
-                {mailboxes.map((mb) => (
+                {effectiveMailboxes.map((mb) => (
                   <option key={mb.id} value={mb.id}>
                     {mb.displayName} ({mb.address})
                   </option>
@@ -3060,6 +4982,205 @@ export function SettingsConnectionsView({
               </div>
             </div>
           </Card>
+
+          {/* External Forwarding & Mailbox Avatar Upload */}
+          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+            {/* External Forwarding Card */}
+            <Card className="p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Forward className="size-4 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">External Forwarding</h3>
+                    {forwarding ? (
+                      <Badge
+                        tone={forwarding.verifiedAt && forwarding.enabled ? "success" : "warning"}
+                      >
+                        {forwarding.verifiedAt && forwarding.enabled
+                          ? "Verified & Active"
+                          : "Pending Verification"}
+                      </Badge>
+                    ) : (
+                      <Badge tone="neutral">Not configured</Badge>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Automatically forward inbound mail for the selected mailbox after verifying
+                    ownership of the destination address.
+                  </p>
+                </div>
+              </div>
+
+              {forwardingLoading ? (
+                <p className="mt-4 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                  Loading forwarding settings…
+                </p>
+              ) : (
+                <div className="mt-4 space-y-4">
+                  <form onSubmit={handleSaveForwarding} className="space-y-3">
+                    <Input
+                      label="Forward to email address"
+                      type="email"
+                      required
+                      value={forwardingEmailInput}
+                      onChange={(e) => setForwardingEmailInput(e.target.value)}
+                      placeholder="destination@external-domain.com"
+                    />
+                    <Switch
+                      checked={forwardingKeepCopy}
+                      onCheckedChange={setForwardingKeepCopy}
+                      label="Keep a copy in this mailbox"
+                      description="Retain forwarded messages in your Tower inbox."
+                    />
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {forwarding ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="touch"
+                          disabled={forwardingSaving}
+                          onClick={() => void handleDeleteForwarding()}
+                        >
+                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                          <span>Remove Forwarding</span>
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="touch"
+                        disabled={forwardingSaving}
+                      >
+                        {forwardingSaving
+                          ? "Saving…"
+                          : forwarding
+                            ? "Update Destination"
+                            : "Set Up Forwarding"}
+                      </Button>
+                    </div>
+                  </form>
+
+                  {forwarding && !forwarding.verifiedAt ? (
+                    <form
+                      onSubmit={handleVerifyForwarding}
+                      className="space-y-3 rounded-xl border border-state-warning/35 bg-state-warning-bg p-3.5"
+                    >
+                      <div className="space-y-1 text-xs">
+                        <p className="font-semibold text-foreground">
+                          Verify forwarding to{" "}
+                          <span className="font-mono">{forwarding.forwardToEmail}</span>
+                        </p>
+                        <p className="text-muted-foreground">
+                          Paste the verification token sent to the destination address to activate
+                          forwarding.
+                        </p>
+                        {forwardingDevTokenHint ? (
+                          <p className="break-all font-mono text-[11px] text-foreground">
+                            Verification token: {forwardingDevTokenHint}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                        <Input
+                          label="Verification token"
+                          value={forwardingVerifyToken}
+                          onChange={(e) => setForwardingVerifyToken(e.target.value)}
+                          placeholder="fwd_..."
+                          className="font-mono"
+                          containerClassName="flex-1"
+                        />
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="touch"
+                          disabled={forwardingVerifying}
+                        >
+                          {forwardingVerifying ? "Verifying…" : "Verify Forwarding"}
+                        </Button>
+                      </div>
+                    </form>
+                  ) : null}
+                </div>
+              )}
+            </Card>
+
+            {/* Mailbox Avatar Upload Card */}
+            <Card className="p-5">
+              <div className="flex items-center gap-2">
+                <ImagePlus className="size-4 text-primary" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-foreground">Mailbox Avatar</h3>
+                <Badge tone="neutral">PNG / JPEG / WebP · ≤ 512 KB</Badge>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Upload an encrypted avatar image for the selected mailbox (
+                <span className="font-mono">
+                  {effectiveMailboxes.find((m) => m.id === signatureMailboxId)?.address ??
+                    signatureMailboxId}
+                </span>
+                ).
+              </p>
+
+              <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center">
+                <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-muted/40 text-sm font-semibold text-foreground">
+                  {signatureMailboxId && !avatarLoadError ? (
+                    <img
+                      src={`/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/avatar?v=${avatarVersion}`}
+                      alt="Mailbox avatar preview"
+                      width={64}
+                      height={64}
+                      onError={() => setAvatarLoadError(true)}
+                      className="size-16 object-cover"
+                    />
+                  ) : (
+                    <span>
+                      {(
+                        effectiveMailboxes.find((m) => m.id === signatureMailboxId)?.displayName ||
+                        user.displayName ||
+                        "M"
+                      )
+                        .slice(0, 2)
+                        .toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <form onSubmit={handleUploadMailboxAvatar} className="min-w-0 flex-1 space-y-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="mailbox-avatar-input"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Choose avatar image
+                    </label>
+                    <input
+                      id="mailbox-avatar-input"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleAvatarFileChange}
+                      className="block min-h-11 w-full cursor-pointer rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground file:me-3 file:rounded-md file:border-0 file:bg-accent file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-primary"
+                    />
+                    {avatarFile ? (
+                      <p className="text-xs text-muted-foreground">
+                        Selected: <strong className="text-foreground">{avatarFile.name}</strong> (
+                        {formatBytes(avatarFile.size)})
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="flex justify-end">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="touch"
+                      disabled={avatarUploading || !avatarFile}
+                    >
+                      <Upload className="size-4" aria-hidden="true" />
+                      <span>{avatarUploading ? "Uploading…" : "Upload Avatar"}</span>
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            </Card>
+          </div>
 
           {/* Out-of-Office Auto-Reply */}
           <Card className="p-5">
@@ -3473,45 +5594,156 @@ export function SettingsConnectionsView({
             </form>
 
             <div className="mt-4 space-y-2">
-              {mailRules.map((rule) => (
-                <div
-                  key={rule.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-foreground">{rule.name}</span>
-                      <Badge tone="neutral">Priority {rule.priority}</Badge>
-                      <Badge tone="info">{rule.hitCount} hits</Badge>
-                    </div>
-                    <p className="mt-0.5 font-mono text-xs text-muted-foreground">
-                      IF {rule.field} {rule.operator} &quot;{rule.value}&quot; →{" "}
-                      {rule.action === "move_folder"
-                        ? `folder:${customFolders.find((f) => f.id === rule.targetFolderId)?.name ?? rule.targetFolderId}`
-                        : rule.action}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Switch
-                      checked={rule.enabled}
-                      onCheckedChange={(checked) =>
-                        setMailRules((prev) =>
-                          prev.map((r) => (r.id === rule.id ? { ...r, enabled: checked } : r)),
-                        )
-                      }
-                      aria-label={`Toggle rule ${rule.name}`}
+              {mailRules.map((rule) =>
+                editingRuleId === rule.id ? (
+                  <form
+                    key={rule.id}
+                    onSubmit={(e) => void handleSaveEditRule(e, rule)}
+                    className="grid grid-cols-1 gap-3 rounded-lg border border-primary/40 bg-accent/25 p-3.5 md:grid-cols-2 lg:grid-cols-6"
+                  >
+                    <Input
+                      label="Rule name"
+                      value={editRuleName}
+                      onChange={(e) => setEditRuleName(e.target.value)}
+                      containerClassName="lg:col-span-2"
                     />
-                    <Button
-                      variant="ghost"
-                      size="icon-touch"
-                      aria-label={`Delete rule ${rule.name}`}
-                      onClick={() => void handleDeleteRule(rule)}
+                    <Select
+                      label="Match field"
+                      value={editRuleField}
+                      onChange={(e) => setEditRuleField(e.target.value as MailRuleRecord["field"])}
                     >
-                      <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                    </Button>
+                      <option value="sender">Sender</option>
+                      <option value="recipient">Recipient</option>
+                      <option value="email">Any Email</option>
+                      <option value="title">Subject / Title</option>
+                      <option value="content">Body Content</option>
+                    </Select>
+                    <Select
+                      label="Operator"
+                      value={editRuleOperator}
+                      onChange={(e) =>
+                        setEditRuleOperator(e.target.value as MailRuleRecord["operator"])
+                      }
+                    >
+                      <option value="contains">contains</option>
+                      <option value="exact">exact</option>
+                      <option value="starts_with">starts_with</option>
+                      <option value="ends_with">ends_with</option>
+                      <option value="regex">regex (linear NFA)</option>
+                      <option value="*">* (any)</option>
+                    </Select>
+                    <Input
+                      label="Match value"
+                      value={editRuleValue}
+                      disabled={editRuleOperator === "*"}
+                      onChange={(e) => setEditRuleValue(e.target.value)}
+                      containerClassName="lg:col-span-2"
+                    />
+                    <Select
+                      label="Action"
+                      value={editRuleAction}
+                      onChange={(e) =>
+                        setEditRuleAction(e.target.value as MailRuleRecord["action"])
+                      }
+                      containerClassName="lg:col-span-2"
+                    >
+                      <option value="move_folder">Move to custom folder</option>
+                      <option value="spam">Move to Spam</option>
+                      <option value="trash">Move to Trash</option>
+                    </Select>
+                    {editRuleAction === "move_folder" ? (
+                      <Select
+                        label="Target folder"
+                        value={editRuleTargetFolderId}
+                        onChange={(e) => setEditRuleTargetFolderId(e.target.value)}
+                        containerClassName="lg:col-span-2"
+                      >
+                        {customFolders.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : (
+                      <div className="hidden lg:col-span-2 lg:block" />
+                    )}
+                    <Input
+                      label="Priority (0–1000)"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      value={editRulePriority}
+                      onChange={(e) => setEditRulePriority(e.target.value)}
+                    />
+                    <div className="flex items-end gap-2">
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="touch"
+                        disabled={savingRuleId === rule.id}
+                        className="flex-1"
+                      >
+                        {savingRuleId === rule.id ? "Saving…" : "Save"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="touch"
+                        disabled={savingRuleId === rule.id}
+                        onClick={cancelEditRule}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <div
+                    key={rule.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">{rule.name}</span>
+                        <Badge tone="neutral">Priority {rule.priority}</Badge>
+                        <Badge tone="info">{rule.hitCount} hits</Badge>
+                        {!rule.enabled ? <Badge tone="warning">Paused</Badge> : null}
+                      </div>
+                      <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                        IF {rule.field} {rule.operator} &quot;{rule.value}&quot; →{" "}
+                        {rule.action === "move_folder"
+                          ? `folder:${customFolders.find((f) => f.id === rule.targetFolderId)?.name ?? rule.targetFolderId}`
+                          : rule.action}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={rule.enabled}
+                        disabled={savingRuleId === rule.id}
+                        onCheckedChange={(checked) => void handleToggleRuleEnabled(rule, checked)}
+                        aria-label={`Toggle rule ${rule.name}`}
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon-touch"
+                        aria-label={`Edit rule ${rule.name}`}
+                        disabled={savingRuleId === rule.id}
+                        onClick={() => startEditRule(rule)}
+                      >
+                        <Pencil className="size-4 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-touch"
+                        aria-label={`Delete rule ${rule.name}`}
+                        disabled={savingRuleId === rule.id}
+                        onClick={() => void handleDeleteRule(rule)}
+                      >
+                        <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                      </Button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                ),
+              )}
             </div>
           </Card>
 
@@ -3594,6 +5826,148 @@ export function SettingsConnectionsView({
             </div>
           </Card>
 
+          {/* Data Import & Export (.mbox / .eml) */}
+          <Card className="p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Upload className="size-4 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">
+                    Data Import &amp; Export
+                  </h3>
+                  <Badge tone="neutral">RFC mboxrd / .eml</Badge>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Import archived <code className="font-mono">.mbox</code> or{" "}
+                  <code className="font-mono">.eml</code> messages with automatic SHA-256
+                  deduplication, or export your selected mailbox as a portable{" "}
+                  <code className="font-mono">.mbox</code> archive.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {/* Import Form */}
+              <form
+                onSubmit={handleImportMail}
+                className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-4"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Upload className="size-4 text-primary" aria-hidden="true" />
+                    <h4 className="text-xs font-semibold text-foreground">
+                      Import .mbox or .eml Archive
+                    </h4>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="mail-import-file"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Select archive file (.mbox or .eml)
+                    </label>
+                    <input
+                      id="mail-import-file"
+                      type="file"
+                      accept=".mbox,.eml,application/mbox,message/rfc822,text/plain"
+                      onChange={handleImportFileChange}
+                      className="block min-h-11 w-full cursor-pointer rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground file:me-3 file:rounded-md file:border-0 file:bg-accent file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground"
+                    />
+                    {importFile ? (
+                      <p className="text-xs text-muted-foreground">
+                        Selected:{" "}
+                        <strong className="font-mono text-foreground">{importFile.name}</strong> (
+                        {formatBytes(importFile.size)})
+                      </p>
+                    ) : null}
+                  </div>
+                  <Select
+                    label="Destination folder"
+                    value={importFolderId}
+                    onChange={(e) => setImportFolderId(e.target.value)}
+                  >
+                    <option value="">Inbox (default)</option>
+                    {customFolders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </Select>
+                  {importSummary ? (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-state-success/30 bg-state-success-bg p-3 text-xs text-foreground"
+                    >
+                      <p className="font-medium text-state-success">
+                        Imported {importSummary.imported} of {importSummary.totalRecords} record(s)
+                      </p>
+                      <p className="mt-0.5 text-muted-foreground">
+                        {importSummary.duplicates} duplicate(s) skipped ·{" "}
+                        {importSummary.quarantinedErrors.length} quarantined error(s)
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="touch"
+                  disabled={!importFile || importingMail}
+                  className="w-full"
+                >
+                  <Upload className="size-4" aria-hidden="true" />
+                  <span>{importingMail ? "Importing archive…" : "Import Messages"}</span>
+                </Button>
+              </form>
+
+              {/* Export Controls */}
+              <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-4">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Download className="size-4 text-primary" aria-hidden="true" />
+                    <h4 className="text-xs font-semibold text-foreground">
+                      Export Mailbox (.mbox)
+                    </h4>
+                  </div>
+                  <Select
+                    label="Folder to export"
+                    value={exportFolder}
+                    onChange={(e) => setExportFolder(e.target.value)}
+                  >
+                    <option value="all">All folders</option>
+                    <option value="inbox">Inbox</option>
+                    <option value="sent">Sent</option>
+                    <option value="drafts">Drafts</option>
+                    <option value="archived">Archive</option>
+                    <option value="spam">Spam</option>
+                    <option value="trash">Trash</option>
+                    {customFolders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        Folder: {f.name}
+                      </option>
+                    ))}
+                  </Select>
+                  <Switch
+                    checked={exportRedactBcc}
+                    onCheckedChange={setExportRedactBcc}
+                    label="Redact private Bcc headers"
+                    description="Strip Bcc recipients from exported mboxrd headers before download."
+                  />
+                </div>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  disabled={exportingMail}
+                  className="w-full"
+                  onClick={() => void handleExportMail()}
+                >
+                  <Download className="size-4" aria-hidden="true" />
+                  <span>{exportingMail ? "Generating .mbox…" : "Download .mbox Export"}</span>
+                </Button>
+              </div>
+            </div>
+          </Card>
+
           {/* PWA Push Notifications */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3601,8 +5975,8 @@ export function SettingsConnectionsView({
                 <div className="flex items-center gap-2">
                   <BellRing className="size-4 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">PWA Push Notifications</h3>
-                  <Badge tone={push.configured ? "success" : "warning"}>
-                    {push.configured ? "VAPID ready" : "VAPID key pending"}
+                  <Badge tone={livePushConfig.configured ? "success" : "warning"}>
+                    {livePushConfig.configured ? "VAPID ready" : "VAPID unconfigured"}
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
@@ -3611,18 +5985,70 @@ export function SettingsConnectionsView({
                   {MAIL_LIMITS.maxPushSubscriptionsPerUser} devices per user).
                 </p>
               </div>
-              <Button variant="primary" size="touch" onClick={() => void handleEnableDevicePush()}>
-                <BellRing className="size-4" aria-hidden="true" />
-                <span>Enable Push on This Device</span>
-              </Button>
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={browserPushEnabled}
+                  disabled={pushBusy}
+                  onCheckedChange={(checked) => {
+                    if (checked) {
+                      void handleEnableDevicePush();
+                    } else {
+                      void handleUnsubscribePush();
+                    }
+                  }}
+                  aria-label="Enable Web Push Notifications on this device"
+                />
+                <Button
+                  variant={browserPushEnabled ? "outline" : "primary"}
+                  size="touch"
+                  disabled={pushBusy}
+                  onClick={() =>
+                    browserPushEnabled
+                      ? void handleUnsubscribePush()
+                      : void handleEnableDevicePush()
+                  }
+                >
+                  <BellRing className="size-4" aria-hidden="true" />
+                  <span>
+                    {pushBusy
+                      ? "Updating…"
+                      : browserPushEnabled
+                        ? "Disable Push on This Device"
+                        : "Enable Push on This Device"}
+                  </span>
+                </Button>
+              </div>
             </div>
+
+            {!livePushConfig.configured ? (
+              <div
+                role="status"
+                className="mt-3 flex items-start gap-2.5 rounded-lg border border-state-warning/35 bg-state-warning-bg p-3 text-xs text-foreground"
+              >
+                <AlertTriangle
+                  className="mt-0.5 size-4 shrink-0 text-state-warning"
+                  aria-hidden="true"
+                />
+                <span>
+                  VAPID push keys are not configured on this deployment yet. Set{" "}
+                  <code className="font-mono">VAPID_PUBLIC_KEY</code>,{" "}
+                  <code className="font-mono">VAPID_PRIVATE_KEY</code>, and{" "}
+                  <code className="font-mono">VAPID_SUBJECT</code> in your Worker environment to
+                  deliver live browser push alerts.
+                </span>
+              </div>
+            ) : null}
 
             <div className="mt-4 space-y-2">
               {pushDevices.length === 0 ? (
                 <EmptyState
                   icon={<BellRing className="size-5" aria-hidden="true" />}
                   title="No push-subscribed devices"
-                  description="Enable notifications to receive new-mail, mention, DM, and incoming-call alerts."
+                  description={
+                    livePushConfig.configured
+                      ? "Toggle Push Notifications on to subscribe this browser for mail, chat, and call alerts."
+                      : "Configure VAPID keys on your Worker deployment to register browser push subscriptions."
+                  }
                 />
               ) : (
                 pushDevices.map((dev) => (
@@ -3639,6 +6065,7 @@ export function SettingsConnectionsView({
                     <Button
                       variant="outline"
                       size="touch"
+                      disabled={pushBusy}
                       onClick={() => void handleUnsubscribePush(dev)}
                     >
                       Unsubscribe
@@ -3751,6 +6178,136 @@ export function SettingsConnectionsView({
         </form>
       </Modal>
 
+      {/* Disable TOTP Modal */}
+      <Modal
+        open={totpDisableModalOpen}
+        onClose={() => {
+          if (!totpDisabling) setTotpDisableModalOpen(false);
+        }}
+        title="Disable Authenticator App (TOTP)"
+        description="Verify your current password and a valid authenticator or recovery code to disable TOTP on this account."
+        size="sm"
+      >
+        <form onSubmit={handleDisableTotp} className="space-y-4">
+          <Input
+            label="Current password"
+            type="password"
+            autoComplete="current-password"
+            value={totpDisablePassword}
+            onChange={(e) => {
+              setTotpDisablePassword(e.target.value);
+              if (totpDisableError) setTotpDisableError(null);
+            }}
+            placeholder="Enter your current password"
+          />
+          <Input
+            label={
+              totpDisableUseRecovery ? "Single-use recovery code" : "6-digit authenticator code"
+            }
+            type="text"
+            inputMode={totpDisableUseRecovery ? "text" : "numeric"}
+            autoComplete="one-time-code"
+            maxLength={totpDisableUseRecovery ? 24 : 6}
+            required
+            value={totpDisableCode}
+            onChange={(e) => {
+              setTotpDisableCode(e.target.value);
+              if (totpDisableError) setTotpDisableError(null);
+            }}
+            error={totpDisableError ?? undefined}
+            placeholder={totpDisableUseRecovery ? "ABCD-EFGH-1234" : "123456"}
+            className={cn(
+              "font-mono tracking-widest",
+              !totpDisableUseRecovery && "text-center text-base",
+            )}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="touch"
+            className="w-full text-xs text-muted-foreground"
+            onClick={() => {
+              setTotpDisableUseRecovery((v) => !v);
+              setTotpDisableCode("");
+              setTotpDisableError(null);
+            }}
+          >
+            {totpDisableUseRecovery
+              ? "Use 6-digit authenticator code instead"
+              : "Use a single-use recovery code instead"}
+          </Button>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              disabled={totpDisabling}
+              onClick={() => setTotpDisableModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="destructive" size="touch" disabled={totpDisabling}>
+              {totpDisabling ? "Disabling…" : "Disable TOTP"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Regenerate Recovery Codes Modal */}
+      <Modal
+        open={regenCodesModalOpen}
+        onClose={() => {
+          if (!regenCodesLoading) setRegenCodesModalOpen(false);
+        }}
+        title="Regenerate Recovery Codes"
+        description="Confirm with your current password or a 6-digit authenticator code. All previously issued recovery codes will be invalidated immediately."
+        size="sm"
+      >
+        <form onSubmit={handleRegenerateRecoveryCodes} className="space-y-4">
+          <Input
+            label="Current password (or provide a TOTP code below)"
+            type="password"
+            autoComplete="current-password"
+            value={regenCodesPassword}
+            onChange={(e) => {
+              setRegenCodesPassword(e.target.value);
+              if (regenCodesError) setRegenCodesError(null);
+            }}
+            placeholder="Enter your current password"
+          />
+          <Input
+            label="Or 6-digit authenticator code"
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            value={regenCodesTotp}
+            onChange={(e) => {
+              setRegenCodesTotp(e.target.value);
+              if (regenCodesError) setRegenCodesError(null);
+            }}
+            error={regenCodesError ?? undefined}
+            placeholder="123456"
+            className="text-center font-mono text-base tracking-widest"
+          />
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              disabled={regenCodesLoading}
+              onClick={() => setRegenCodesModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="touch" disabled={regenCodesLoading}>
+              <RefreshCw className="size-4" aria-hidden="true" />
+              <span>{regenCodesLoading ? "Generating…" : "Regenerate 8 Codes"}</span>
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
       {/* Mint Agent API Key Modal */}
       <Modal
         open={apiKeyModalOpen}
@@ -3793,7 +6350,7 @@ export function SettingsConnectionsView({
               </Badge>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {mailboxes.map((mb) => {
+              {effectiveMailboxes.map((mb) => {
                 const selected = newKeyMailboxes.includes(mb.id);
                 return (
                   <label
@@ -3821,6 +6378,70 @@ export function SettingsConnectionsView({
                 );
               })}
             </div>
+          </div>
+
+          {/* Per-Collection Grants (Calendars & Address Books) */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground">
+                Calendar &amp; Address Book Collection Grants (Default-Deny)
+              </span>
+              <Badge
+                tone={Object.keys(newKeyCollectionGrants).length === 0 ? "neutral" : "success"}
+              >
+                {Object.keys(newKeyCollectionGrants).length === 0
+                  ? "0 collections granted"
+                  : `${Object.keys(newKeyCollectionGrants).length} collection(s) granted`}
+              </Badge>
+            </div>
+            {availableCollections.length === 0 ? (
+              <p className="rounded-lg border border-border bg-muted/25 px-3 py-2.5 text-xs text-muted-foreground">
+                No personal calendars or address books found for collection-level grants yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {availableCollections.map((col) => {
+                  const currentLevel = newKeyCollectionGrants[col.key] ?? "";
+                  return (
+                    <div
+                      key={col.key}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                        currentLevel
+                          ? "border-primary bg-accent/50 text-foreground"
+                          : "border-border bg-muted/25 text-muted-foreground",
+                      )}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {col.kind === "calendar" ? (
+                          <Calendar className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                        ) : (
+                          <BookUser className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-foreground">{col.name}</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {col.kind === "calendar" ? "Calendar" : "Address Book"}
+                          </p>
+                        </div>
+                      </div>
+                      <select
+                        aria-label={`Permission for ${col.kind} ${col.name}`}
+                        value={currentLevel}
+                        onChange={(e) =>
+                          setNewKeyCollectionGrant(col.key, e.target.value as "" | "read" | "write")
+                        }
+                        className="min-h-11 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      >
+                        <option value="">None</option>
+                        <option value="read">Read</option>
+                        <option value="write">Write</option>
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Explicit finite scopes from @tower/contracts */}
@@ -3875,10 +6496,80 @@ export function SettingsConnectionsView({
         </form>
       </Modal>
 
+      {/* Rotate API Key / Device Password Modal */}
+      <Modal
+        open={Boolean(rotatingKey)}
+        onClose={() => {
+          if (!rotatingBusy) setRotatingKey(null);
+        }}
+        title={
+          rotatingKey
+            ? rotatingKey.kind === "device_password"
+              ? `Rotate Device Password — ${rotatingKey.name}`
+              : `Rotate API Key — ${rotatingKey.name}`
+            : "Rotate Credential"
+        }
+        description="Generate a new secret while optionally keeping the previous secret valid during a grace overlap window."
+        size="sm"
+      >
+        {rotatingKey ? (
+          <form onSubmit={handleConfirmRotateApiKey} className="space-y-4">
+            <div className="space-y-2">
+              <Input
+                label={`Overlap window in hours (0–${MAIL_LIMITS.maxRotationOverlapHours})`}
+                type="number"
+                min={0}
+                max={MAIL_LIMITS.maxRotationOverlapHours}
+                required
+                value={rotateOverlapHours}
+                onChange={(e) => setRotateOverlapHours(e.target.value)}
+                hint="Set 0 for immediate cutover, or up to 168 hours (7 days) so deployed agents can switch cleanly."
+              />
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { label: "0h (immediate)", value: "0" },
+                  { label: "24h (1 day)", value: "24" },
+                  { label: "72h (3 days)", value: "72" },
+                  { label: "168h (7 days)", value: "168" },
+                ].map((preset) => (
+                  <Button
+                    key={preset.value}
+                    type="button"
+                    variant={rotateOverlapHours === preset.value ? "primary" : "outline"}
+                    size="touch"
+                    className="px-3 text-xs"
+                    onClick={() => setRotateOverlapHours(preset.value)}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="touch"
+                disabled={rotatingBusy}
+                onClick={() => setRotatingKey(null)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="touch" disabled={rotatingBusy}>
+                <RefreshCw className="size-4" aria-hidden="true" />
+                <span>{rotatingBusy ? "Rotating…" : "Rotate Secret"}</span>
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
+
       {/* Narrow OAuth 2.1 Consent Modal */}
       <Modal
         open={Boolean(narrowingConsent)}
-        onClose={() => setNarrowingConsentId(null)}
+        onClose={() => {
+          if (!savingConsent) setNarrowingConsentId(null);
+        }}
         title={narrowingConsent ? `Narrow Consent — ${narrowingConsent.appName}` : "Narrow Consent"}
         description="You can remove scopes or mailbox grants at any time. Adding new permissions always requires a fresh OAuth consent flow."
         size="md"
@@ -3924,7 +6615,7 @@ export function SettingsConnectionsView({
                 <p className="text-xs font-semibold text-foreground">Granted Mailboxes</p>
                 <div className="space-y-2">
                   {narrowingConsent.mailboxIds.map((mbId) => {
-                    const mb = mailboxes.find((m) => m.id === mbId);
+                    const mb = effectiveMailboxes.find((m) => m.id === mbId);
                     const kept = narrowMailboxesDraft.includes(mbId);
                     return (
                       <label
@@ -3952,11 +6643,21 @@ export function SettingsConnectionsView({
             ) : null}
 
             <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="touch" onClick={() => setNarrowingConsentId(null)}>
+              <Button
+                variant="outline"
+                size="touch"
+                disabled={savingConsent}
+                onClick={() => setNarrowingConsentId(null)}
+              >
                 Cancel
               </Button>
-              <Button variant="primary" size="touch" onClick={handleSaveNarrowConsent}>
-                Apply Narrowed Consent
+              <Button
+                variant="primary"
+                size="touch"
+                disabled={savingConsent}
+                onClick={() => void handleSaveNarrowConsent()}
+              >
+                {savingConsent ? "Applying…" : "Apply Narrowed Consent"}
               </Button>
             </div>
           </div>

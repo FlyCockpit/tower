@@ -1,5 +1,7 @@
 import { createId, fromBool, nowIso, parseJson, toBool } from "../utils.ts";
 
+export type EffectiveCalendarPermission = "owner" | "write" | "read" | "freebusy";
+
 export interface CalendarRecord {
   id: string;
   mailboxId: string | null;
@@ -11,6 +13,32 @@ export interface CalendarRecord {
   ctag: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UserCalendarRecord extends CalendarRecord {
+  permission: EffectiveCalendarPermission;
+}
+
+export class ContactCardEtagConflictError extends Error {
+  readonly status = 412 as const;
+  readonly code = "ETAG_MISMATCH" as const;
+  readonly currentEtag?: string;
+
+  constructor(message = "Contact card ETag mismatch.", currentEtag?: string) {
+    super(message);
+    this.name = "ContactCardEtagConflictError";
+    this.currentEtag = currentEtag;
+  }
+}
+
+export interface CalendarGrantRecord {
+  id: string;
+  calendarId: string;
+  granteeType: "user" | "group";
+  granteeId: string;
+  permission: "freebusy" | "read" | "write";
+  grantedByUserId: string;
+  createdAt: string;
 }
 
 export interface CalendarEventAttendee {
@@ -33,10 +61,17 @@ export interface CalendarEventRecord {
   description: string;
   privacy: "default" | "public" | "private";
   attendees: CalendarEventAttendee[];
+  hideGuestList: boolean;
+  exdates: string[];
   meetingId: string | null;
   etag: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CalendarFreeBusyResult {
+  calendarId: string;
+  busy: Array<{ startsAt: string; endsAt: string }>;
 }
 
 export interface CalendarRsvpRecord {
@@ -47,7 +82,18 @@ export interface CalendarRsvpRecord {
   comment: string;
   verifiedViaDkim: boolean;
   respondedAt: string | null;
+  expiresAt: string | null;
   updatedAt: string;
+}
+
+export interface CalendarEventRevisionRecord {
+  id: string;
+  eventId: string;
+  calendarId: string;
+  uid: string;
+  rawIcs: string;
+  sizeBytes: number;
+  createdAt: string;
 }
 
 export interface AddressBookRecord {
@@ -125,6 +171,16 @@ interface RawCalendarRow {
   updated_at: string;
 }
 
+interface RawCalendarGrantRow {
+  id: string;
+  calendar_id: string;
+  grantee_type: "user" | "group";
+  grantee_id: string;
+  permission: "freebusy" | "read" | "write";
+  granted_by_user_id: string;
+  created_at: string;
+}
+
 interface RawEventRow {
   id: string;
   calendar_id: string;
@@ -140,6 +196,8 @@ interface RawEventRow {
   description: string;
   privacy: "default" | "public" | "private";
   attendees_json: string;
+  hide_guest_list?: number;
+  exdates_json?: string;
   meeting_id: string | null;
   etag: string;
   created_at: string;
@@ -154,7 +212,18 @@ interface RawRsvpRow {
   comment: string;
   verified_via_dkim: number;
   responded_at: string | null;
+  expires_at?: string | null;
   updated_at: string;
+}
+
+interface RawEventRevisionRow {
+  id: string;
+  event_id: string;
+  calendar_id: string;
+  uid: string;
+  raw_ics: string;
+  size_bytes: number;
+  created_at: string;
 }
 
 interface RawAddressBookRow {
@@ -230,6 +299,18 @@ function mapCalendar(row: RawCalendarRow): CalendarRecord {
   };
 }
 
+function mapCalendarGrant(row: RawCalendarGrantRow): CalendarGrantRecord {
+  return {
+    id: row.id,
+    calendarId: row.calendar_id,
+    granteeType: row.grantee_type,
+    granteeId: row.grantee_id,
+    permission: row.permission,
+    grantedByUserId: row.granted_by_user_id,
+    createdAt: row.created_at,
+  };
+}
+
 function mapEvent(row: RawEventRow): CalendarEventRecord {
   return {
     id: row.id,
@@ -246,6 +327,8 @@ function mapEvent(row: RawEventRow): CalendarEventRecord {
     description: row.description,
     privacy: row.privacy,
     attendees: parseJson<CalendarEventAttendee[]>(row.attendees_json, []),
+    hideGuestList: toBool(row.hide_guest_list ?? 0),
+    exdates: parseJson<string[]>(row.exdates_json, []),
     meetingId: row.meeting_id,
     etag: row.etag,
     createdAt: row.created_at,
@@ -262,7 +345,20 @@ function mapRsvp(row: RawRsvpRow): CalendarRsvpRecord {
     comment: row.comment,
     verifiedViaDkim: toBool(row.verified_via_dkim),
     respondedAt: row.responded_at,
+    expiresAt: row.expires_at ?? null,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapEventRevision(row: RawEventRevisionRow): CalendarEventRevisionRecord {
+  return {
+    id: row.id,
+    eventId: row.event_id,
+    calendarId: row.calendar_id,
+    uid: row.uid,
+    rawIcs: row.raw_ics,
+    sizeBytes: Number(row.size_bytes ?? 0),
+    createdAt: row.created_at,
   };
 }
 
@@ -339,6 +435,13 @@ function isParticipantUniqueError(err: unknown): boolean {
   );
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE|SQLITE_CONSTRAINT_PRIMARYKEY/i.test(
+    message,
+  );
+}
+
 export class CalendarMeetingRepository {
   readonly #db: D1Database;
 
@@ -395,6 +498,179 @@ export class CalendarMeetingRepository {
     return results.map(mapCalendar);
   }
 
+  async listCalendarsForUser(userId: string): Promise<UserCalendarRecord[]> {
+    const { results } = await this.#db
+      .prepare(
+        `SELECT
+           c.*,
+           CASE
+             WHEN c.owner_user_id = ? THEN 'owner'
+             WHEN MAX(CASE g.permission WHEN 'write' THEN 3 WHEN 'read' THEN 2 WHEN 'freebusy' THEN 1 ELSE 0 END) = 3 THEN 'write'
+             WHEN MAX(CASE g.permission WHEN 'write' THEN 3 WHEN 'read' THEN 2 WHEN 'freebusy' THEN 1 ELSE 0 END) = 2 THEN 'read'
+             ELSE 'freebusy'
+           END AS effective_permission
+         FROM calendars c
+         LEFT JOIN calendar_grants g
+           ON g.calendar_id = c.id
+           AND (
+             (g.grantee_type = 'user' AND g.grantee_id = ?)
+             OR (
+               g.grantee_type = 'group'
+               AND g.grantee_id IN (SELECT group_id FROM scim_group_members WHERE user_id = ?)
+             )
+           )
+         WHERE c.owner_user_id = ? OR g.id IS NOT NULL
+         GROUP BY c.id
+         ORDER BY c.created_at ASC`,
+      )
+      .bind(userId, userId, userId, userId)
+      .all<RawCalendarRow & { effective_permission: EffectiveCalendarPermission }>();
+    return results.map((row) => ({
+      ...mapCalendar(row),
+      permission: row.effective_permission,
+    }));
+  }
+
+  async getEffectiveCalendarPermission(
+    calendarId: string,
+    userId: string,
+  ): Promise<EffectiveCalendarPermission | null> {
+    const cal = await this.#db
+      .prepare("SELECT id, owner_user_id FROM calendars WHERE id = ?")
+      .bind(calendarId)
+      .first<{ id: string; owner_user_id: string }>();
+    if (!cal) return null;
+    if (cal.owner_user_id === userId) return "owner";
+
+    const { results } = await this.#db
+      .prepare(
+        `SELECT permission FROM calendar_grants
+         WHERE calendar_id = ?
+           AND (
+             (grantee_type = 'user' AND grantee_id = ?)
+             OR (
+               grantee_type = 'group'
+               AND grantee_id IN (SELECT group_id FROM scim_group_members WHERE user_id = ?)
+             )
+           )`,
+      )
+      .bind(calendarId, userId, userId)
+      .all<{ permission: "freebusy" | "read" | "write" }>();
+
+    let best: EffectiveCalendarPermission | null = null;
+    for (const row of results) {
+      if (row.permission === "write") return "write";
+      if (row.permission === "read") best = "read";
+      else if (row.permission === "freebusy" && best === null) best = "freebusy";
+    }
+    return best;
+  }
+
+  async getCalendarById(id: string): Promise<CalendarRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendars WHERE id = ?")
+      .bind(id)
+      .first<RawCalendarRow>();
+    return row ? mapCalendar(row) : null;
+  }
+
+  async updateCalendar(
+    id: string,
+    patch: {
+      name?: string;
+      color?: string;
+      timezone?: string;
+      defaultPrivacy?: "default" | "public" | "private";
+    },
+  ): Promise<CalendarRecord | null> {
+    const existing = await this.getCalendarById(id);
+    if (!existing) return null;
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE calendars SET
+          name = ?,
+          color = ?,
+          timezone = ?,
+          default_privacy = ?,
+          ctag = ?,
+          updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.color ?? existing.color,
+        patch.timezone ?? existing.timezone,
+        patch.defaultPrivacy ?? existing.defaultPrivacy,
+        createId("ctag"),
+        now,
+        id,
+      )
+      .run();
+    return this.getCalendarById(id);
+  }
+
+  async deleteCalendar(id: string): Promise<boolean> {
+    const res = await this.#db.prepare("DELETE FROM calendars WHERE id = ?").bind(id).run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async listCalendarGrants(calendarId: string): Promise<CalendarGrantRecord[]> {
+    const { results } = await this.#db
+      .prepare("SELECT * FROM calendar_grants WHERE calendar_id = ? ORDER BY created_at ASC")
+      .bind(calendarId)
+      .all<RawCalendarGrantRow>();
+    return results.map(mapCalendarGrant);
+  }
+
+  async upsertCalendarGrant(input: {
+    id?: string;
+    calendarId: string;
+    granteeType?: "user" | "group";
+    granteeId: string;
+    permission: "freebusy" | "read" | "write";
+    grantedByUserId: string;
+  }): Promise<CalendarGrantRecord> {
+    const id = input.id ?? createId("cgr");
+    const granteeType = input.granteeType ?? "user";
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO calendar_grants (
+          id, calendar_id, grantee_type, grantee_id, permission, granted_by_user_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(calendar_id, grantee_type, grantee_id) DO UPDATE SET
+          permission = excluded.permission,
+          granted_by_user_id = excluded.granted_by_user_id`,
+      )
+      .bind(
+        id,
+        input.calendarId,
+        granteeType,
+        input.granteeId,
+        input.permission,
+        input.grantedByUserId,
+        now,
+      )
+      .run();
+    const row = await this.#db
+      .prepare(
+        "SELECT * FROM calendar_grants WHERE calendar_id = ? AND grantee_type = ? AND grantee_id = ?",
+      )
+      .bind(input.calendarId, granteeType, input.granteeId)
+      .first<RawCalendarGrantRow>();
+    if (!row) throw new Error("Failed to load calendar grant.");
+    return mapCalendarGrant(row);
+  }
+
+  async deleteCalendarGrant(calendarId: string, grantId: string): Promise<boolean> {
+    const res = await this.#db
+      .prepare("DELETE FROM calendar_grants WHERE calendar_id = ? AND id = ?")
+      .bind(calendarId, grantId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
   async createEvent(input: {
     id?: string;
     calendarId: string;
@@ -410,6 +686,8 @@ export class CalendarMeetingRepository {
     description?: string;
     privacy?: "default" | "public" | "private";
     attendees?: CalendarEventAttendee[];
+    hideGuestList?: boolean;
+    exdates?: string[];
     meetingId?: string | null;
   }): Promise<CalendarEventRecord> {
     const id = input.id ?? createId("evt");
@@ -420,8 +698,9 @@ export class CalendarMeetingRepository {
       .prepare(
         `INSERT INTO calendar_events (
           id, calendar_id, owner_user_id, uid, title, starts_at, ends_at, all_day, timezone,
-          rrule, location, description, privacy, attendees_json, meeting_id, etag, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          rrule, location, description, privacy, attendees_json, hide_guest_list, exdates_json,
+          meeting_id, etag, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         id,
@@ -438,6 +717,8 @@ export class CalendarMeetingRepository {
         input.description ?? "",
         input.privacy ?? "default",
         JSON.stringify(input.attendees ?? []),
+        fromBool(Boolean(input.hideGuestList)),
+        JSON.stringify(input.exdates ?? []),
         input.meetingId ?? null,
         etag,
         now,
@@ -461,6 +742,109 @@ export class CalendarMeetingRepository {
       .bind(id)
       .first<RawEventRow>();
     return row ? mapEvent(row) : null;
+  }
+
+  async getEventByUid(calendarId: string, uid: string): Promise<CalendarEventRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_events WHERE calendar_id = ? AND uid = ?")
+      .bind(calendarId, uid)
+      .first<RawEventRow>();
+    return row ? mapEvent(row) : null;
+  }
+
+  async listEventsInRange(
+    calendarIds: string[],
+    startsAt: string,
+    endsAt: string,
+    limit = 500,
+  ): Promise<CalendarEventRecord[]> {
+    const uniqueIds = Array.from(new Set(calendarIds.map((c) => c.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 500);
+    const rows: RawEventRow[] = [];
+    const chunkSize = 50;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const remaining = safeLimit - rows.length;
+      if (remaining <= 0) break;
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM calendar_events
+           WHERE calendar_id IN (${placeholders})
+             AND ((ends_at >= ? AND starts_at <= ?) OR (rrule IS NOT NULL AND starts_at <= ?))
+           ORDER BY starts_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .bind(...chunk, startsAt, endsAt, endsAt, remaining)
+        .all<RawEventRow>();
+      rows.push(...results);
+    }
+    rows.sort((a, b) => a.starts_at.localeCompare(b.starts_at) || a.id.localeCompare(b.id));
+    return rows.slice(0, safeLimit).map(mapEvent);
+  }
+
+  async listEventsByUidsOrIds(calendarId: string, keys: string[]): Promise<CalendarEventRecord[]> {
+    const uniqueKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean))).slice(0, 100);
+    if (uniqueKeys.length === 0) return [];
+    const byId = new Map<string, CalendarEventRecord>();
+    const chunkSize = 40;
+    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+      const chunk = uniqueKeys.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM calendar_events
+           WHERE calendar_id = ?
+             AND (uid IN (${placeholders}) OR id IN (${placeholders}))`,
+        )
+        .bind(calendarId, ...chunk, ...chunk)
+        .all<RawEventRow>();
+      for (const row of results) {
+        const mapped = mapEvent(row);
+        byId.set(mapped.id, mapped);
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  async queryFreeBusy(
+    calendarIds: string[],
+    startsAt: string,
+    endsAt: string,
+  ): Promise<CalendarFreeBusyResult[]> {
+    const uniqueIds = Array.from(new Set(calendarIds.map((c) => c.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const busyByCalendar = new Map<string, Array<{ startsAt: string; endsAt: string }>>();
+    for (const calId of uniqueIds) {
+      busyByCalendar.set(calId, []);
+    }
+
+    const chunkSize = 50;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const { results } = await this.#db
+        .prepare(
+          `SELECT calendar_id, starts_at, ends_at FROM calendar_events
+           WHERE calendar_id IN (${placeholders})
+             AND starts_at < ? AND ends_at > ?
+           ORDER BY starts_at ASC, ends_at ASC`,
+        )
+        .bind(...chunk, endsAt, startsAt)
+        .all<{ calendar_id: string; starts_at: string; ends_at: string }>();
+      for (const row of results) {
+        const slots = busyByCalendar.get(row.calendar_id);
+        if (slots) {
+          slots.push({ startsAt: row.starts_at, endsAt: row.ends_at });
+        }
+      }
+    }
+
+    return uniqueIds.map((calendarId) => ({
+      calendarId,
+      busy: busyByCalendar.get(calendarId) ?? [],
+    }));
   }
 
   async listEvents(
@@ -510,6 +894,99 @@ export class CalendarMeetingRepository {
     return this.listEvents(ownerUserId, options);
   }
 
+  async updateEvent(
+    id: string,
+    patch: {
+      title?: string;
+      startsAt?: string;
+      endsAt?: string;
+      allDay?: boolean;
+      timezone?: string;
+      rrule?: string | null;
+      location?: string;
+      description?: string;
+      privacy?: "default" | "public" | "private";
+      attendees?: CalendarEventAttendee[];
+      hideGuestList?: boolean;
+      exdates?: string[];
+      meetingId?: string | null;
+    },
+    expectedEtag?: string,
+  ): Promise<
+    | { ok: true; event: CalendarEventRecord }
+    | { ok: false; reason: "not_found" | "etag_mismatch"; currentEtag?: string }
+  > {
+    const existing = await this.getEventById(id);
+    if (!existing) return { ok: false, reason: "not_found" };
+    if (expectedEtag !== undefined && existing.etag !== expectedEtag) {
+      return { ok: false, reason: "etag_mismatch", currentEtag: existing.etag };
+    }
+
+    const nextEtag = `"${createId("etag")}"`;
+    const now = nowIso();
+    const whereClause = expectedEtag !== undefined ? "WHERE id = ? AND etag = ?" : "WHERE id = ?";
+    const bindParams: unknown[] = [
+      patch.title !== undefined ? patch.title.trim() : existing.title,
+      patch.startsAt ?? existing.startsAt,
+      patch.endsAt ?? existing.endsAt,
+      fromBool(patch.allDay ?? existing.allDay),
+      patch.timezone ?? existing.timezone,
+      patch.rrule !== undefined ? patch.rrule : existing.rrule,
+      patch.location ?? existing.location,
+      patch.description ?? existing.description,
+      patch.privacy ?? existing.privacy,
+      JSON.stringify(patch.attendees ?? existing.attendees),
+      fromBool(patch.hideGuestList ?? existing.hideGuestList),
+      JSON.stringify(patch.exdates ?? existing.exdates),
+      patch.meetingId !== undefined ? patch.meetingId : existing.meetingId,
+      nextEtag,
+      now,
+      id,
+    ];
+    if (expectedEtag !== undefined) {
+      bindParams.push(expectedEtag);
+    }
+
+    const res = await this.#db
+      .prepare(
+        `UPDATE calendar_events SET
+          title = ?,
+          starts_at = ?,
+          ends_at = ?,
+          all_day = ?,
+          timezone = ?,
+          rrule = ?,
+          location = ?,
+          description = ?,
+          privacy = ?,
+          attendees_json = ?,
+          hide_guest_list = ?,
+          exdates_json = ?,
+          meeting_id = ?,
+          etag = ?,
+          updated_at = ?
+         ${whereClause}`,
+      )
+      .bind(...bindParams)
+      .run();
+
+    if ((res.meta.changes ?? 0) === 0) {
+      const current = await this.getEventById(id);
+      return current
+        ? { ok: false, reason: "etag_mismatch", currentEtag: current.etag }
+        : { ok: false, reason: "not_found" };
+    }
+
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, existing.calendarId)
+      .run();
+
+    const updated = await this.getEventById(id);
+    if (!updated) return { ok: false, reason: "not_found" };
+    return { ok: true, event: updated };
+  }
+
   async updateEventWithEtag(
     id: string,
     expectedEtag: string,
@@ -517,60 +994,22 @@ export class CalendarMeetingRepository {
       title?: string;
       startsAt?: string;
       endsAt?: string;
+      allDay?: boolean;
+      timezone?: string;
+      rrule?: string | null;
       location?: string;
       description?: string;
+      privacy?: "default" | "public" | "private";
       attendees?: CalendarEventAttendee[];
+      hideGuestList?: boolean;
+      exdates?: string[];
       meetingId?: string | null;
     },
   ): Promise<
     | { ok: true; event: CalendarEventRecord }
     | { ok: false; reason: "not_found" | "etag_mismatch"; currentEtag?: string }
   > {
-    const existing = await this.getEventById(id);
-    if (!existing) return { ok: false, reason: "not_found" };
-    if (existing.etag !== expectedEtag) {
-      return { ok: false, reason: "etag_mismatch", currentEtag: existing.etag };
-    }
-
-    const nextEtag = `"${createId("etag")}"`;
-    const now = nowIso();
-    const res = await this.#db
-      .prepare(
-        `UPDATE calendar_events SET
-          title = ?,
-          starts_at = ?,
-          ends_at = ?,
-          location = ?,
-          description = ?,
-          attendees_json = ?,
-          meeting_id = ?,
-          etag = ?,
-          updated_at = ?
-         WHERE id = ? AND etag = ?`,
-      )
-      .bind(
-        patch.title ?? existing.title,
-        patch.startsAt ?? existing.startsAt,
-        patch.endsAt ?? existing.endsAt,
-        patch.location ?? existing.location,
-        patch.description ?? existing.description,
-        JSON.stringify(patch.attendees ?? existing.attendees),
-        patch.meetingId !== undefined ? patch.meetingId : existing.meetingId,
-        nextEtag,
-        now,
-        id,
-        expectedEtag,
-      )
-      .run();
-
-    if ((res.meta.changes ?? 0) === 0) {
-      const current = await this.getEventById(id);
-      return { ok: false, reason: "etag_mismatch", currentEtag: current?.etag };
-    }
-
-    const updated = await this.getEventById(id);
-    if (!updated) return { ok: false, reason: "not_found" };
-    return { ok: true, event: updated };
+    return this.updateEvent(id, patch, expectedEtag);
   }
 
   async deleteEvent(
@@ -588,7 +1027,14 @@ export class CalendarMeetingRepository {
           .bind(id, expectedEtag)
           .run()
       : await this.#db.prepare("DELETE FROM calendar_events WHERE id = ?").bind(id).run();
-    return (res.meta.changes ?? 0) > 0 ? { ok: true } : { ok: false, reason: "etag_mismatch" };
+    if ((res.meta.changes ?? 0) === 0) {
+      return { ok: false, reason: "etag_mismatch" };
+    }
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), nowIso(), existing.calendarId)
+      .run();
+    return { ok: true };
   }
 
   async upsertRsvp(input: {
@@ -597,19 +1043,21 @@ export class CalendarMeetingRepository {
     status: CalendarRsvpRecord["status"];
     comment?: string;
     verifiedViaDkim?: boolean;
+    expiresAt?: string | null;
   }): Promise<CalendarRsvpRecord> {
     const now = nowIso();
     const email = input.attendeeEmail.trim().toLowerCase();
     await this.#db
       .prepare(
         `INSERT INTO calendar_rsvps (
-          id, event_id, attendee_email, status, comment, verified_via_dkim, responded_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          id, event_id, attendee_email, status, comment, verified_via_dkim, responded_at, expires_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(event_id, attendee_email) DO UPDATE SET
           status = excluded.status,
           comment = excluded.comment,
           verified_via_dkim = excluded.verified_via_dkim,
           responded_at = excluded.responded_at,
+          expires_at = COALESCE(excluded.expires_at, calendar_rsvps.expires_at),
           updated_at = excluded.updated_at`,
       )
       .bind(
@@ -620,6 +1068,7 @@ export class CalendarMeetingRepository {
         input.comment ?? "",
         fromBool(Boolean(input.verifiedViaDkim)),
         now,
+        input.expiresAt ?? null,
         now,
       )
       .run();
@@ -637,6 +1086,156 @@ export class CalendarMeetingRepository {
       .bind(eventId)
       .all<RawRsvpRow>();
     return results.map(mapRsvp);
+  }
+
+  async findEventByUidAcrossCalendars(uid: string): Promise<CalendarEventRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_events WHERE uid = ? ORDER BY updated_at DESC LIMIT 1")
+      .bind(uid.trim())
+      .first<RawEventRow>();
+    return row ? mapEvent(row) : null;
+  }
+
+  /**
+   * Resolves a calendar event by UID strictly within calendars belonging to the receiving mailbox
+   * (either explicitly linked via `calendars.mailbox_id = ?`, or the receiving mailbox owner's
+   * default calendar where `calendars.mailbox_id IS NULL AND calendars.owner_user_id = ?`).
+   * Never crosses into other users' or other mailboxes' calendars.
+   */
+  async findEventByUidForMailbox(
+    uid: string,
+    mailboxId: string,
+    ownerUserId?: string | null,
+  ): Promise<CalendarEventRecord | null> {
+    const trimmedUid = uid.trim();
+    const trimmedMailboxId = mailboxId.trim();
+    if (!trimmedUid || !trimmedMailboxId) return null;
+
+    const trimmedOwner = ownerUserId?.trim() || "";
+    const row = trimmedOwner
+      ? await this.#db
+          .prepare(
+            `SELECT e.*
+             FROM calendar_events e
+             INNER JOIN calendars c ON c.id = e.calendar_id
+             WHERE e.uid = ?
+               AND (
+                 c.mailbox_id = ?
+                 OR (c.mailbox_id IS NULL AND c.owner_user_id = ?)
+               )
+             ORDER BY CASE WHEN c.mailbox_id = ? THEN 0 ELSE 1 END, e.updated_at DESC
+             LIMIT 1`,
+          )
+          .bind(trimmedUid, trimmedMailboxId, trimmedOwner, trimmedMailboxId)
+          .first<RawEventRow>()
+      : await this.#db
+          .prepare(
+            `SELECT e.*
+             FROM calendar_events e
+             INNER JOIN calendars c ON c.id = e.calendar_id
+             WHERE e.uid = ? AND c.mailbox_id = ?
+             ORDER BY e.updated_at DESC
+             LIMIT 1`,
+          )
+          .bind(trimmedUid, trimmedMailboxId)
+          .first<RawEventRow>();
+    return row ? mapEvent(row) : null;
+  }
+
+  async recordEventRevision(input: {
+    id?: string;
+    eventId: string;
+    calendarId: string;
+    uid: string;
+    rawIcs: string;
+  }): Promise<CalendarEventRevisionRecord> {
+    const id = input.id ?? createId("crev");
+    const now = nowIso();
+    const sizeBytes = new TextEncoder().encode(input.rawIcs).byteLength;
+    await this.#db
+      .prepare(
+        `INSERT INTO calendar_event_revisions (
+          id, event_id, calendar_id, uid, raw_ics, size_bytes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(id, input.eventId, input.calendarId, input.uid, input.rawIcs, sizeBytes, now)
+      .run();
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_event_revisions WHERE id = ?")
+      .bind(id)
+      .first<RawEventRevisionRow>();
+    if (!row) throw new Error("Failed to load calendar event revision.");
+    return mapEventRevision(row);
+  }
+
+  async listEventRevisions(
+    calendarId: string,
+    limit = 100,
+  ): Promise<CalendarEventRevisionRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 500);
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM calendar_event_revisions
+         WHERE calendar_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .bind(calendarId, safeLimit)
+      .all<RawEventRevisionRow>();
+    return results.map(mapEventRevision);
+  }
+
+  async countEventRevisionsForEvent(eventId: string): Promise<number> {
+    const row = await this.#db
+      .prepare("SELECT COUNT(*) AS cnt FROM calendar_event_revisions WHERE event_id = ?")
+      .bind(eventId)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
+  async pruneEventRevisions(
+    calendarId: string,
+    options: { keepLast?: number; olderThanIso?: string } = {},
+  ): Promise<{ deletedCount: number; remainingCount: number }> {
+    let deletedCount = 0;
+
+    if (options.olderThanIso) {
+      const res = await this.#db
+        .prepare(
+          `DELETE FROM calendar_event_revisions
+           WHERE calendar_id = ? AND created_at < ?`,
+        )
+        .bind(calendarId, options.olderThanIso)
+        .run();
+      deletedCount += res.meta.changes ?? 0;
+    }
+
+    if (options.keepLast !== undefined) {
+      const keep = Math.max(0, Math.trunc(options.keepLast));
+      const res = await this.#db
+        .prepare(
+          `DELETE FROM calendar_event_revisions
+           WHERE calendar_id = ?
+             AND id NOT IN (
+               SELECT id FROM calendar_event_revisions
+               WHERE calendar_id = ?
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?
+             )`,
+        )
+        .bind(calendarId, calendarId, keep)
+        .run();
+      deletedCount += res.meta.changes ?? 0;
+    }
+
+    const rem = await this.#db
+      .prepare("SELECT COUNT(*) AS cnt FROM calendar_event_revisions WHERE calendar_id = ?")
+      .bind(calendarId)
+      .first<{ cnt: number }>();
+    return {
+      deletedCount,
+      remainingCount: Number(rem?.cnt ?? 0),
+    };
   }
 
   // ---- Address Books & Contact Cards ----
@@ -682,6 +1281,168 @@ export class CalendarMeetingRepository {
     return results.map(mapAddressBook);
   }
 
+  async listAddressBooksForUser(userId: string): Promise<AddressBookRecord[]> {
+    const { results } = await this.#db
+      .prepare(
+        `SELECT DISTINCT a.* FROM address_books a
+         LEFT JOIN address_book_grants g
+           ON g.address_book_id = a.id
+           AND (
+             (g.grantee_type = 'user' AND g.grantee_id = ?)
+             OR (
+               g.grantee_type = 'group'
+               AND g.grantee_id IN (SELECT group_id FROM scim_group_members WHERE user_id = ?)
+             )
+           )
+         WHERE a.owner_user_id = ? OR g.id IS NOT NULL
+         ORDER BY a.name ASC`,
+      )
+      .bind(userId, userId, userId)
+      .all<RawAddressBookRow>();
+    return results.map(mapAddressBook);
+  }
+
+  async getAddressBookById(id: string): Promise<AddressBookRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM address_books WHERE id = ?")
+      .bind(id)
+      .first<RawAddressBookRow>();
+    return row ? mapAddressBook(row) : null;
+  }
+
+  async updateAddressBook(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+    },
+  ): Promise<AddressBookRecord | null> {
+    const existing = await this.getAddressBookById(id);
+    if (!existing) return null;
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE address_books SET
+          name = ?,
+          description = ?,
+          ctag = ?,
+          updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.description ?? existing.description,
+        createId("ctag"),
+        now,
+        id,
+      )
+      .run();
+    return this.getAddressBookById(id);
+  }
+
+  async deleteAddressBook(id: string): Promise<boolean> {
+    const res = await this.#db.prepare("DELETE FROM address_books WHERE id = ?").bind(id).run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async getContactCardByUid(addressBookId: string, uid: string): Promise<ContactCardRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND uid = ?")
+      .bind(addressBookId, uid)
+      .first<RawCardRow>();
+    return row ? mapCard(row) : null;
+  }
+
+  async listContactCardsByUidsOrIds(
+    addressBookId: string,
+    keys: string[],
+  ): Promise<ContactCardRecord[]> {
+    const uniqueKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean))).slice(0, 100);
+    if (uniqueKeys.length === 0) return [];
+    const byId = new Map<string, ContactCardRecord>();
+    const chunkSize = 40;
+    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+      const chunk = uniqueKeys.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const { results } = await this.#db
+        .prepare(
+          `SELECT * FROM contact_cards
+           WHERE address_book_id = ?
+             AND (uid IN (${placeholders}) OR id IN (${placeholders}))`,
+        )
+        .bind(addressBookId, ...chunk, ...chunk)
+        .all<RawCardRow>();
+      for (const row of results) {
+        const mapped = mapCard(row);
+        byId.set(mapped.id, mapped);
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  /**
+   * Insert-only contact card creation. Rejects UID collisions atomically without overwriting
+   * existing cards, returning `{ ok: false, reason: "uid_conflict", existingCardId }`.
+   */
+  async createContactCardStrict(input: {
+    id?: string;
+    addressBookId: string;
+    uid?: string;
+    fullName: string;
+    email?: string;
+    phone?: string;
+    organization?: string;
+    rawVcard: string;
+  }): Promise<
+    | { ok: true; card: ContactCardRecord }
+    | { ok: false; reason: "uid_conflict"; existingCardId: string | null }
+  > {
+    const id = input.id ?? createId("crd");
+    const uid = input.uid ?? `${id}@tower.local`;
+    const now = nowIso();
+    const etag = `"${createId("etag")}"`;
+    try {
+      await this.#db
+        .prepare(
+          `INSERT INTO contact_cards (
+            id, address_book_id, uid, full_name, email, phone, organization, raw_vcard, etag, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id,
+          input.addressBookId,
+          uid,
+          input.fullName.trim(),
+          input.email?.trim().toLowerCase() ?? "",
+          input.phone ?? "",
+          input.organization ?? "",
+          input.rawVcard,
+          etag,
+          now,
+          now,
+        )
+        .run();
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const existing = await this.getContactCardByUid(input.addressBookId, uid);
+        return { ok: false, reason: "uid_conflict", existingCardId: existing?.id ?? null };
+      }
+      throw err;
+    }
+
+    await this.#db
+      .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, input.addressBookId)
+      .run();
+
+    const row = await this.#db
+      .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND id = ?")
+      .bind(input.addressBookId, id)
+      .first<RawCardRow>();
+    if (!row) throw new Error("Failed to load created contact card.");
+    return { ok: true, card: mapCard(row) };
+  }
+
   async upsertContactCard(input: {
     id?: string;
     addressBookId: string;
@@ -691,11 +1452,100 @@ export class CalendarMeetingRepository {
     phone?: string;
     organization?: string;
     rawVcard: string;
+    expectedEtag?: string;
   }): Promise<ContactCardRecord> {
     const id = input.id ?? createId("crd");
     const uid = input.uid ?? `${id}@tower.local`;
     const now = nowIso();
     const etag = `"${createId("etag")}"`;
+
+    if (input.expectedEtag !== undefined) {
+      const res = input.id
+        ? await this.#db
+            .prepare(
+              `UPDATE contact_cards SET
+                full_name = ?,
+                email = ?,
+                phone = ?,
+                organization = ?,
+                raw_vcard = ?,
+                etag = ?,
+                updated_at = ?
+               WHERE address_book_id = ? AND id = ? AND etag = ?`,
+            )
+            .bind(
+              input.fullName.trim(),
+              input.email?.trim().toLowerCase() ?? "",
+              input.phone ?? "",
+              input.organization ?? "",
+              input.rawVcard,
+              etag,
+              now,
+              input.addressBookId,
+              input.id,
+              input.expectedEtag,
+            )
+            .run()
+        : await this.#db
+            .prepare(
+              `UPDATE contact_cards SET
+                full_name = ?,
+                email = ?,
+                phone = ?,
+                organization = ?,
+                raw_vcard = ?,
+                etag = ?,
+                updated_at = ?
+               WHERE address_book_id = ? AND uid = ? AND etag = ?`,
+            )
+            .bind(
+              input.fullName.trim(),
+              input.email?.trim().toLowerCase() ?? "",
+              input.phone ?? "",
+              input.organization ?? "",
+              input.rawVcard,
+              etag,
+              now,
+              input.addressBookId,
+              uid,
+              input.expectedEtag,
+            )
+            .run();
+
+      if ((res.meta.changes ?? 0) === 0) {
+        const current = input.id
+          ? await this.#db
+              .prepare("SELECT etag FROM contact_cards WHERE address_book_id = ? AND id = ?")
+              .bind(input.addressBookId, input.id)
+              .first<{ etag: string }>()
+          : await this.#db
+              .prepare("SELECT etag FROM contact_cards WHERE address_book_id = ? AND uid = ?")
+              .bind(input.addressBookId, uid)
+              .first<{ etag: string }>();
+        throw new ContactCardEtagConflictError(
+          "Precondition failed: contact card ETag mismatch.",
+          current?.etag,
+        );
+      }
+
+      await this.#db
+        .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
+        .bind(createId("ctag"), now, input.addressBookId)
+        .run();
+
+      const updatedRow = input.id
+        ? await this.#db
+            .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND id = ?")
+            .bind(input.addressBookId, input.id)
+            .first<RawCardRow>()
+        : await this.#db
+            .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND uid = ?")
+            .bind(input.addressBookId, uid)
+            .first<RawCardRow>();
+      if (!updatedRow) throw new Error("Failed to load updated contact card.");
+      return mapCard(updatedRow);
+    }
+
     await this.#db
       .prepare(
         `INSERT INTO contact_cards (
@@ -724,6 +1574,12 @@ export class CalendarMeetingRepository {
         now,
       )
       .run();
+
+    await this.#db
+      .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, input.addressBookId)
+      .run();
+
     const row = await this.#db
       .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? AND uid = ?")
       .bind(input.addressBookId, uid)
@@ -732,32 +1588,67 @@ export class CalendarMeetingRepository {
     return mapCard(row);
   }
 
-  async listContactCards(addressBookId: string, prefix?: string): Promise<ContactCardRecord[]> {
-    if (prefix && prefix.trim().length > 0) {
-      const pattern = `${prefix.trim().toLowerCase()}%`;
+  async listContactCards(
+    addressBookId: string,
+    q?: string,
+    limit?: number,
+  ): Promise<ContactCardRecord[]> {
+    const safeLimit =
+      limit !== undefined ? Math.min(Math.max(Math.trunc(limit), 1), 5000) : undefined;
+    if (q && q.trim().length > 0) {
+      const pattern = `%${q.trim().toLowerCase()}%`;
+      const sql = `SELECT * FROM contact_cards
+           WHERE address_book_id = ?
+             AND (
+               LOWER(full_name) LIKE ?
+               OR LOWER(email) LIKE ?
+               OR LOWER(organization) LIKE ?
+               OR LOWER(phone) LIKE ?
+             )
+           ORDER BY full_name ASC${safeLimit !== undefined ? " LIMIT ?" : ""}`;
+      const params: unknown[] = [addressBookId, pattern, pattern, pattern, pattern];
+      if (safeLimit !== undefined) params.push(safeLimit);
       const { results } = await this.#db
-        .prepare(
-          `SELECT * FROM contact_cards
-           WHERE address_book_id = ? AND (LOWER(full_name) LIKE ? OR LOWER(email) LIKE ?)
-           ORDER BY full_name ASC`,
-        )
-        .bind(addressBookId, pattern, pattern)
+        .prepare(sql)
+        .bind(...params)
         .all<RawCardRow>();
       return results.map(mapCard);
     }
+    const sql = `SELECT * FROM contact_cards WHERE address_book_id = ? ORDER BY full_name ASC${safeLimit !== undefined ? " LIMIT ?" : ""}`;
+    const params: unknown[] = [addressBookId];
+    if (safeLimit !== undefined) params.push(safeLimit);
     const { results } = await this.#db
-      .prepare("SELECT * FROM contact_cards WHERE address_book_id = ? ORDER BY full_name ASC")
-      .bind(addressBookId)
+      .prepare(sql)
+      .bind(...params)
       .all<RawCardRow>();
     return results.map(mapCard);
   }
 
-  async deleteContactCard(addressBookId: string, cardId: string): Promise<boolean> {
-    const res = await this.#db
-      .prepare("DELETE FROM contact_cards WHERE address_book_id = ? AND id = ?")
-      .bind(addressBookId, cardId)
-      .run();
-    return (res.meta.changes ?? 0) > 0;
+  async deleteContactCard(
+    addressBookId: string,
+    uidOrId: string,
+    expectedEtag?: string,
+  ): Promise<boolean> {
+    const res =
+      expectedEtag !== undefined
+        ? await this.#db
+            .prepare(
+              "DELETE FROM contact_cards WHERE address_book_id = ? AND (id = ? OR uid = ?) AND etag = ?",
+            )
+            .bind(addressBookId, uidOrId, uidOrId, expectedEtag)
+            .run()
+        : await this.#db
+            .prepare("DELETE FROM contact_cards WHERE address_book_id = ? AND (id = ? OR uid = ?)")
+            .bind(addressBookId, uidOrId, uidOrId)
+            .run();
+    const deleted = (res.meta.changes ?? 0) > 0;
+    if (deleted) {
+      await this.#db
+        .prepare("UPDATE address_books SET ctag = ?, updated_at = ? WHERE id = ?")
+        .bind(createId("ctag"), nowIso(), addressBookId)
+        .run();
+    }
+    return deleted;
   }
 
   // ---- Meeting Rooms & Participants ----
@@ -771,6 +1662,7 @@ export class CalendarMeetingRepository {
     provider?: "cloudflare-realtimekit" | "cloudflare-sfu-turn";
     waitingRoomEnabled?: boolean;
     allowGuests?: boolean;
+    passcodeHash?: string | null;
     recordingEnabled?: boolean;
   }): Promise<MeetingRoomRecord> {
     const id = input.id ?? createId("mtg");
@@ -779,8 +1671,8 @@ export class CalendarMeetingRepository {
       .prepare(
         `INSERT INTO meeting_rooms (
           id, title, host_user_id, channel_id, calendar_event_id, provider,
-          status, waiting_room_enabled, allow_guests, recording_enabled, locked, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, 0, ?)`,
+          status, waiting_room_enabled, allow_guests, passcode_hash, recording_enabled, locked, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, 0, ?)`,
       )
       .bind(
         id,
@@ -791,6 +1683,7 @@ export class CalendarMeetingRepository {
         input.provider ?? "cloudflare-realtimekit",
         fromBool(input.waitingRoomEnabled ?? true),
         fromBool(input.allowGuests ?? true),
+        input.passcodeHash ?? null,
         fromBool(input.recordingEnabled ?? false),
         now,
       )
@@ -1177,6 +2070,77 @@ export class CalendarMeetingRepository {
     return mapParticipant(row);
   }
 
+  async countActiveOrWaitingParticipants(meetingId: string): Promise<number> {
+    const row = await this.#db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM meeting_participants
+         WHERE meeting_id = ?
+           AND left_at IS NULL
+           AND admission_state IN ('admitted', 'waiting')`,
+      )
+      .bind(meetingId)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
+  /**
+   * Atomically inserts a new meeting participant ONLY IF the room currently has strictly fewer
+   * than `maxParticipants` active (`admitted` + `waiting`) participants, preventing unbounded
+   * lobby/room growth under concurrent guest joins.
+   */
+  async insertMeetingParticipantIfUnderCapacity(
+    input: {
+      id?: string;
+      meetingId: string;
+      userId?: string | null;
+      displayName: string;
+      role?: MeetingParticipantRecord["role"];
+      admissionState?: MeetingParticipantRecord["admissionState"];
+      guestTokenHash?: string | null;
+      audioMuted?: boolean;
+      videoMuted?: boolean;
+    },
+    maxParticipants = 100,
+  ): Promise<MeetingParticipantRecord | null> {
+    const id = input.id ?? createId("mp");
+    const now = nowIso();
+    const cap = Math.max(1, Math.trunc(maxParticipants));
+    const res = await this.#db
+      .prepare(
+        `INSERT INTO meeting_participants (
+          id, meeting_id, user_id, display_name, role, admission_state, guest_token_hash,
+          audio_muted, video_muted, screen_sharing, joined_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
+        WHERE (
+          SELECT COUNT(*)
+          FROM meeting_participants
+          WHERE meeting_id = ?
+            AND left_at IS NULL
+            AND admission_state IN ('admitted', 'waiting')
+        ) < ?
+        RETURNING *`,
+      )
+      .bind(
+        id,
+        input.meetingId,
+        input.userId ?? null,
+        input.displayName.trim(),
+        input.role ?? "participant",
+        input.admissionState ?? "admitted",
+        input.guestTokenHash ?? null,
+        fromBool(Boolean(input.audioMuted)),
+        fromBool(Boolean(input.videoMuted)),
+        now,
+        input.meetingId,
+        cap,
+      )
+      .run<RawParticipantRow>();
+    const inserted = (res.results ?? [])[0] ?? null;
+    return inserted ? mapParticipant(inserted) : null;
+  }
+
   /**
    * Lightweight single-row SELECT on `meeting_participants` for post-lease re-verification
    * right before minting RealtimeKit media tokens (SEC-08).
@@ -1253,6 +2217,145 @@ export class CalendarMeetingRepository {
         "UPDATE meeting_participants SET admission_state = 'left', left_at = ? WHERE id = ? AND left_at IS NULL",
       )
       .bind(nowIso(), participantId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async leaveMeetingParticipantByIdentity(
+    meetingId: string,
+    input: {
+      userId?: string | null;
+      participantId?: string | null;
+      guestTokenHash?: string | null;
+    },
+  ): Promise<MeetingParticipantRecord | null> {
+    let target: RawParticipantRow | null = null;
+    if (input.participantId) {
+      target = await this.#db
+        .prepare(
+          `SELECT * FROM meeting_participants
+           WHERE meeting_id = ? AND id = ? AND left_at IS NULL
+           LIMIT 1`,
+        )
+        .bind(meetingId, input.participantId)
+        .first<RawParticipantRow>();
+      if (target && input.userId && target.user_id && target.user_id !== input.userId) {
+        return null;
+      }
+      if (
+        target &&
+        !input.userId &&
+        input.guestTokenHash &&
+        target.guest_token_hash !== input.guestTokenHash
+      ) {
+        return null;
+      }
+    } else if (input.userId) {
+      target = await this.#db
+        .prepare(
+          `SELECT * FROM meeting_participants
+           WHERE meeting_id = ? AND user_id = ? AND left_at IS NULL
+           ORDER BY joined_at DESC
+           LIMIT 1`,
+        )
+        .bind(meetingId, input.userId)
+        .first<RawParticipantRow>();
+    } else if (input.guestTokenHash) {
+      target = await this.#db
+        .prepare(
+          `SELECT * FROM meeting_participants
+           WHERE meeting_id = ? AND guest_token_hash = ? AND left_at IS NULL
+           LIMIT 1`,
+        )
+        .bind(meetingId, input.guestTokenHash)
+        .first<RawParticipantRow>();
+    }
+
+    if (!target) return null;
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE meeting_participants
+         SET admission_state = 'left', left_at = ?
+         WHERE id = ? AND left_at IS NULL`,
+      )
+      .bind(now, target.id)
+      .run();
+
+    const updated = await this.#db
+      .prepare("SELECT * FROM meeting_participants WHERE id = ?")
+      .bind(target.id)
+      .first<RawParticipantRow>();
+    return updated ? mapParticipant(updated) : null;
+  }
+
+  async listMeetingParticipants(
+    meetingId: string,
+    options: { includeLeft?: boolean } = {},
+  ): Promise<MeetingParticipantRecord[]> {
+    const sql = options.includeLeft
+      ? "SELECT * FROM meeting_participants WHERE meeting_id = ? ORDER BY joined_at ASC"
+      : "SELECT * FROM meeting_participants WHERE meeting_id = ? AND left_at IS NULL ORDER BY joined_at ASC";
+    const { results } = await this.#db.prepare(sql).bind(meetingId).all<RawParticipantRow>();
+    return results.map(mapParticipant);
+  }
+
+  async updateMeetingRoomSettings(
+    meetingId: string,
+    patch: {
+      title?: string;
+      locked?: boolean;
+      recordingEnabled?: boolean;
+      waitingRoomEnabled?: boolean;
+      allowGuests?: boolean;
+      status?: "idle" | "live" | "ended";
+      endedAt?: string | null;
+    },
+  ): Promise<MeetingRoomRecord | null> {
+    const existing = await this.getMeetingRoomRowOnly(meetingId);
+    if (!existing) return null;
+
+    const nextStatus = patch.status ?? existing.status;
+    let nextEndedAt = patch.endedAt !== undefined ? patch.endedAt : existing.endedAt;
+    if (patch.status === "ended" && nextEndedAt === null) {
+      nextEndedAt = nowIso();
+    }
+
+    await this.#db
+      .prepare(
+        `UPDATE meeting_rooms SET
+          title = ?,
+          locked = ?,
+          recording_enabled = ?,
+          waiting_room_enabled = ?,
+          allow_guests = ?,
+          status = ?,
+          ended_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.title !== undefined ? patch.title.trim() : existing.title,
+        fromBool(patch.locked ?? existing.locked),
+        fromBool(patch.recordingEnabled ?? existing.recordingEnabled),
+        fromBool(patch.waitingRoomEnabled ?? existing.waitingRoomEnabled),
+        fromBool(patch.allowGuests ?? existing.allowGuests),
+        nextStatus,
+        nextEndedAt,
+        meetingId,
+      )
+      .run();
+    return this.getMeetingRoomRowOnly(meetingId);
+  }
+
+  async removeMeetingParticipant(meetingId: string, participantId: string): Promise<boolean> {
+    const res = await this.#db
+      .prepare(
+        `UPDATE meeting_participants
+         SET admission_state = 'denied',
+             left_at = COALESCE(left_at, ?)
+         WHERE meeting_id = ? AND id = ?`,
+      )
+      .bind(nowIso(), meetingId, participantId)
       .run();
     return (res.meta.changes ?? 0) > 0;
   }

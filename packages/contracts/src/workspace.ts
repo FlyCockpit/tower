@@ -124,6 +124,7 @@ export const createAgentIdentityCredentialSchema = z.object({
   kind: z.enum(["api_key", "oauth_client_credentials"]).default("api_key"),
   scopes: z.array(towerScopeSchema).min(1).max(32),
   expiresInDays: z.number().int().min(1).max(MAIL_LIMITS.maxAgentApiKeyLifetimeDays).default(90),
+  collectionGrants: z.record(z.string(), z.enum(["read", "write"])).optional(),
 });
 
 export type CreateAgentIdentityCredentialInput = z.infer<
@@ -316,6 +317,7 @@ export const createMeetingSchema = z.object({
   waitingRoomEnabled: z.boolean().default(true),
   allowGuests: z.boolean().default(true),
   recordingEnabled: z.boolean().default(false),
+  passcode: z.string().trim().min(4).max(64).optional(),
 });
 
 export type CreateMeetingInput = z.infer<typeof createMeetingSchema>;
@@ -413,6 +415,7 @@ export interface ChatMessageView {
   body: string;
   reactions: Array<{ emoji: string; count: number; reactedByMe: boolean }>;
   replyCount: number;
+  editedAt?: string | null;
   createdAt: string;
 }
 
@@ -432,15 +435,23 @@ export interface AgentIdentityView {
     visibility: AgentVisibilityMode;
   }>;
   transportMode: "mcp+stream" | "webhook";
+  webhookUrl?: string | null;
   lastActiveAt: string | null;
 }
 
 export interface CalendarEventView {
   id: string;
+  calendarId?: string;
   etag?: string;
   title: string;
   startsAt: string;
   endsAt: string;
+  allDay?: boolean;
+  timezone?: string;
+  rrule?: string | null;
+  exdates?: string[];
+  privacy?: CalendarPrivacy;
+  hideGuestList?: boolean;
   location: string;
   description: string;
   attendees: Array<{ email: string; status: "accepted" | "tentative" | "declined" | "pending" }>;
@@ -456,6 +467,8 @@ export interface MeetingRoomView {
   waitingRoomEnabled: boolean;
   allowGuests: boolean;
   recordingEnabled: boolean;
+  locked?: boolean;
+  hasPasscode?: boolean;
   joinUrl: string;
   participants: Array<{
     id: string;

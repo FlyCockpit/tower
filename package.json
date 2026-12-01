@@ -15,6 +15,7 @@
     "check-types": "turbo run check-types",
     "test": "turbo run test",
     "test:e2e": "node scripts/e2e-browser.mjs",
+    "test:live-stack": "node scripts/test-live-stack.mjs",
     "lint": "biome lint .",
     "format": "biome format --write .",
     "check": "biome check --write .",

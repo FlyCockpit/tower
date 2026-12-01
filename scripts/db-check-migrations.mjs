@@ -16,7 +16,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MIGRATIONS_LEDGER_TABLE_SQL, splitSqlStatements } from "../packages/db/src/migrations.ts";
-import { INITIAL_SCHEMA_SQL } from "../packages/db/src/schema-sql.ts";
+import { CORE_MIGRATIONS, INITIAL_SCHEMA_SQL } from "../packages/db/src/schema-sql.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const LEGACY_MIGRATIONS_DIR = join(ROOT, "packages", "db", "migrations");
@@ -493,7 +493,7 @@ function main() {
   validateTrackOrdering(coreEntries, "core", true);
   validateTrackOrdering(customEntries, "custom", false);
 
-  // Check 2: Byte-for-byte sync between packages/db/migrations/core/0001_init.sql and schema-sql.ts
+  // Check 2: Byte-for-byte sync between packages/db/migrations/core/*.sql and CORE_MIGRATIONS in schema-sql.ts
   const initEntry = coreEntries.find((e) => e.filename === "0001_init.sql");
   if (!initEntry) {
     errors.push(
@@ -505,6 +505,21 @@ function main() {
     if (Buffer.compare(diskBuf, embeddedBuf) !== 0) {
       errors.push(
         `[Check 2] Byte-for-byte mismatch between packages/db/migrations/core/0001_init.sql (${diskBuf.length} bytes) and INITIAL_SCHEMA_SQL in packages/db/src/schema-sql.ts (${embeddedBuf.length} bytes).`,
+      );
+    }
+  }
+  const embeddedByFile = new Map(CORE_MIGRATIONS.map((m) => [m.filename, m.sql]));
+  for (const entry of coreEntries) {
+    const embedded = embeddedByFile.get(entry.filename);
+    if (embedded === undefined) {
+      errors.push(
+        `[Check 2] Core migration "${entry.relativePath}" is missing from CORE_MIGRATIONS in packages/db/src/schema-sql.ts.`,
+      );
+      continue;
+    }
+    if (Buffer.compare(Buffer.from(entry.sql, "utf8"), Buffer.from(embedded, "utf8")) !== 0) {
+      errors.push(
+        `[Check 2] Byte-for-byte mismatch between ${entry.relativePath} and CORE_MIGRATIONS in packages/db/src/schema-sql.ts.`,
       );
     }
   }
