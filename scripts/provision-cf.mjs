@@ -584,17 +584,31 @@ function extractRealtimeAppsList(json) {
   if (Array.isArray(json?.result)) return json.result;
   if (Array.isArray(json?.data?.apps)) return json.data.apps;
   if (Array.isArray(json?.result?.apps)) return json.result.apps;
+  if (Array.isArray(json?.apps)) return json.apps;
   return [];
 }
 
 function extractRealtimeAppObject(json) {
-  if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
-    return json.data;
+  const candidates = [
+    json?.data?.app,
+    json?.result?.app,
+    json?.app,
+    json?.data,
+    json?.result,
+    json,
+  ];
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      typeof candidate === "object" &&
+      !Array.isArray(candidate) &&
+      typeof candidate.id === "string" &&
+      candidate.id.trim()
+    ) {
+      return candidate;
+    }
   }
-  if (json?.result && typeof json.result === "object" && !Array.isArray(json.result)) {
-    return json.result;
-  }
-  return json && typeof json === "object" ? json : null;
+  return null;
 }
 
 function readRuntimeEnv(name) {
