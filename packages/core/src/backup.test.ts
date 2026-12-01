@@ -485,7 +485,7 @@ describe("@tower/core encrypted backups & deletion ledger replay", () => {
 
     // 10. Tampered single chunk fails incremental verification
     const tamperedEnv = structuredClone(chunk1.envelope);
-    tamperedEnv.ct = `A${tamperedEnv.ct.slice(1)}`;
+    tamperedEnv.ct = `${tamperedEnv.ct.startsWith("A") ? "B" : "A"}${tamperedEnv.ct.slice(1)}`;
     const chunkMeta1 = signedManifest.chunks[1];
     if (!chunkMeta1) throw new Error("missing chunkMeta1");
     const tamperedSingle = await verifySingleBackupChunk(
