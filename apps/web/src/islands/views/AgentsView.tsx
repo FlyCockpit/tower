@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 
 interface AgentsViewProps {
   agents: AgentIdentityView[];
@@ -51,6 +52,8 @@ const AGENT_SCOPE_OPTIONS: readonly TowerScope[] = TOWER_SCOPES.filter(
 );
 
 export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: AgentsViewProps) {
+  // Live agents hydrated via towerRpc.agents.list() (falls back to workspace snapshot prop until loaded)
+  const [liveAgents, setLiveAgents] = useState<AgentWithWebhook[] | null>(null);
   // Local overrides when editing policy via PATCH /api/v1/agents/:id
   const [agentOverrides, setAgentOverrides] = useState<Record<string, AgentWithWebhook>>({});
   const [banner, setBanner] = useState<{ tone: "success" | "error"; message: string } | null>(null);
@@ -61,6 +64,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
   const [handle, setHandle] = useState("");
   const [description, setDescription] = useState("");
   const [mailboxAddress, setMailboxAddress] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Credentials Modal state
@@ -106,13 +110,28 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     }
   }, []);
 
+  const refreshAgents = useCallback(async () => {
+    try {
+      const data = await towerRpc.agents.list();
+      if (Array.isArray(data.agents)) {
+        setLiveAgents(data.agents as unknown as AgentWithWebhook[]);
+      }
+    } catch {
+      // Keep prop snapshot gracefully on transient network failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAgents();
+  }, [refreshAgents]);
+
   const mergedAgents = useMemo<AgentWithWebhook[]>(
     () =>
-      agents.map((ag) => {
+      (liveAgents ?? agents).map((ag) => {
         const override = agentOverrides[ag.id];
         return override ? { ...ag, ...override, paused: ag.paused } : ag;
       }),
-    [agents, agentOverrides],
+    [liveAgents, agents, agentOverrides],
   );
 
   const mcpEndpointUrl = origin ? `${origin}/mcp` : "/mcp";
@@ -147,22 +166,56 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     onSuccess();
   }
 
+  async function handleTogglePause(agentId: string, paused: boolean) {
+    await onTogglePause(agentId, paused);
+    await refreshAgents();
+  }
+
   async function handleCreate(e: SyntheticEvent) {
     e.preventDefault();
-    if (!displayName.trim() || !handle.trim() || saving) return;
+    const trimmedName = displayName.trim();
+    const normalizedHandle = handle.trim().toLowerCase();
+    const trimmedDescription = description.trim();
+    const trimmedMailbox = mailboxAddress.trim();
+    if (!trimmedName || !normalizedHandle || saving) return;
+
     setSaving(true);
+    setCreateError(null);
     try {
-      await onCreateAgent({
-        displayName: displayName.trim(),
-        handle: handle.trim().toLowerCase(),
-        description: description.trim(),
-        mailboxAddress: mailboxAddress.trim() || undefined,
-      });
+      const derivedHandle = trimmedName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^[-_]+|[-_]+$/g, "")
+        .slice(0, 32);
+
+      if (!trimmedMailbox && normalizedHandle === derivedHandle) {
+        const created = await towerRpc.agents.create({
+          name: trimmedName,
+          ...(trimmedDescription ? { description: trimmedDescription } : {}),
+        });
+        const rawAgent = created.agent as { handle?: unknown } | undefined;
+        const createdHandle =
+          typeof rawAgent?.handle === "string" && rawAgent.handle.length > 0
+            ? rawAgent.handle
+            : normalizedHandle;
+        await refreshAgents();
+        onNotify?.(`Created @${createdHandle} with default-deny room access.`, "success");
+      } else {
+        await onCreateAgent({
+          displayName: trimmedName,
+          handle: normalizedHandle,
+          description: trimmedDescription,
+          mailboxAddress: trimmedMailbox || undefined,
+        });
+        await refreshAgents();
+      }
       setDisplayName("");
       setHandle("");
       setDescription("");
       setMailboxAddress("");
       setCreateOpen(false);
+    } catch (err) {
+      setCreateError(getOrpcErrorMessage(err, "Unable to create agent identity."));
     } finally {
       setSaving(false);
     }
@@ -173,21 +226,13 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     setCredsLoading(true);
     setCredError(null);
     try {
-      const res = await fetch(`/api/v1/agents/${encodeURIComponent(agentId)}/credentials`, {
-        headers: { Accept: "application/json" },
-      });
-      const data = (await res.json().catch(() => null)) as {
-        credentials?: AgentCredentialItem[];
-        error?: string;
-      } | null;
-      if (!res.ok) {
-        setCredError(data?.error ?? "Unable to load agent credentials.");
-        setCredentials([]);
-        return;
-      }
-      setCredentials(Array.isArray(data?.credentials) ? data.credentials : []);
-    } catch {
-      setCredError("Network error while loading credentials.");
+      const data = await towerRpc.agents.keys.list({ agentId });
+      setCredentials(
+        Array.isArray(data.keys) ? (data.keys as unknown as AgentCredentialItem[]) : [],
+      );
+    } catch (err) {
+      setCredError(getOrpcErrorMessage(err, "Unable to load agent credentials."));
+      setCredentials([]);
     } finally {
       setCredsLoading(false);
     }
@@ -447,7 +492,14 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
             scoped Bearer credentials, and Remote MCP / WebSocket stream access.
           </p>
         </div>
-        <Button variant="primary" size="touch" onClick={() => setCreateOpen(true)}>
+        <Button
+          variant="primary"
+          size="touch"
+          onClick={() => {
+            setCreateError(null);
+            setCreateOpen(true);
+          }}
+        >
           <Plus className="size-4" aria-hidden="true" />
           <span>New Agent Identity</span>
         </Button>
@@ -500,7 +552,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                 variant={agent.paused ? "primary" : "outline"}
                 size="sm"
                 className="min-h-11"
-                onClick={() => onTogglePause(agent.id, !agent.paused)}
+                onClick={() => void handleTogglePause(agent.id, !agent.paused)}
               >
                 {agent.paused ? (
                   <>
@@ -710,6 +762,14 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
             </div>
 
             <div className="mt-4 space-y-3">
+              {createError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                >
+                  {createError}
+                </div>
+              )}
               <label className="block text-xs font-medium text-foreground">
                 Display name
                 <input

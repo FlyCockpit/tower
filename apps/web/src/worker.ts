@@ -36,6 +36,7 @@ import {
   parseInboundFeedbackReport,
   parseMimeMessage,
   parseTrustedAuthResults,
+  type RealtimeKitProviderConfig,
   type ResendTransportConfig,
   type ResolvedKekRing,
   type RuleOperator,
@@ -54,6 +55,7 @@ import {
   signBackupManifest,
   signSiemBatch,
   signWebhookPayload,
+  stopRealtimeRecording,
   toBase64,
   tokenizeForBayes,
   transition,
@@ -6150,6 +6152,7 @@ export default {
 
     const db = runtimeEnv.TOWER_DB;
     const mailRepo = new MailRepository(db);
+    const calRepo = new CalendarMeetingRepository(db);
     const idpOpsRepo = new IdpOpsRepository(db);
 
     // 3. Wake expired snoozes.
@@ -6169,6 +6172,120 @@ export default {
       console.error(
         JSON.stringify({
           event: "scheduled.mail.wake_snoozes_error",
+          error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
+        }),
+      );
+    }
+
+    // 3b. Sweep empty live meetings that have been idle for >= 15 minutes.
+    try {
+      const sweepResult = await calRepo.sweepIdleEmptyMeetings(15, new Date(nowMs));
+      const endedIds = [...sweepResult.endedAdhocIds, ...sweepResult.endedExpiredScheduledIds];
+      const pausedIds = sweepResult.pausedScheduledIds;
+      const allSweptIds = [...endedIds, ...pausedIds];
+
+      if (allSweptIds.length > 0) {
+        const appId = runtimeEnv.CF_REALTIME_APP_ID?.trim();
+        const apiToken = runtimeEnv.CF_REALTIME_API_TOKEN?.trim();
+        const accountId = runtimeEnv.CF_ACCOUNT_ID?.trim();
+        const rtkConfig: RealtimeKitProviderConfig | null =
+          appId && apiToken
+            ? accountId
+              ? {
+                  auth: { kind: "bearer", apiToken },
+                  accountId,
+                  appId,
+                }
+              : {
+                  auth: { kind: "basic", organizationId: appId, apiKey: apiToken },
+                }
+            : null;
+
+        const broadcastSweptMeeting = async (
+          meetingId: string,
+          action: "end_meeting" | "pause_meeting",
+          status: "ended" | "idle",
+        ): Promise<void> => {
+          const hub = runtimeEnv.MEETING_ROOM_HUB;
+          if (!hub || typeof hub.idFromName !== "function" || typeof hub.get !== "function") {
+            return;
+          }
+          try {
+            const stub = hub.get(hub.idFromName(meetingId));
+            await stub.fetch("https://meeting-hub.internal/broadcast", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                type: "meeting.moderated",
+                meetingId,
+                action,
+                reason: "auto_idle_empty_sweep",
+                recordingEnabled: false,
+                status,
+              }),
+            });
+          } catch {
+            // Best-effort realtime broadcast; D1 state is already persisted
+          }
+        };
+
+        const endedSet = new Set(endedIds);
+        for (const roomId of allSweptIds) {
+          const isEnded = endedSet.has(roomId);
+          try {
+            const recordings = await calRepo.listMeetingRecordings(roomId);
+            for (const rec of recordings) {
+              if (rec.status !== "recording") continue;
+              if (rec.providerRecordingId && rtkConfig) {
+                await stopRealtimeRecording(rtkConfig, rec.providerRecordingId).catch(() => {});
+              }
+              await calRepo.updateMeetingRecording(rec.id, {
+                status: "processing",
+                endedAt: cutoffIso,
+              });
+            }
+          } catch (recErr) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled.meetings.stop_recording_error",
+                meetingId: roomId,
+                error: recErr instanceof Error ? recErr.message.slice(0, 200) : "Unknown error",
+              }),
+            );
+          }
+
+          if (isEnded) {
+            await db
+              .prepare(
+                "UPDATE chat_channels SET active_huddle_id = NULL, updated_at = ? WHERE active_huddle_id = ?",
+              )
+              .bind(cutoffIso, roomId)
+              .run()
+              .catch(() => {});
+          }
+
+          await broadcastSweptMeeting(
+            roomId,
+            isEnded ? "end_meeting" : "pause_meeting",
+            isEnded ? "ended" : "idle",
+          );
+        }
+
+        console.info(
+          JSON.stringify({
+            event: "scheduled.meetings.idle_sweep",
+            cron: controller.cron,
+            cutoffIso,
+            endedAdhocCount: sweepResult.endedAdhocIds.length,
+            endedExpiredScheduledCount: sweepResult.endedExpiredScheduledIds.length,
+            pausedScheduledCount: sweepResult.pausedScheduledIds.length,
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "scheduled.meetings.idle_sweep_error",
           error: err instanceof Error ? err.message.slice(0, 200) : "Unknown database error",
         }),
       );

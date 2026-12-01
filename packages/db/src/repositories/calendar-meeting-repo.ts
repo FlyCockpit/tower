@@ -41,6 +41,41 @@ export class CalendarEventConflictError extends Error {
   }
 }
 
+export class CalendarTaskConflictError extends Error {
+  readonly status = 412 as const;
+  readonly code = "CALENDAR_TASK_CONFLICT" as const;
+  readonly existingTaskId?: string;
+
+  constructor(message = "Calendar task UID or href already exists.", existingTaskId?: string) {
+    super(message);
+    this.name = "CalendarTaskConflictError";
+    this.existingTaskId = existingTaskId;
+  }
+}
+
+export type CalendarTaskStatus = "NEEDS-ACTION" | "IN-PROCESS" | "COMPLETED" | "CANCELLED";
+
+export interface CalendarTaskRecord {
+  id: string;
+  calendarId: string;
+  ownerUserId: string;
+  uid: string;
+  davHref: string | null;
+  summary: string;
+  description: string;
+  status: CalendarTaskStatus;
+  priority: number;
+  dueAt: string | null;
+  completedAt: string | null;
+  percentComplete: number;
+  timezone: string;
+  rrule: string | null;
+  rawIcs: string | null;
+  etag: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export class ContactCardEtagConflictError extends Error {
   readonly status = 412 as const;
   readonly code = "ETAG_MISMATCH" as const;
@@ -159,9 +194,49 @@ export interface MeetingRoomRecord {
   waitingRoomEnabled: boolean;
   allowGuests: boolean;
   recordingEnabled: boolean;
+  transcriptionEnabled?: boolean;
   locked: boolean;
+  lastActivityAt?: string | null;
+  scheduledEndAt?: string | null;
   createdAt: string;
   endedAt: string | null;
+}
+
+export type MeetingRecordingStatus = "recording" | "processing" | "ready" | "failed";
+export type MeetingTranscriptStatus = "disabled" | "pending" | "processing" | "ready" | "failed";
+
+export interface MeetingRecordingRecord {
+  id: string;
+  meetingId: string;
+  providerRecordingId: string | null;
+  status: MeetingRecordingStatus;
+  r2ObjectKey: string | null;
+  dekWrapped: string | null;
+  sizeBytes: number;
+  durationSeconds: number;
+  mimeType: string;
+  transcriptStatus: MeetingTranscriptStatus;
+  transcriptTextEncrypted: string | null;
+  transcriptDekWrapped: string | null;
+  transcriptSummaryEncrypted: string | null;
+  transcriptLanguage: string | null;
+  transcriptError: string | null;
+  createdByUserId: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MeetingRecordingWithMeetingTitle extends MeetingRecordingRecord {
+  meetingTitle: string;
+  meetingHostUserId: string;
+}
+
+export interface SweepIdleEmptyMeetingsResult {
+  endedAdhocIds: string[];
+  pausedScheduledIds: string[];
+  endedExpiredScheduledIds: string[];
 }
 
 export interface MeetingParticipantRecord {
@@ -300,9 +375,56 @@ interface RawMeetingRow {
   waiting_room_enabled: number;
   allow_guests: number;
   recording_enabled: number;
+  transcription_enabled?: number;
   locked: number;
+  last_activity_at?: string | null;
+  scheduled_end_at?: string | null;
   created_at: string;
   ended_at: string | null;
+}
+
+interface RawMeetingRecordingRow {
+  id: string;
+  meeting_id: string;
+  provider_recording_id: string | null;
+  status: MeetingRecordingStatus;
+  r2_object_key: string | null;
+  dek_wrapped: string | null;
+  size_bytes: number;
+  duration_seconds: number;
+  mime_type: string;
+  transcript_status: MeetingTranscriptStatus;
+  transcript_text_encrypted: string | null;
+  transcript_dek_wrapped: string | null;
+  transcript_summary_encrypted: string | null;
+  transcript_language: string | null;
+  transcript_error: string | null;
+  created_by_user_id: string | null;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawCalendarTaskRow {
+  id: string;
+  calendar_id: string;
+  owner_user_id: string;
+  uid: string;
+  dav_href: string | null;
+  summary: string;
+  description: string;
+  status: CalendarTaskStatus;
+  priority: number;
+  due_at: string | null;
+  completed_at: string | null;
+  percent_complete: number;
+  timezone: string;
+  rrule: string | null;
+  raw_ics: string | null;
+  etag: string;
+  created_at: string;
+  updated_at: string;
 }
 
 interface RawParticipantRow {
@@ -445,9 +567,60 @@ function mapMeeting(row: RawMeetingRow): MeetingRoomRecord {
     waitingRoomEnabled: toBool(row.waiting_room_enabled),
     allowGuests: toBool(row.allow_guests),
     recordingEnabled: toBool(row.recording_enabled),
+    transcriptionEnabled: toBool(row.transcription_enabled ?? 0),
     locked: toBool(row.locked),
+    lastActivityAt: row.last_activity_at ?? null,
+    scheduledEndAt: row.scheduled_end_at ?? null,
     createdAt: row.created_at,
     endedAt: row.ended_at,
+  };
+}
+
+function mapMeetingRecording(row: RawMeetingRecordingRow): MeetingRecordingRecord {
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    providerRecordingId: row.provider_recording_id ?? null,
+    status: row.status,
+    r2ObjectKey: row.r2_object_key ?? null,
+    dekWrapped: row.dek_wrapped ?? null,
+    sizeBytes: Number(row.size_bytes ?? 0),
+    durationSeconds: Number(row.duration_seconds ?? 0),
+    mimeType: row.mime_type,
+    transcriptStatus: row.transcript_status,
+    transcriptTextEncrypted: row.transcript_text_encrypted ?? null,
+    transcriptDekWrapped: row.transcript_dek_wrapped ?? null,
+    transcriptSummaryEncrypted: row.transcript_summary_encrypted ?? null,
+    transcriptLanguage: row.transcript_language ?? null,
+    transcriptError: row.transcript_error ?? null,
+    createdByUserId: row.created_by_user_id ?? null,
+    startedAt: row.started_at,
+    endedAt: row.ended_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapTask(row: RawCalendarTaskRow): CalendarTaskRecord {
+  return {
+    id: row.id,
+    calendarId: row.calendar_id,
+    ownerUserId: row.owner_user_id,
+    uid: row.uid,
+    davHref: row.dav_href ?? null,
+    summary: row.summary,
+    description: row.description,
+    status: row.status,
+    priority: Number(row.priority ?? 0),
+    dueAt: row.due_at ?? null,
+    completedAt: row.completed_at ?? null,
+    percentComplete: Number(row.percent_complete ?? 0),
+    timezone: row.timezone,
+    rrule: row.rrule ?? null,
+    rawIcs: row.raw_ics ?? null,
+    etag: row.etag,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -2065,6 +2238,8 @@ export class CalendarMeetingRepository {
     allowGuests?: boolean;
     passcodeHash?: string | null;
     recordingEnabled?: boolean;
+    transcriptionEnabled?: boolean;
+    scheduledEndAt?: string | null;
   }): Promise<MeetingRoomRecord> {
     const id = input.id ?? createId("mtg");
     const now = nowIso();
@@ -2072,8 +2247,9 @@ export class CalendarMeetingRepository {
       .prepare(
         `INSERT INTO meeting_rooms (
           id, title, host_user_id, channel_id, calendar_event_id, provider,
-          status, waiting_room_enabled, allow_guests, passcode_hash, recording_enabled, locked, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, 0, ?)`,
+          status, waiting_room_enabled, allow_guests, passcode_hash,
+          recording_enabled, transcription_enabled, locked, last_activity_at, scheduled_end_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
       )
       .bind(
         id,
@@ -2086,6 +2262,9 @@ export class CalendarMeetingRepository {
         fromBool(input.allowGuests ?? true),
         input.passcodeHash ?? null,
         fromBool(input.recordingEnabled ?? false),
+        fromBool(input.transcriptionEnabled ?? false),
+        now,
+        input.scheduledEndAt ?? null,
         now,
       )
       .run();
@@ -2095,6 +2274,14 @@ export class CalendarMeetingRepository {
       .first<RawMeetingRow>();
     if (!row) throw new Error("Failed to load created meeting room.");
     return mapMeeting(row);
+  }
+
+  async touchMeetingActivity(meetingId: string, at: string = nowIso()): Promise<boolean> {
+    const res = await this.#db
+      .prepare("UPDATE meeting_rooms SET last_activity_at = ? WHERE id = ?")
+      .bind(at, meetingId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
   }
 
   /**
@@ -2316,10 +2503,17 @@ export class CalendarMeetingRepository {
     id: string,
     status: "idle" | "live" | "ended",
   ): Promise<MeetingRoomRecord | null> {
-    const endedAt = status === "ended" ? nowIso() : null;
+    const now = nowIso();
+    const endedAt = status === "ended" ? now : null;
     await this.#db
-      .prepare("UPDATE meeting_rooms SET status = ?, ended_at = COALESCE(?, ended_at) WHERE id = ?")
-      .bind(status, endedAt, id)
+      .prepare(
+        `UPDATE meeting_rooms
+         SET status = ?,
+             ended_at = COALESCE(?, ended_at),
+             last_activity_at = ?
+         WHERE id = ?`,
+      )
+      .bind(status, endedAt, now, id)
       .run();
     const row = await this.#db
       .prepare("SELECT * FROM meeting_rooms WHERE id = ?")
@@ -2377,6 +2571,7 @@ export class CalendarMeetingRepository {
         .bind(target.id)
         .first<RawParticipantRow>();
       if (!persisted) throw new Error("Failed to load meeting participant.");
+      await this.touchMeetingActivity(input.meetingId);
       return mapParticipant(persisted);
     };
 
@@ -2468,6 +2663,7 @@ export class CalendarMeetingRepository {
       .bind(id)
       .first<RawParticipantRow>();
     if (!row) throw new Error("Failed to load meeting participant.");
+    await this.touchMeetingActivity(input.meetingId, now);
     return mapParticipant(row);
   }
 
@@ -2539,6 +2735,9 @@ export class CalendarMeetingRepository {
       )
       .run<RawParticipantRow>();
     const inserted = (res.results ?? [])[0] ?? null;
+    if (inserted) {
+      await this.touchMeetingActivity(input.meetingId, now);
+    }
     return inserted ? mapParticipant(inserted) : null;
   }
 
@@ -2605,6 +2804,7 @@ export class CalendarMeetingRepository {
       .bind(status, meetingId, participantId)
       .run();
     if ((res.meta.changes ?? 0) === 0) return null;
+    await this.touchMeetingActivity(meetingId);
     const row = await this.#db
       .prepare("SELECT * FROM meeting_participants WHERE meeting_id = ? AND id = ?")
       .bind(meetingId, participantId)
@@ -2613,13 +2813,23 @@ export class CalendarMeetingRepository {
   }
 
   async leaveMeetingParticipant(participantId: string): Promise<boolean> {
+    const now = nowIso();
     const res = await this.#db
       .prepare(
         "UPDATE meeting_participants SET admission_state = 'left', left_at = ? WHERE id = ? AND left_at IS NULL",
       )
-      .bind(nowIso(), participantId)
+      .bind(now, participantId)
       .run();
-    return (res.meta.changes ?? 0) > 0;
+    const changed = (res.meta.changes ?? 0) > 0;
+    if (changed) {
+      await this.#db
+        .prepare(
+          "UPDATE meeting_rooms SET last_activity_at = ? WHERE id = (SELECT meeting_id FROM meeting_participants WHERE id = ?)",
+        )
+        .bind(now, participantId)
+        .run();
+    }
+    return changed;
   }
 
   async leaveMeetingParticipantByIdentity(
@@ -2682,6 +2892,7 @@ export class CalendarMeetingRepository {
       )
       .bind(now, target.id)
       .run();
+    await this.touchMeetingActivity(meetingId, now);
 
     const updated = await this.#db
       .prepare("SELECT * FROM meeting_participants WHERE id = ?")
@@ -2707,20 +2918,27 @@ export class CalendarMeetingRepository {
       title?: string;
       locked?: boolean;
       recordingEnabled?: boolean;
+      transcriptionEnabled?: boolean;
       waitingRoomEnabled?: boolean;
       allowGuests?: boolean;
       status?: "idle" | "live" | "ended";
+      lastActivityAt?: string | null;
+      scheduledEndAt?: string | null;
       endedAt?: string | null;
     },
   ): Promise<MeetingRoomRecord | null> {
     const existing = await this.getMeetingRoomRowOnly(meetingId);
     if (!existing) return null;
 
+    const now = nowIso();
     const nextStatus = patch.status ?? existing.status;
     let nextEndedAt = patch.endedAt !== undefined ? patch.endedAt : existing.endedAt;
     if (patch.status === "ended" && nextEndedAt === null) {
-      nextEndedAt = nowIso();
+      nextEndedAt = now;
     }
+    const nextLastActivityAt = patch.lastActivityAt !== undefined ? patch.lastActivityAt : now;
+    const nextScheduledEndAt =
+      patch.scheduledEndAt !== undefined ? patch.scheduledEndAt : (existing.scheduledEndAt ?? null);
 
     await this.#db
       .prepare(
@@ -2728,9 +2946,12 @@ export class CalendarMeetingRepository {
           title = ?,
           locked = ?,
           recording_enabled = ?,
+          transcription_enabled = ?,
           waiting_room_enabled = ?,
           allow_guests = ?,
           status = ?,
+          last_activity_at = ?,
+          scheduled_end_at = ?,
           ended_at = ?
          WHERE id = ?`,
       )
@@ -2738,9 +2959,12 @@ export class CalendarMeetingRepository {
         patch.title !== undefined ? patch.title.trim() : existing.title,
         fromBool(patch.locked ?? existing.locked),
         fromBool(patch.recordingEnabled ?? existing.recordingEnabled),
+        fromBool(patch.transcriptionEnabled ?? existing.transcriptionEnabled ?? false),
         fromBool(patch.waitingRoomEnabled ?? existing.waitingRoomEnabled),
         fromBool(patch.allowGuests ?? existing.allowGuests),
         nextStatus,
+        nextLastActivityAt,
+        nextScheduledEndAt,
         nextEndedAt,
         meetingId,
       )
@@ -2749,6 +2973,7 @@ export class CalendarMeetingRepository {
   }
 
   async removeMeetingParticipant(meetingId: string, participantId: string): Promise<boolean> {
+    const now = nowIso();
     const res = await this.#db
       .prepare(
         `UPDATE meeting_participants
@@ -2756,8 +2981,724 @@ export class CalendarMeetingRepository {
              left_at = COALESCE(left_at, ?)
          WHERE meeting_id = ? AND id = ?`,
       )
-      .bind(nowIso(), meetingId, participantId)
+      .bind(now, meetingId, participantId)
       .run();
-    return (res.meta.changes ?? 0) > 0;
+    const changed = (res.meta.changes ?? 0) > 0;
+    if (changed) {
+      await this.touchMeetingActivity(meetingId, now);
+    }
+    return changed;
+  }
+
+  /**
+   * Sweeps `live` meeting rooms that have zero active (`admitted` or `waiting`, `left_at IS NULL`)
+   * participants and have been idle for at least `idleMinutes` since `COALESCE(last_activity_at, created_at)`:
+   * - Ad-hoc rooms (no `scheduled_end_at` and no linked calendar event): transitioned to `ended` (`recording_enabled = 0`).
+   * - Scheduled/recurring rooms (explicit `scheduled_end_at` or linked `calendar_events.ends_at`):
+   *   - If past `effective_scheduled_end_at` (and not recurring): transitioned to `ended`.
+   *   - Otherwise: paused back to `idle` (`recording_enabled = 0`) so the room link stays reusable under `MEETING_ROOM_MACHINE`.
+   */
+  async sweepIdleEmptyMeetings(
+    idleMinutes = 15,
+    now: Date | string = new Date(),
+  ): Promise<SweepIdleEmptyMeetingsResult> {
+    const nowDate = typeof now === "string" ? new Date(now) : now;
+    const effectiveNowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
+    const nowIsoStr = new Date(effectiveNowMs).toISOString();
+    const safeIdleMinutes = Math.max(0, Number.isFinite(idleMinutes) ? idleMinutes : 15);
+    const cutoffIso = new Date(effectiveNowMs - safeIdleMinutes * 60_000).toISOString();
+
+    const { results } = await this.#db
+      .prepare(
+        `SELECT m.id,
+                m.scheduled_end_at AS direct_scheduled_end_at,
+                COALESCE(m.scheduled_end_at, ce.ends_at) AS effective_scheduled_end_at,
+                ce.rrule AS calendar_event_rrule
+         FROM meeting_rooms m
+         LEFT JOIN calendar_events ce ON ce.id = m.calendar_event_id
+         WHERE m.status = 'live'
+           AND COALESCE(m.last_activity_at, m.created_at) <= ?
+           AND NOT EXISTS (
+             SELECT 1
+             FROM meeting_participants p
+             WHERE p.meeting_id = m.id
+               AND p.left_at IS NULL
+               AND p.admission_state IN ('admitted', 'waiting')
+           )
+         ORDER BY m.created_at ASC`,
+      )
+      .bind(cutoffIso)
+      .all<{
+        id: string;
+        direct_scheduled_end_at: string | null;
+        effective_scheduled_end_at: string | null;
+        calendar_event_rrule: string | null;
+      }>();
+
+    const endedAdhocIds: string[] = [];
+    const pausedScheduledIds: string[] = [];
+    const endedExpiredScheduledIds: string[] = [];
+
+    for (const row of results) {
+      const hasSchedule =
+        row.effective_scheduled_end_at !== null || row.calendar_event_rrule !== null;
+
+      if (!hasSchedule) {
+        const res = await this.#db
+          .prepare(
+            `UPDATE meeting_rooms
+             SET status = 'ended',
+                 recording_enabled = 0,
+                 ended_at = COALESCE(ended_at, ?)
+             WHERE id = ?
+               AND status = 'live'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM meeting_participants p
+                 WHERE p.meeting_id = meeting_rooms.id
+                   AND p.left_at IS NULL
+                   AND p.admission_state IN ('admitted', 'waiting')
+               )`,
+          )
+          .bind(nowIsoStr, row.id)
+          .run();
+        if ((res.meta.changes ?? 0) > 0) {
+          endedAdhocIds.push(row.id);
+        }
+        continue;
+      }
+
+      const isRecurringWithoutExplicitEnd =
+        row.calendar_event_rrule !== null && row.direct_scheduled_end_at === null;
+      const isExpired =
+        !isRecurringWithoutExplicitEnd &&
+        row.effective_scheduled_end_at !== null &&
+        nowIsoStr > row.effective_scheduled_end_at;
+
+      if (isExpired) {
+        const res = await this.#db
+          .prepare(
+            `UPDATE meeting_rooms
+             SET status = 'ended',
+                 recording_enabled = 0,
+                 ended_at = COALESCE(ended_at, ?)
+             WHERE id = ?
+               AND status = 'live'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM meeting_participants p
+                 WHERE p.meeting_id = meeting_rooms.id
+                   AND p.left_at IS NULL
+                   AND p.admission_state IN ('admitted', 'waiting')
+               )`,
+          )
+          .bind(nowIsoStr, row.id)
+          .run();
+        if ((res.meta.changes ?? 0) > 0) {
+          endedExpiredScheduledIds.push(row.id);
+        }
+      } else {
+        const res = await this.#db
+          .prepare(
+            `UPDATE meeting_rooms
+             SET status = 'idle',
+                 recording_enabled = 0
+             WHERE id = ?
+               AND status = 'live'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM meeting_participants p
+                 WHERE p.meeting_id = meeting_rooms.id
+                   AND p.left_at IS NULL
+                   AND p.admission_state IN ('admitted', 'waiting')
+               )`,
+          )
+          .bind(row.id)
+          .run();
+        if ((res.meta.changes ?? 0) > 0) {
+          pausedScheduledIds.push(row.id);
+        }
+      }
+    }
+
+    return {
+      endedAdhocIds,
+      pausedScheduledIds,
+      endedExpiredScheduledIds,
+    };
+  }
+
+  // ---- Meeting Recordings & Encrypted Whisper Transcripts ----
+
+  async createMeetingRecording(input: {
+    id?: string;
+    meetingId: string;
+    providerRecordingId?: string | null;
+    status?: MeetingRecordingStatus;
+    r2ObjectKey?: string | null;
+    dekWrapped?: string | null;
+    sizeBytes?: number;
+    durationSeconds?: number;
+    mimeType?: string;
+    transcriptStatus?: MeetingTranscriptStatus;
+    transcriptTextEncrypted?: string | null;
+    transcriptDekWrapped?: string | null;
+    transcriptSummaryEncrypted?: string | null;
+    transcriptLanguage?: string | null;
+    transcriptError?: string | null;
+    createdByUserId?: string | null;
+    startedAt?: string;
+    endedAt?: string | null;
+  }): Promise<MeetingRecordingRecord> {
+    const id = input.id ?? createId("mrec");
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO meeting_recordings (
+          id, meeting_id, provider_recording_id, status, r2_object_key, dek_wrapped,
+          size_bytes, duration_seconds, mime_type,
+          transcript_status, transcript_text_encrypted, transcript_dek_wrapped,
+          transcript_summary_encrypted, transcript_language, transcript_error,
+          created_by_user_id, started_at, ended_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        input.meetingId,
+        input.providerRecordingId ?? null,
+        input.status ?? "recording",
+        input.r2ObjectKey ?? null,
+        input.dekWrapped ?? null,
+        Math.max(0, Math.trunc(input.sizeBytes ?? 0)),
+        Math.max(0, Math.trunc(input.durationSeconds ?? 0)),
+        input.mimeType ?? "video/mp4",
+        input.transcriptStatus ?? "disabled",
+        input.transcriptTextEncrypted ?? null,
+        input.transcriptDekWrapped ?? null,
+        input.transcriptSummaryEncrypted ?? null,
+        input.transcriptLanguage ?? null,
+        input.transcriptError ?? null,
+        input.createdByUserId ?? null,
+        input.startedAt ?? now,
+        input.endedAt ?? null,
+        now,
+        now,
+      )
+      .run();
+    const record = await this.getMeetingRecordingById(id);
+    if (!record) throw new Error("Failed to load created meeting recording.");
+    return record;
+  }
+
+  async getMeetingRecordingById(id: string): Promise<MeetingRecordingRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM meeting_recordings WHERE id = ?")
+      .bind(id)
+      .first<RawMeetingRecordingRow>();
+    return row ? mapMeetingRecording(row) : null;
+  }
+
+  async getMeetingRecordingByProviderId(
+    providerRecordingId: string,
+  ): Promise<MeetingRecordingRecord | null> {
+    const trimmed = providerRecordingId.trim();
+    if (!trimmed) return null;
+    const row = await this.#db
+      .prepare(
+        "SELECT * FROM meeting_recordings WHERE provider_recording_id = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .bind(trimmed)
+      .first<RawMeetingRecordingRow>();
+    return row ? mapMeetingRecording(row) : null;
+  }
+
+  async listMeetingRecordings(meetingId: string, limit = 100): Promise<MeetingRecordingRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 500);
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM meeting_recordings
+         WHERE meeting_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .bind(meetingId, safeLimit)
+      .all<RawMeetingRecordingRow>();
+    return results.map(mapMeetingRecording);
+  }
+
+  async updateMeetingRecording(
+    id: string,
+    patch: {
+      providerRecordingId?: string | null;
+      status?: MeetingRecordingStatus;
+      r2ObjectKey?: string | null;
+      dekWrapped?: string | null;
+      sizeBytes?: number;
+      durationSeconds?: number;
+      mimeType?: string;
+      transcriptStatus?: MeetingTranscriptStatus;
+      transcriptTextEncrypted?: string | null;
+      transcriptDekWrapped?: string | null;
+      transcriptSummaryEncrypted?: string | null;
+      transcriptLanguage?: string | null;
+      transcriptError?: string | null;
+      endedAt?: string | null;
+    },
+  ): Promise<MeetingRecordingRecord | null> {
+    const existing = await this.getMeetingRecordingById(id);
+    if (!existing) return null;
+    const now = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE meeting_recordings SET
+          provider_recording_id = ?,
+          status = ?,
+          r2_object_key = ?,
+          dek_wrapped = ?,
+          size_bytes = ?,
+          duration_seconds = ?,
+          mime_type = ?,
+          transcript_status = ?,
+          transcript_text_encrypted = ?,
+          transcript_dek_wrapped = ?,
+          transcript_summary_encrypted = ?,
+          transcript_language = ?,
+          transcript_error = ?,
+          ended_at = ?,
+          updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.providerRecordingId !== undefined
+          ? patch.providerRecordingId
+          : existing.providerRecordingId,
+        patch.status ?? existing.status,
+        patch.r2ObjectKey !== undefined ? patch.r2ObjectKey : existing.r2ObjectKey,
+        patch.dekWrapped !== undefined ? patch.dekWrapped : existing.dekWrapped,
+        patch.sizeBytes !== undefined
+          ? Math.max(0, Math.trunc(patch.sizeBytes))
+          : existing.sizeBytes,
+        patch.durationSeconds !== undefined
+          ? Math.max(0, Math.trunc(patch.durationSeconds))
+          : existing.durationSeconds,
+        patch.mimeType ?? existing.mimeType,
+        patch.transcriptStatus ?? existing.transcriptStatus,
+        patch.transcriptTextEncrypted !== undefined
+          ? patch.transcriptTextEncrypted
+          : existing.transcriptTextEncrypted,
+        patch.transcriptDekWrapped !== undefined
+          ? patch.transcriptDekWrapped
+          : existing.transcriptDekWrapped,
+        patch.transcriptSummaryEncrypted !== undefined
+          ? patch.transcriptSummaryEncrypted
+          : existing.transcriptSummaryEncrypted,
+        patch.transcriptLanguage !== undefined
+          ? patch.transcriptLanguage
+          : existing.transcriptLanguage,
+        patch.transcriptError !== undefined ? patch.transcriptError : existing.transcriptError,
+        patch.endedAt !== undefined ? patch.endedAt : existing.endedAt,
+        now,
+        id,
+      )
+      .run();
+    return this.getMeetingRecordingById(id);
+  }
+
+  /**
+   * Lists recordings with `transcript_status = 'ready'` visible to `userId`
+   * (meetings hosted or attended by `userId`, or all meetings when `userId` is an admin/owner).
+   */
+  async listReadyTranscriptRecordingsForUser(
+    userId: string,
+    limitOrOptions: number | { limit?: number; isAdmin?: boolean } = 50,
+  ): Promise<MeetingRecordingWithMeetingTitle[]> {
+    const rawLimit =
+      typeof limitOrOptions === "number" ? limitOrOptions : (limitOrOptions.limit ?? 50);
+    const safeLimit = Math.min(Math.max(Math.trunc(rawLimit), 1), 200);
+
+    let isAdmin: boolean;
+    if (typeof limitOrOptions === "object" && limitOrOptions.isAdmin !== undefined) {
+      isAdmin = limitOrOptions.isAdmin;
+    } else {
+      const userRow = await this.#db
+        .prepare("SELECT role FROM users WHERE id = ?")
+        .bind(userId)
+        .first<{ role: string }>();
+      const role = userRow?.role ?? "";
+      isAdmin = role === "super_admin" || role === "owner" || role === "admin";
+    }
+
+    type JoinedRecordingRow = RawMeetingRecordingRow & {
+      meeting_title: string;
+      meeting_host_user_id: string;
+    };
+
+    const { results } = isAdmin
+      ? await this.#db
+          .prepare(
+            `SELECT r.*, m.title AS meeting_title, m.host_user_id AS meeting_host_user_id
+             FROM meeting_recordings r
+             INNER JOIN meeting_rooms m ON m.id = r.meeting_id
+             WHERE r.transcript_status = 'ready'
+               AND r.transcript_text_encrypted IS NOT NULL
+             ORDER BY r.created_at DESC, r.rowid DESC
+             LIMIT ?`,
+          )
+          .bind(safeLimit)
+          .all<JoinedRecordingRow>()
+      : await this.#db
+          .prepare(
+            `SELECT r.*, m.title AS meeting_title, m.host_user_id AS meeting_host_user_id
+             FROM meeting_recordings r
+             INNER JOIN meeting_rooms m ON m.id = r.meeting_id
+             WHERE r.transcript_status = 'ready'
+               AND r.transcript_text_encrypted IS NOT NULL
+               AND (
+                 m.host_user_id = ?
+                 OR EXISTS (
+                   SELECT 1
+                   FROM meeting_participants p
+                   WHERE p.meeting_id = m.id
+                     AND p.user_id = ?
+                     AND p.admission_state IN ('admitted', 'left')
+                 )
+               )
+             ORDER BY r.created_at DESC, r.rowid DESC
+             LIMIT ?`,
+          )
+          .bind(userId, userId, safeLimit)
+          .all<JoinedRecordingRow>();
+
+    return results.map((row) => ({
+      ...mapMeetingRecording(row),
+      meetingTitle: row.meeting_title,
+      meetingHostUserId: row.meeting_host_user_id,
+    }));
+  }
+
+  // ---- CalDAV VTODO Tasks ----
+
+  async listTasksByCalendarId(
+    calendarId: string,
+    options: {
+      status?: CalendarTaskStatus;
+      limit?: number;
+    } = {},
+  ): Promise<CalendarTaskRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.trunc(options.limit ?? 500), 1), 5000);
+    const clauses = ["calendar_id = ?"];
+    const params: unknown[] = [calendarId];
+    if (options.status) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    params.push(safeLimit);
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM calendar_tasks
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY updated_at DESC, id ASC
+         LIMIT ?`,
+      )
+      .bind(...params)
+      .all<RawCalendarTaskRow>();
+    return results.map(mapTask);
+  }
+
+  async getTaskById(taskId: string): Promise<CalendarTaskRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_tasks WHERE id = ?")
+      .bind(taskId)
+      .first<RawCalendarTaskRow>();
+    return row ? mapTask(row) : null;
+  }
+
+  async getTaskByUid(calendarId: string, uid: string): Promise<CalendarTaskRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_tasks WHERE calendar_id = ? AND uid = ?")
+      .bind(calendarId, uid)
+      .first<RawCalendarTaskRow>();
+    return row ? mapTask(row) : null;
+  }
+
+  async getTaskByDavHref(calendarId: string, davHref: string): Promise<CalendarTaskRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM calendar_tasks WHERE calendar_id = ? AND dav_href = ?")
+      .bind(calendarId, davHref)
+      .first<RawCalendarTaskRow>();
+    return row ? mapTask(row) : null;
+  }
+
+  async createTask(input: {
+    id?: string;
+    calendarId: string;
+    ownerUserId: string;
+    uid?: string;
+    davHref?: string | null;
+    summary: string;
+    description?: string;
+    status?: CalendarTaskStatus;
+    priority?: number;
+    dueAt?: string | null;
+    completedAt?: string | null;
+    percentComplete?: number;
+    timezone?: string;
+    rrule?: string | null;
+    rawIcs?: string | null;
+  }): Promise<CalendarTaskRecord> {
+    const id = input.id ?? createId("tsk");
+    const uid = input.uid ?? `${id}@tower.local`;
+    const etag = `"${createId("etag")}"`;
+    const now = nowIso();
+    const priority = Math.min(Math.max(Math.trunc(input.priority ?? 0), 0), 9);
+    const percentComplete = Math.min(Math.max(Math.trunc(input.percentComplete ?? 0), 0), 100);
+    await this.#db
+      .prepare(
+        `INSERT INTO calendar_tasks (
+          id, calendar_id, owner_user_id, uid, dav_href, summary, description,
+          status, priority, due_at, completed_at, percent_complete, timezone,
+          rrule, raw_ics, etag, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        input.calendarId,
+        input.ownerUserId,
+        uid,
+        input.davHref ?? null,
+        input.summary.trim(),
+        input.description ?? "",
+        input.status ?? "NEEDS-ACTION",
+        priority,
+        input.dueAt ?? null,
+        input.completedAt ?? null,
+        percentComplete,
+        input.timezone ?? "UTC",
+        input.rrule ?? null,
+        input.rawIcs ?? null,
+        etag,
+        now,
+        now,
+      )
+      .run();
+
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, input.calendarId)
+      .run();
+    await this.bumpDavSyncSeq("calendar", input.calendarId);
+
+    const task = await this.getTaskById(id);
+    if (!task) throw new Error("Failed to load created calendar task.");
+    return task;
+  }
+
+  /**
+   * Insert-only task creation for CalDAV `PUT` with `If-None-Match: *`.
+   * Throws `CalendarTaskConflictError` atomically on `(calendar_id, uid)` or `(calendar_id, dav_href)` conflict.
+   */
+  async createTaskStrict(input: {
+    id?: string;
+    calendarId: string;
+    ownerUserId: string;
+    uid?: string;
+    davHref?: string | null;
+    summary: string;
+    description?: string;
+    status?: CalendarTaskStatus;
+    priority?: number;
+    dueAt?: string | null;
+    completedAt?: string | null;
+    percentComplete?: number;
+    timezone?: string;
+    rrule?: string | null;
+    rawIcs?: string | null;
+  }): Promise<CalendarTaskRecord> {
+    const id = input.id ?? createId("tsk");
+    const uid = input.uid ?? `${id}@tower.local`;
+    const etag = `"${createId("etag")}"`;
+    const now = nowIso();
+    const priority = Math.min(Math.max(Math.trunc(input.priority ?? 0), 0), 9);
+    const percentComplete = Math.min(Math.max(Math.trunc(input.percentComplete ?? 0), 0), 100);
+    try {
+      await this.#db
+        .prepare(
+          `INSERT INTO calendar_tasks (
+            id, calendar_id, owner_user_id, uid, dav_href, summary, description,
+            status, priority, due_at, completed_at, percent_complete, timezone,
+            rrule, raw_ics, etag, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id,
+          input.calendarId,
+          input.ownerUserId,
+          uid,
+          input.davHref ?? null,
+          input.summary.trim(),
+          input.description ?? "",
+          input.status ?? "NEEDS-ACTION",
+          priority,
+          input.dueAt ?? null,
+          input.completedAt ?? null,
+          percentComplete,
+          input.timezone ?? "UTC",
+          input.rrule ?? null,
+          input.rawIcs ?? null,
+          etag,
+          now,
+          now,
+        )
+        .run();
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const existing =
+          (await this.getTaskByUid(input.calendarId, uid)) ??
+          (input.davHref ? await this.getTaskByDavHref(input.calendarId, input.davHref) : null);
+        throw new CalendarTaskConflictError(
+          "Precondition failed: calendar task UID or href already exists.",
+          existing?.id,
+        );
+      }
+      throw err;
+    }
+
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, input.calendarId)
+      .run();
+    await this.bumpDavSyncSeq("calendar", input.calendarId);
+
+    const task = await this.getTaskById(id);
+    if (!task) throw new Error("Failed to load created calendar task.");
+    return task;
+  }
+
+  async updateTask(
+    taskId: string,
+    patch: {
+      summary?: string;
+      description?: string;
+      status?: CalendarTaskStatus;
+      priority?: number;
+      dueAt?: string | null;
+      completedAt?: string | null;
+      percentComplete?: number;
+      timezone?: string;
+      rrule?: string | null;
+      rawIcs?: string | null;
+      davHref?: string | null;
+    },
+    expectedEtag?: string,
+  ): Promise<
+    | { ok: true; task: CalendarTaskRecord }
+    | { ok: false; reason: "not_found" | "etag_mismatch"; currentEtag?: string }
+  > {
+    const existing = await this.getTaskById(taskId);
+    if (!existing) return { ok: false, reason: "not_found" };
+    if (expectedEtag !== undefined && existing.etag !== expectedEtag) {
+      return { ok: false, reason: "etag_mismatch", currentEtag: existing.etag };
+    }
+
+    const nextEtag = `"${createId("etag")}"`;
+    const now = nowIso();
+    const whereClause = expectedEtag !== undefined ? "WHERE id = ? AND etag = ?" : "WHERE id = ?";
+    const nextPriority =
+      patch.priority !== undefined
+        ? Math.min(Math.max(Math.trunc(patch.priority), 0), 9)
+        : existing.priority;
+    const nextPercent =
+      patch.percentComplete !== undefined
+        ? Math.min(Math.max(Math.trunc(patch.percentComplete), 0), 100)
+        : existing.percentComplete;
+
+    const bindParams: unknown[] = [
+      patch.summary !== undefined ? patch.summary.trim() : existing.summary,
+      patch.description ?? existing.description,
+      patch.status ?? existing.status,
+      nextPriority,
+      patch.dueAt !== undefined ? patch.dueAt : existing.dueAt,
+      patch.completedAt !== undefined ? patch.completedAt : existing.completedAt,
+      nextPercent,
+      patch.timezone ?? existing.timezone,
+      patch.rrule !== undefined ? patch.rrule : existing.rrule,
+      patch.rawIcs !== undefined ? patch.rawIcs : existing.rawIcs,
+      patch.davHref !== undefined ? patch.davHref : existing.davHref,
+      nextEtag,
+      now,
+      taskId,
+    ];
+    if (expectedEtag !== undefined) {
+      bindParams.push(expectedEtag);
+    }
+
+    const res = await this.#db
+      .prepare(
+        `UPDATE calendar_tasks SET
+          summary = ?,
+          description = ?,
+          status = ?,
+          priority = ?,
+          due_at = ?,
+          completed_at = ?,
+          percent_complete = ?,
+          timezone = ?,
+          rrule = ?,
+          raw_ics = ?,
+          dav_href = ?,
+          etag = ?,
+          updated_at = ?
+         ${whereClause}`,
+      )
+      .bind(...bindParams)
+      .run();
+
+    if ((res.meta.changes ?? 0) === 0) {
+      const current = await this.getTaskById(taskId);
+      return current
+        ? { ok: false, reason: "etag_mismatch", currentEtag: current.etag }
+        : { ok: false, reason: "not_found" };
+    }
+
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), now, existing.calendarId)
+      .run();
+    await this.bumpDavSyncSeq("calendar", existing.calendarId);
+
+    const updated = await this.getTaskById(taskId);
+    if (!updated) return { ok: false, reason: "not_found" };
+    return { ok: true, task: updated };
+  }
+
+  async deleteTask(
+    taskId: string,
+    expectedEtag?: string,
+  ): Promise<{ ok: boolean; reason?: "not_found" | "etag_mismatch" }> {
+    const existing = await this.getTaskById(taskId);
+    if (!existing) return { ok: false, reason: "not_found" };
+    if (expectedEtag && existing.etag !== expectedEtag) {
+      return { ok: false, reason: "etag_mismatch" };
+    }
+    const res = expectedEtag
+      ? await this.#db
+          .prepare("DELETE FROM calendar_tasks WHERE id = ? AND etag = ?")
+          .bind(taskId, expectedEtag)
+          .run()
+      : await this.#db.prepare("DELETE FROM calendar_tasks WHERE id = ?").bind(taskId).run();
+    if ((res.meta.changes ?? 0) === 0) {
+      return { ok: false, reason: "etag_mismatch" };
+    }
+    await this.#db
+      .prepare("UPDATE calendars SET ctag = ?, updated_at = ? WHERE id = ?")
+      .bind(createId("ctag"), nowIso(), existing.calendarId)
+      .run();
+    await this.recordDavTombstone(
+      "calendar",
+      existing.calendarId,
+      existing.uid,
+      existing.davHref ?? `${existing.uid}.ics`,
+    );
+    return { ok: true };
   }
 }

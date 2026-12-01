@@ -119,6 +119,31 @@ pnpm --filter web exec wrangler dev --ip 127.0.0.1 --port 4399 --var TOWER_DEV_D
 
 Open `http://127.0.0.1:4399`. Local demo seeding and fallback auth activate only when `TOWER_DEV_DEMO=true` is passed explicitly and never ship in production config.
 
+## Optional Meeting Recording & Whisper Transcription
+
+AI meeting transcription (`@cf/openai/whisper-large-v3-turbo` via Cloudflare Workers AI) is **globally disabled by default** (`TOWER_ENABLE_TRANSCRIPTION=false`). Unless a deployer explicitly opts in, `.github/workflows/deploy.yml` does not inject the Workers AI (`AI`) binding into the deployed Worker at all, and all transcription endpoints return fail-closed opt-out errors.
+
+To enable recording ingestion and/or AI transcription on your `production` GitHub Environment:
+
+- **Optional Secret — `CF_REALTIME_WEBHOOK_SECRET`:** Verifies signed Cloudflare RealtimeKit recording webhooks and ingests finished meeting recordings into encrypted R2 storage.
+- **Optional Variable — `TOWER_ENABLE_TRANSCRIPTION=true`:** Injects the Workers AI binding during deploy and unlocks per-meeting host-moderated Whisper (`@cf/openai/whisper-large-v3-turbo`) transcription (transcripts are stored encrypted at rest in R2).
+
+**Automatic idle lifecycle:** Meeting rooms automatically clean up idle sessions after **15 minutes** with zero active participants — **ad-hoc meetings** auto-end permanently, while **scheduled and recurring rooms** auto-pause back to a standby state so participants can rejoin on the next occurrence without recreating the room.
+
+## Typed oRPC & OpenAPI 3.1.1 API
+
+Cockpit Tower exposes a contract-first typed RPC and OpenAPI surface defined in `packages/contracts` alongside standard RFC and agent protocols:
+
+- **`POST /rpc/*`** — Typed oRPC transport used by browser islands and TypeScript clients (`@tower/contracts`), with end-to-end Zod input/output validation and finite scope enforcement.
+- **`/api/v2/*`** — OpenAPI REST projection of the exact same oRPC contract procedures for standard HTTP/JSON integrations.
+- **`GET /api/v1/rpc/openapi.json`** — Generated **OpenAPI 3.1.1** specification for the `/api/v2/*` contract surface, ready for native Swift, Kotlin, and Rust SDK codegen (complementing the legacy `/api/openapi.json` spec).
+- **Standards & agent endpoints:**
+  - **JMAP** — Modern mail sync & submission (`/.well-known/jmap`, `/jmap`)
+  - **CalDAV** — Calendars, **RFC 6638** Scheduling Inbox/Outbox, and **`VTODO`** tasks (`/dav/calendars/*`)
+  - **CardDAV** — Address books and **RFC 6578** incremental sync tombstones (`/dav/addressbooks/*`)
+  - **Identity & provisioning** — **OIDC** (ES256/PKCE S256), **SAML 2.0**, and **SCIM 2.0**
+  - **Remote MCP** — Stateless Streamable-HTTP Model Context Protocol (`/mcp`) for scoped AI agent identities
+
 ## Customizing and upgrading
 
 Client customizations stay isolated from upstream files so `git merge upstream/main` (or the included **Sync Upstream** workflow in `.github/workflows/sync-upstream.yml`) remains conflict-free:
@@ -148,7 +173,8 @@ pnpm test:e2e            # End-to-end real-browser suite against isolated fail-c
 - [`instance.config.ts`](instance.config.ts) — client-owned non-secret deployment overlay
 - [`custom/README.md`](custom/README.md) — client extension directory contract
 - [`custom/migrations/README.md`](custom/migrations/README.md) — two-track D1 migration guide
-- `/api/openapi.json` — generated OpenAPI 3.1.0 specification served by every instance
+- `/api/v1/rpc/openapi.json` — generated OpenAPI 3.1.1 specification for the `/api/v2/*` oRPC contract surface (SDK codegen)
+- `/api/openapi.json` — legacy OpenAPI 3.1.0 specification served by every instance
 
 ## Contributing
 

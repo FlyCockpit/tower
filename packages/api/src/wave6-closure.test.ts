@@ -276,7 +276,10 @@ describe("@tower/api Wave 6 Closure (Pass 2 Security & Cost Findings)", () => {
       capabilities: { realtimeWs: boolean };
       mail: { messages: Array<{ id: string }> };
     };
-    expect(wsJson.capabilities).toEqual({ realtimeWs: true });
+    expect(wsJson.capabilities).toEqual({
+      realtimeWs: true,
+      transcriptionGloballyEnabled: false,
+    });
     expect(wsJson.mail.messages).toEqual([]);
 
     // Without USER_REALTIME_HUB binding -> capabilities.realtimeWs is false
@@ -287,7 +290,7 @@ describe("@tower/api Wave 6 Closure (Pass 2 Security & Cost Findings)", () => {
     expect(wsNoHub.status).toBe(200);
     expect(
       ((await wsNoHub.json()) as { capabilities: { realtimeWs: boolean } }).capabilities,
-    ).toEqual({ realtimeWs: false });
+    ).toEqual({ realtimeWs: false, transcriptionGloballyEnabled: false });
   });
 
   it("SEC-06: paused agent blocked on pin & react, private channels redacted from agent directory, cross-channel threadRootId rejected, huddle & meetings ACL enforced", async () => {

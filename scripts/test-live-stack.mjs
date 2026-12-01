@@ -704,15 +704,19 @@ async function main() {
           `MCP ping failed: ${JSON.stringify(ping.json)}`,
         );
 
-        // tools/list -> 27 tools, EVERY tool has inputSchema!
+        // tools/list -> 28 tools, EVERY tool has inputSchema!
         const tools = await mcpCall({ jsonrpc: "2.0", id: 3, method: "tools/list" });
         assert(
-          tools.res.status === 200 && tools.json.result.tools.length === 27,
-          `Expected 27 MCP tools, got ${tools.json?.result?.tools?.length}`,
+          tools.res.status === 200 && tools.json.result.tools.length === 28,
+          `Expected 28 MCP tools, got ${tools.json?.result?.tools?.length}`,
         );
         assert(
           tools.json.result.tools.some((t) => t.name === "list_meetings"),
           "Expected list_meetings tool in MCP tools/list",
+        );
+        assert(
+          tools.json.result.tools.some((t) => t.name === "search_meeting_transcripts"),
+          "Expected search_meeting_transcripts tool in MCP tools/list",
         );
         for (const t of tools.json.result.tools) {
           assert(
@@ -1094,6 +1098,140 @@ async function main() {
         });
         const bgText = await bgReset.text();
         assert(bgReset.status === 200, `Break-glass IP reset failed: ${bgReset.status} ${bgText}`);
+      },
+    );
+
+    await step(
+      "9. Live oRPC (/rpc & /api/v2 & OpenAPI 3.1.1), Global Transcription Opt-Out, CalDAV VTODO & RFC 6638 Scheduling",
+      async () => {
+        // 9a. OpenAPI 3.1.1 spec & oRPC health
+        const oapi = await api("/api/v1/rpc/openapi.json");
+        assert(
+          oapi.res.status === 200 &&
+            oapi.json?.openapi === "3.1.1" &&
+            Object.keys(oapi.json?.paths ?? {}).length >= 30,
+          `OpenAPI 3.1.1 spec check failed: ${oapi.res.status} ${oapi.text.slice(0, 200)}`,
+        );
+
+        const rpcHealth = await fetch(`${baseUrl}/rpc/system/health`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({ json: {} }),
+        });
+        const rpcHealthJson = await rpcHealth.json();
+        assert(
+          rpcHealth.status === 200 && rpcHealthJson?.json?.status === "ok",
+          `oRPC /rpc/system/health failed: ${rpcHealth.status}`,
+        );
+
+        // 9b. Global transcription opt-out check via oRPC /api/v2
+        const capRes = await api("/api/v2/meetings/capabilities");
+        assert(
+          capRes.res.status === 200 && capRes.json?.transcriptionGloballyEnabled === false,
+          `Expected transcriptionGloballyEnabled=false by default: ${capRes.text}`,
+        );
+
+        const blockedTxRoom = await api("/api/v2/meetings/rooms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: baseUrl },
+          body: JSON.stringify({ title: "Blocked Whisper Room", transcriptionEnabled: true }),
+        });
+        assert(
+          blockedTxRoom.res.status === 403,
+          `Expected 403 when transcription is disabled globally, got ${blockedTxRoom.res.status}: ${blockedTxRoom.text}`,
+        );
+
+        // 9c. CalDAV VTODO CRUD + RFC 6578 sync-collection tombstone + RFC 6638 Outbox VFREEBUSY
+        const basicAuth = `Basic ${Buffer.from(`${adminEmail}:${devicePassword}`).toString("base64")}`;
+        const unauthDav = await fetch(`${baseUrl}/dav/`, { method: "PROPFIND" });
+        assert(
+          unauthDav.status === 401 &&
+            (unauthDav.headers.get("www-authenticate") ?? "").includes("Basic"),
+          `Expected 401 with WWW-Authenticate on /dav/, got ${unauthDav.status}`,
+        );
+
+        const davOpt = await fetch(`${baseUrl}/dav/`, { method: "OPTIONS" });
+        assert(
+          davOpt.status === 200 &&
+            (davOpt.headers.get("dav") ?? "").includes("calendar-auto-schedule"),
+          `Expected calendar-auto-schedule in DAV header: ${davOpt.headers.get("dav")}`,
+        );
+
+        const todoUid = "live-vtodo-1@live-tower.test";
+        const todoIcs = [
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Tower Live Test//EN",
+          "BEGIN:VTODO",
+          `UID:${todoUid}`,
+          "SUMMARY:Ship Tower Live Stack",
+          "STATUS:NEEDS-ACTION",
+          "PRIORITY:2",
+          "PERCENT-COMPLETE:50",
+          "END:VTODO",
+          "END:VCALENDAR",
+        ].join("\r\n");
+        const putTodo = await fetch(`${baseUrl}/dav/calendars/primary/live-vtodo.ics`, {
+          method: "PUT",
+          headers: {
+            Authorization: basicAuth,
+            "Content-Type": "text/calendar; charset=utf-8",
+            "If-None-Match": "*",
+          },
+          body: todoIcs,
+        });
+        assert(
+          putTodo.status === 201,
+          `CalDAV VTODO PUT failed: ${putTodo.status} ${await putTodo.text()}`,
+        );
+
+        const getTodo = await fetch(`${baseUrl}/dav/calendars/primary/live-vtodo.ics`, {
+          headers: { Authorization: basicAuth },
+        });
+        const getTodoBody = await getTodo.text();
+        assert(
+          getTodo.status === 200 && getTodoBody.includes("SUMMARY:Ship Tower Live Stack"),
+          `CalDAV VTODO GET failed: ${getTodo.status}`,
+        );
+
+        // Verify VTODO shows up via oRPC /api/v2/calendar/tasks
+        const tasksRes = await api("/api/v2/calendar/tasks");
+        assert(
+          tasksRes.res.status === 200 &&
+            Array.isArray(tasksRes.json?.tasks) &&
+            tasksRes.json.tasks.some((t) => t.uid === todoUid),
+          `oRPC /api/v2/calendar/tasks missing CalDAV VTODO: ${tasksRes.text}`,
+        );
+
+        // RFC 6638 Outbox VFREEBUSY lookup
+        const fbReq = [
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "METHOD:REQUEST",
+          "BEGIN:VFREEBUSY",
+          `ORGANIZER:mailto:${adminEmail}`,
+          `ATTENDEE:mailto:${adminEmail}`,
+          "DTSTART:20261201T000000Z",
+          "DTEND:20261202T000000Z",
+          "END:VFREEBUSY",
+          "END:VCALENDAR",
+        ].join("\r\n");
+        const outboxRes = await fetch(`${baseUrl}/dav/calendars/outbox/`, {
+          method: "POST",
+          headers: {
+            Authorization: basicAuth,
+            "Content-Type": "text/calendar; charset=utf-8",
+            Recipient: `mailto:${adminEmail}`,
+          },
+          body: fbReq,
+        });
+        const outboxXml = await outboxRes.text();
+        assert(
+          outboxRes.status === 200 &&
+            outboxXml.includes("schedule-response") &&
+            outboxXml.includes("BEGIN:VFREEBUSY"),
+          `RFC 6638 outbox VFREEBUSY failed: ${outboxRes.status} ${outboxXml.slice(0, 200)}`,
+        );
       },
     );
 

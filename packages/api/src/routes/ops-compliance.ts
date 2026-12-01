@@ -11,6 +11,7 @@ import {
   createSiemDestinationSchema,
   createTransactionalCredentialSchema,
   freeBusyQuerySchema,
+  isSafeHttpsUrl,
   isSafeWebhookUrl,
   moderateMeetingSchema,
   pruneCalendarRevisionsSchema,
@@ -94,6 +95,9 @@ import {
   signDeletionLedgerEntry,
   signSiemBatch,
   signWebhookPayload,
+  startRealtimeRecording,
+  stopRealtimeRecording,
+  transcribeAudioWithWhisper,
   transition,
   UnsafeRegexError,
   verifyAndParseProviderFeedback,
@@ -101,7 +105,10 @@ import {
   verifyBackupManifestMac,
   verifyEncryptedBackupBundle,
   verifyPassword,
+  verifyRealtimeKitWebhookSignature,
   verifySingleBackupChunk,
+  WHISPER_MAX_AUDIO_BYTES,
+  WHISPER_TRANSCRIPTION_MODEL,
 } from "@tower/core";
 import {
   type CalendarEventRecord,
@@ -110,8 +117,11 @@ import {
   DlpSelfApprovalError,
   EncryptedObjectIntegrityError,
   EncryptedObjectNotFoundError,
+  EncryptedObjectStore,
   exportMessageAsEml,
   exportMessagesAsMboxrd,
+  generateStorageDek,
+  type MeetingRecordingRecord,
   type MeetingRoomRecord,
   type MeetingRoomWithParticipants,
   MemoryR2Bucket,
@@ -212,6 +222,22 @@ const createWebhookBodySchema = z.object({
 
 const extendedCreateMeetingSchema = createMeetingSchema.extend({
   passcode: z.string().trim().min(1).max(128).optional(),
+  transcriptionEnabled: z.boolean().optional(),
+  scheduledEndAt: z.string().trim().min(1).max(64).nullable().optional(),
+});
+
+const extendedModerateMeetingSchema = z.union([
+  moderateMeetingSchema,
+  z.object({
+    action: z.enum(["enable_transcription", "disable_transcription"]),
+    targetParticipantId: z.string().min(1).max(128).optional(),
+    reason: z.string().max(200).optional(),
+  }),
+]);
+
+const transcribeRecordingBodySchema = z.object({
+  language: z.string().trim().min(2).max(16).optional(),
+  prompt: z.string().trim().max(500).optional(),
 });
 
 const leaveMeetingBodySchema = z.object({
@@ -1808,6 +1834,356 @@ async function ensureRealtimeProviderRoomId(
   return createAndFinalizeRealtimeRoom(repos, room, provider, leaseToken);
 }
 
+const MEETING_IDLE_TIMEOUT_MINUTES = 15;
+const RECORDING_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const RECORDING_DOWNLOAD_TIMEOUT_MS = 30_000;
+const SAFE_RECORDING_MIME_TYPES = new Set([
+  "video/mp4",
+  "video/webm",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/webm",
+  "audio/ogg",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/flac",
+  "application/octet-stream",
+]);
+
+/**
+ * Strict opt-in deployment gate for AI meeting transcription.
+ * Returns `true` ONLY when `TOWER_ENABLE_TRANSCRIPTION === "true"`.
+ */
+function isTranscriptionGloballyEnabled(env: TowerEnvBindings): boolean {
+  return env.TOWER_ENABLE_TRANSCRIPTION === "true";
+}
+
+function getRecordingArchiveStore(runtime: TowerRuntime): EncryptedObjectStore {
+  const env = runtime.getEnv();
+  const envRec = env as Record<string, unknown>;
+  if (!env.ARCHIVE_BUCKET && envRec.TOWER_ARCHIVE && typeof envRec.TOWER_ARCHIVE === "object") {
+    return new EncryptedObjectStore(envRec.TOWER_ARCHIVE as R2Bucket, {
+      namespace: "archive",
+      worm: true,
+    });
+  }
+  return runtime.getObjectStores().archive;
+}
+
+function normalizeRecordingMimeType(raw: string | null | undefined): string {
+  const mediaType = (raw ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (SAFE_RECORDING_MIME_TYPES.has(mediaType)) {
+    return mediaType;
+  }
+  return "video/mp4";
+}
+
+function recordingFileExtensionForMime(mimeType: string): string {
+  switch (mimeType) {
+    case "video/webm":
+    case "audio/webm":
+      return "webm";
+    case "audio/mp4":
+    case "audio/x-m4a":
+      return "m4a";
+    case "audio/mpeg":
+    case "audio/mp3":
+      return "mp3";
+    case "audio/ogg":
+      return "ogg";
+    case "audio/wav":
+    case "audio/x-wav":
+      return "wav";
+    case "audio/flac":
+      return "flac";
+    default:
+      return "mp4";
+  }
+}
+
+async function readStreamBytesWithLimit(
+  stream: ReadableStream<Uint8Array> | null,
+  fallbackArrayBuffer: () => Promise<ArrayBuffer>,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array<ArrayBuffer> } | { ok: false }> {
+  if (!stream) {
+    const rawBuf = await fallbackArrayBuffer();
+    if (rawBuf.byteLength > maxBytes) {
+      return { ok: false };
+    }
+    const bytes = new Uint8Array(new ArrayBuffer(rawBuf.byteLength));
+    bytes.set(new Uint8Array(rawBuf));
+    return { ok: true, bytes };
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false };
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes };
+}
+
+async function unwrapMeetingKeyWithRing(
+  keys: readonly string[],
+  wrappedJson: string,
+  aad: string,
+): Promise<string> {
+  let envelope: SealedEnvelope;
+  try {
+    envelope = JSON.parse(wrappedJson) as SealedEnvelope;
+    if (envelope?.v !== 1 || typeof envelope.ct !== "string" || typeof envelope.iv !== "string") {
+      throw new Error("Invalid key envelope");
+    }
+  } catch {
+    throw new TowerHttpError(503, "Invalid encrypted key envelope", "INVALID_KEY_ENVELOPE");
+  }
+
+  for (const kek of keys) {
+    try {
+      return await openAesGcmText(kek, envelope, aad);
+    } catch {
+      // Try next KEK in ring
+    }
+  }
+  throw new TowerHttpError(503, "Failed to unwrap encrypted key envelope", "KEY_UNWRAP_FAILED");
+}
+
+function mapMeetingRecordingToView(rec: MeetingRecordingRecord) {
+  return {
+    id: rec.id,
+    meetingId: rec.meetingId,
+    providerRecordingId: rec.providerRecordingId,
+    status: rec.status,
+    sizeBytes: rec.sizeBytes,
+    durationSeconds: rec.durationSeconds,
+    mimeType: rec.mimeType,
+    hasDownload: Boolean(rec.r2ObjectKey && rec.dekWrapped && rec.status === "ready"),
+    transcriptStatus: rec.transcriptStatus,
+    hasTranscript: Boolean(rec.transcriptStatus === "ready" && rec.transcriptTextEncrypted),
+    transcriptLanguage: rec.transcriptLanguage,
+    transcriptError: rec.transcriptError,
+    createdByUserId: rec.createdByUserId,
+    startedAt: rec.startedAt,
+    endedAt: rec.endedAt,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+function isMeetingModerator(room: MeetingRoomWithParticipants, actor: ActorContext): boolean {
+  if (isAdminOrOwner(actor) || room.hostUserId === actor.user.id) {
+    return true;
+  }
+  return room.participants.some(
+    (p) => p.userId === actor.user.id && p.role === "cohost" && p.admissionState === "admitted",
+  );
+}
+
+async function canAccessMeetingArtifacts(
+  repos: TowerRepositories,
+  room: MeetingRoomRecord,
+  actor: ActorContext,
+): Promise<boolean> {
+  if (isAdminOrOwner(actor) || room.hostUserId === actor.user.id) {
+    return true;
+  }
+  const participant = await repos.db
+    .prepare(
+      `SELECT id
+       FROM meeting_participants
+       WHERE meeting_id = ?
+         AND user_id = ?
+         AND admission_state IN ('admitted', 'left')
+       LIMIT 1`,
+    )
+    .bind(room.id, actor.user.id)
+    .first<{ id: string }>();
+  return Boolean(participant);
+}
+
+async function encryptAndStoreMeetingRecording(
+  runtime: TowerRuntime,
+  meetingId: string,
+  recordingId: string,
+  mediaBytes: Uint8Array,
+  mimeType: string,
+): Promise<{ r2ObjectKey: string; dekWrapped: string }> {
+  const kekRing = await runtime.getEncryptionKeyRing();
+  const recordingDek = generateStorageDek();
+  const wrappedDek = await sealAesGcm(
+    kekRing.primary,
+    "kek_v1",
+    recordingDek,
+    `meeting_recording_dek:${meetingId}:${recordingId}`,
+  );
+  const r2ObjectKey = `recordings/${meetingId}/${recordingId}.bin`;
+  const archiveStore = getRecordingArchiveStore(runtime);
+  await archiveStore.putEncryptedObject(
+    `meeting:${meetingId}`,
+    recordingDek,
+    "recording",
+    mediaBytes,
+    mimeType,
+    {
+      key: r2ObjectKey,
+      customMetadata: {
+        meetingId,
+        recordingId,
+      },
+    },
+  );
+  return {
+    r2ObjectKey,
+    dekWrapped: JSON.stringify(wrappedDek),
+  };
+}
+
+async function decryptMeetingRecordingBytes(
+  runtime: TowerRuntime,
+  recording: MeetingRecordingRecord,
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; contentType: string }> {
+  if (!recording.r2ObjectKey || !recording.dekWrapped) {
+    throw new TowerHttpError(
+      404,
+      "Recording media archive is not available",
+      "RECORDING_NOT_FOUND",
+    );
+  }
+  const kekRing = await runtime.getEncryptionKeyRing();
+  const recordingDek = await unwrapMeetingKeyWithRing(
+    kekRing.keys,
+    recording.dekWrapped,
+    `meeting_recording_dek:${recording.meetingId}:${recording.id}`,
+  );
+  const archiveStore = getRecordingArchiveStore(runtime);
+  const stored = await archiveStore.getEncryptedObject(
+    `meeting:${recording.meetingId}`,
+    recordingDek,
+    "recording",
+    recording.r2ObjectKey,
+  );
+  const copy = new Uint8Array(new ArrayBuffer(stored.data.byteLength));
+  copy.set(stored.data);
+  return {
+    bytes: copy,
+    contentType: recording.mimeType || stored.contentType || "video/mp4",
+  };
+}
+
+async function encryptMeetingTranscriptPayload(
+  runtime: TowerRuntime,
+  meetingId: string,
+  recordingId: string,
+  text: string,
+  summary: string | null = null,
+): Promise<{
+  transcriptTextEncrypted: string;
+  transcriptDekWrapped: string;
+  transcriptSummaryEncrypted: string | null;
+}> {
+  const kekRing = await runtime.getEncryptionKeyRing();
+  const transcriptDek = generateStorageDek();
+  const wrappedDek = await sealAesGcm(
+    kekRing.primary,
+    "kek_v1",
+    transcriptDek,
+    `meeting_transcript_dek:${meetingId}:${recordingId}`,
+  );
+  const sealedText = await sealAesGcm(
+    transcriptDek,
+    "tdek_v1",
+    text,
+    `meeting_transcript_text:${meetingId}:${recordingId}`,
+  );
+  const sealedSummary =
+    summary !== null
+      ? await sealAesGcm(
+          transcriptDek,
+          "tdek_v1",
+          summary,
+          `meeting_transcript_summary:${meetingId}:${recordingId}`,
+        )
+      : null;
+  return {
+    transcriptTextEncrypted: JSON.stringify(sealedText),
+    transcriptDekWrapped: JSON.stringify(wrappedDek),
+    transcriptSummaryEncrypted: sealedSummary ? JSON.stringify(sealedSummary) : null,
+  };
+}
+
+async function decryptMeetingTranscriptPayload(
+  runtime: TowerRuntime,
+  recording: MeetingRecordingRecord,
+): Promise<{ text: string | null; summary: string | null }> {
+  if (!recording.transcriptTextEncrypted) {
+    return { text: null, summary: null };
+  }
+  const kekRing = await runtime.getEncryptionKeyRing();
+  const textAad = `meeting_transcript_text:${recording.meetingId}:${recording.id}`;
+  const summaryAad = `meeting_transcript_summary:${recording.meetingId}:${recording.id}`;
+
+  let decryptKeys: string[];
+  if (recording.transcriptDekWrapped) {
+    const transcriptDek = await unwrapMeetingKeyWithRing(
+      kekRing.keys,
+      recording.transcriptDekWrapped,
+      `meeting_transcript_dek:${recording.meetingId}:${recording.id}`,
+    );
+    decryptKeys = [transcriptDek];
+  } else {
+    decryptKeys = kekRing.keys;
+  }
+
+  const text = await unwrapMeetingKeyWithRing(
+    decryptKeys,
+    recording.transcriptTextEncrypted,
+    textAad,
+  );
+  const summary = recording.transcriptSummaryEncrypted
+    ? await unwrapMeetingKeyWithRing(decryptKeys, recording.transcriptSummaryEncrypted, summaryAad)
+    : null;
+  return { text, summary };
+}
+
+async function resolveMeetingRoomByProviderId(
+  repos: TowerRepositories,
+  providerMeetingId: string,
+): Promise<MeetingRoomRecord | null> {
+  const trimmed = providerMeetingId.trim();
+  if (!trimmed) return null;
+  const row = await repos.db
+    .prepare("SELECT id FROM meeting_rooms WHERE provider_meeting_id = ? LIMIT 1")
+    .bind(trimmed)
+    .first<{ id: string }>();
+  if (row) {
+    return repos.cal.getMeetingRoomRowOnly(row.id);
+  }
+  return repos.cal.getMeetingRoomRowOnly(trimmed);
+}
+
 export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): void {
   const guestJoinAttempts = new Map<string, number[]>();
   const isGuestJoinRateLimited = (roomId: string, clientIp: string): boolean => {
@@ -1846,6 +2222,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       r2MailBound: Boolean(env.MAIL_BUCKET),
       vapidConfigured: Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY && env.VAPID_SUBJECT),
       realtimeConfigured: Boolean(env.CF_REALTIME_APP_ID),
+      transcriptionGloballyEnabled: isTranscriptionGloballyEnabled(env),
       optionalGateways: {
         imapEnabled: Boolean(env.IMAP_GATEWAY_HOST),
         smtpEnabled: Boolean(env.SMTP_GATEWAY_HOST),
@@ -1859,6 +2236,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const envRec = env as Record<string, unknown>;
     const capabilities = {
       realtimeWs: Boolean(envRec.USER_REALTIME_HUB),
+      transcriptionGloballyEnabled: isTranscriptionGloballyEnabled(env),
     };
     const repos = await runtime.getRepos();
     if (!repos) {
@@ -2141,6 +2519,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       lastVerifiedSeq,
       entryCount,
       verifiedAt,
+      transcriptionGloballyEnabled: isTranscriptionGloballyEnabled(env),
       auditChain,
       auditLog: auditEntries.map((e) => ({
         seq: e.seq,
@@ -3372,6 +3751,32 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     });
   });
 
+  app.get("/api/v1/meetings/capabilities", async (c) => {
+    const env = runtime.getEnv();
+    const repos = await runtime.getRepos();
+    if (repos) {
+      const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+      if (!actor) return unauthorizedResponse(c);
+      if (!hasScope(actor, "meetings:read")) {
+        return c.json({ error: "Missing meetings:read scope" }, 403);
+      }
+    } else if (runtime.isStrictAuth()) {
+      return unauthorizedResponse(c);
+    }
+
+    const realtimeConfigured = Boolean(
+      buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch()),
+    );
+    return c.json({
+      realtimeConfigured,
+      recordingSupported: realtimeConfigured,
+      transcriptionGloballyEnabled: isTranscriptionGloballyEnabled(env),
+      transcriptionModel: WHISPER_TRANSCRIPTION_MODEL,
+      aiBound: Boolean(env.AI && typeof env.AI.run === "function"),
+      idleTimeoutMinutes: MEETING_IDLE_TIMEOUT_MINUTES,
+    });
+  });
+
   app.get("/api/v1/meetings", async (c) => {
     const repos = await runtime.getRepos();
     if (!repos) return c.json({ meetings: [] });
@@ -3384,7 +3789,12 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
 
     // SEC-06: Only return meetings where caller is host, active participant, or admin/owner
     const meetings = await listVisibleMeetingRooms(repos, actor, 50);
-    return c.json({ meetings: meetings.map(mapMeetingToView) });
+    return c.json({
+      meetings: meetings.map((m) => ({
+        ...mapMeetingToView(m),
+        transcriptionEnabled: m.transcriptionEnabled,
+      })),
+    });
   });
 
   app.post("/api/v1/meetings", async (c) => {
@@ -3401,6 +3811,20 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     if (!parsed.success) {
       return c.json({ error: "Invalid meeting request", details: parsed.error.flatten() }, 400);
     }
+
+    const env = runtime.getEnv();
+    const transcriptionGloballyEnabled = isTranscriptionGloballyEnabled(env);
+    if (parsed.data.transcriptionEnabled === true && !transcriptionGloballyEnabled) {
+      return c.json(
+        {
+          error: "Meeting transcription is disabled globally on this deployment",
+          code: "TRANSCRIPTION_GLOBALLY_DISABLED",
+        },
+        403,
+      );
+    }
+    const effectiveTranscriptionEnabled =
+      parsed.data.transcriptionEnabled === true && transcriptionGloballyEnabled;
 
     // SEC-06: Authorize channel write access BEFORE creating a huddle or mutating chat_channels.active_huddle_id
     if (parsed.data.channelId) {
@@ -3421,6 +3845,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       allowGuests: parsed.data.allowGuests,
       passcodeHash,
       recordingEnabled: parsed.data.recordingEnabled,
+      transcriptionEnabled: effectiveTranscriptionEnabled,
+      scheduledEndAt: parsed.data.scheduledEndAt ?? null,
     });
     const nextRoomStatus = assertTransition(
       MEETING_ROOM_MACHINE,
@@ -3451,11 +3877,16 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const full = await repos.cal.getMeetingRoomById(room.id);
     await runtime.appendAudit(repos, actor, "meetings.create", `meeting:${room.id}`, "ok", {
       passcodeRequired: Boolean(passcodeHash),
+      transcriptionEnabled: effectiveTranscriptionEnabled,
     });
     return c.json(
       {
         meeting: full
-          ? { ...mapMeetingToView(full), passcodeRequired: Boolean(passcodeHash) }
+          ? {
+              ...mapMeetingToView(full),
+              transcriptionEnabled: full.transcriptionEnabled,
+              passcodeRequired: Boolean(passcodeHash),
+            }
           : null,
       },
       201,
@@ -10237,6 +10668,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       lobbyRequired: room.waitingRoomEnabled,
       allowGuests: room.allowGuests,
       recordingEnabled: room.recordingEnabled,
+      transcriptionEnabled: room.transcriptionEnabled,
       locked: room.locked,
       passcodeRequired: Boolean(passcodeRow?.passcode_hash),
       participantCount: activeParticipants.length,
@@ -10599,7 +11031,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       );
     }
 
-    const parsed = moderateMeetingSchema.safeParse(await c.req.json().catch(() => null));
+    const parsed = extendedModerateMeetingSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
       return c.json(
         { error: "Invalid meeting moderation action", details: parsed.error.flatten() },
@@ -10610,6 +11042,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const { action, targetParticipantId, reason } = parsed.data;
     const env = runtime.getEnv();
     let providerRevoked = false;
+    let recordingId: string | undefined;
 
     switch (action) {
       case "lock_room":
@@ -10618,12 +11051,87 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       case "unlock_room":
         await repos.cal.updateMeetingRoomSettings(room.id, { locked: false });
         break;
-      case "start_recording":
+      case "enable_transcription": {
+        if (!isTranscriptionGloballyEnabled(env)) {
+          return c.json(
+            {
+              error: "Meeting transcription is disabled globally on this deployment",
+              code: "TRANSCRIPTION_GLOBALLY_DISABLED",
+            },
+            403,
+          );
+        }
+        await repos.cal.updateMeetingRoomSettings(room.id, { transcriptionEnabled: true });
+        break;
+      }
+      case "disable_transcription":
+        await repos.cal.updateMeetingRoomSettings(room.id, { transcriptionEnabled: false });
+        break;
+      case "start_recording": {
+        const rtkConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
+        let providerRecordingId: string | null = null;
+        if (
+          rtkConfig &&
+          room.providerMeetingId &&
+          !room.providerMeetingId.startsWith("claiming:")
+        ) {
+          try {
+            const started = await startRealtimeRecording(
+              rtkConfig,
+              {
+                meetingId: room.providerMeetingId,
+                fileNamePrefix: room.id,
+              },
+              runtime.getRealtimeFetch(),
+            );
+            providerRecordingId = started.recordingId;
+          } catch (err) {
+            return c.json(
+              {
+                error: err instanceof Error ? err.message : "Failed to start RealtimeKit recording",
+                code: "RECORDING_START_FAILED",
+              },
+              502,
+            );
+          }
+        }
         await repos.cal.updateMeetingRoomSettings(room.id, { recordingEnabled: true });
+        const transcriptStatus =
+          isTranscriptionGloballyEnabled(env) && room.transcriptionEnabled ? "pending" : "disabled";
+        const createdRecording = await repos.cal.createMeetingRecording({
+          meetingId: room.id,
+          providerRecordingId,
+          status: "recording",
+          transcriptStatus,
+          createdByUserId: actor.user.id,
+        });
+        recordingId = createdRecording.id;
         break;
-      case "stop_recording":
+      }
+      case "stop_recording": {
         await repos.cal.updateMeetingRoomSettings(room.id, { recordingEnabled: false });
+        const rtkConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
+        const existingRecordings = await repos.cal.listMeetingRecordings(room.id);
+        const stoppedAt = nowIso();
+        for (const rec of existingRecordings) {
+          if (rec.status !== "recording") continue;
+          if (rec.providerRecordingId && rtkConfig) {
+            await stopRealtimeRecording(
+              rtkConfig,
+              rec.providerRecordingId,
+              runtime.getRealtimeFetch(),
+            ).catch(() => {});
+          }
+          await repos.cal.updateMeetingRecording(rec.id, {
+            status: "processing",
+            endedAt: stoppedAt,
+          });
+          if (!recordingId) {
+            recordingId = rec.id;
+          }
+        }
         break;
+      }
       case "end_meeting": {
         if (room.status !== "ended") {
           const endTransition = transition(
@@ -10634,7 +11142,27 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           if (!endTransition.ok) {
             return c.json({ error: endTransition.reason, code: "INVALID_STATE_TRANSITION" }, 409);
           }
-          await repos.cal.updateMeetingRoomSettings(room.id, { status: endTransition.to });
+          await repos.cal.updateMeetingRoomSettings(room.id, {
+            status: endTransition.to,
+            recordingEnabled: false,
+          });
+        }
+        const rtkConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
+        const existingRecordings = await repos.cal.listMeetingRecordings(room.id);
+        const stoppedAt = nowIso();
+        for (const rec of existingRecordings) {
+          if (rec.status !== "recording") continue;
+          if (rec.providerRecordingId && rtkConfig) {
+            await stopRealtimeRecording(
+              rtkConfig,
+              rec.providerRecordingId,
+              runtime.getRealtimeFetch(),
+            ).catch(() => {});
+          }
+          await repos.cal.updateMeetingRecording(rec.id, {
+            status: "processing",
+            endedAt: stoppedAt,
+          });
         }
         if (room.channelId) {
           await repos.db
@@ -10764,6 +11292,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       reason: reason ?? null,
       locked: updatedRoom?.locked ?? room.locked,
       recordingEnabled: updatedRoom?.recordingEnabled ?? room.recordingEnabled,
+      transcriptionEnabled: updatedRoom?.transcriptionEnabled ?? room.transcriptionEnabled,
+      ...(recordingId ? { recordingId } : {}),
       status: updatedRoom?.status ?? room.status,
     });
 
@@ -10771,6 +11301,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       action,
       targetParticipantId: targetParticipantId ?? null,
       reason: reason ?? null,
+      ...(recordingId ? { recordingId } : {}),
       ...(providerRevoked ? { providerRevoked } : {}),
     });
 
@@ -10779,12 +11310,747 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       action,
       meetingId: room.id,
       ...(targetParticipantId ? { targetParticipantId } : {}),
+      ...(recordingId ? { recordingId } : {}),
       ...(providerRevoked ? { providerRevoked } : {}),
       locked: updatedRoom?.locked ?? room.locked,
       recordingEnabled: updatedRoom?.recordingEnabled ?? room.recordingEnabled,
+      transcriptionEnabled: updatedRoom?.transcriptionEnabled ?? room.transcriptionEnabled,
       status: updatedRoom?.status ?? room.status,
-      meeting: updatedRoom ? mapMeetingToView(updatedRoom) : null,
+      meeting: updatedRoom
+        ? {
+            ...mapMeetingToView(updatedRoom),
+            transcriptionEnabled: updatedRoom.transcriptionEnabled,
+          }
+        : null,
     });
+  });
+
+  // ============================================================================
+  // Meeting Recordings, Encrypted R2 Archive, Opt-In Whisper Transcription & RealtimeKit Webhooks
+  // ============================================================================
+
+  app.get("/api/v1/meetings/:id/recordings", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "meetings:read")) {
+      return c.json({ error: "Missing meetings:read scope" }, 403);
+    }
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    const room = await repos.cal.getMeetingRoomRowOnly(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    if (!(await canAccessMeetingArtifacts(repos, room, actor))) {
+      return c.json({ error: "Not authorized to access recordings for this meeting" }, 403);
+    }
+
+    const recordings = await repos.cal.listMeetingRecordings(room.id);
+    return c.json({
+      meetingId: room.id,
+      recordings: recordings.map(mapMeetingRecordingToView),
+    });
+  });
+
+  app.get("/api/v1/meetings/:id/recordings/:recordingId/download", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "meetings:read")) {
+      return c.json({ error: "Missing meetings:read scope" }, 403);
+    }
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    const recordingId = (c.req.param("recordingId") ?? "").trim();
+    const room = await repos.cal.getMeetingRoomRowOnly(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    if (!(await canAccessMeetingArtifacts(repos, room, actor))) {
+      return c.json({ error: "Not authorized to download recordings for this meeting" }, 403);
+    }
+
+    const rec = await repos.cal.getMeetingRecordingById(recordingId);
+    if (!rec || rec.meetingId !== room.id) {
+      return c.json({ error: "Meeting recording not found" }, 404);
+    }
+    if (!rec.r2ObjectKey || !rec.dekWrapped) {
+      return c.json({ error: "Recording media archive is not available yet" }, 404);
+    }
+
+    try {
+      const { bytes, contentType } = await decryptMeetingRecordingBytes(runtime, rec);
+      const ext = recordingFileExtensionForMime(contentType);
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "meetings.recordings.download",
+        `meeting_recording:${rec.id}`,
+        "ok",
+        {
+          meetingId: room.id,
+          sizeBytes: bytes.byteLength,
+        },
+      );
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Disposition": `attachment; filename="recording-${rec.id}.${ext}"`,
+          "Content-Length": String(bytes.byteLength),
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store",
+        },
+      });
+    } catch (err) {
+      if (err instanceof EncryptedObjectNotFoundError) {
+        return c.json({ error: "Recording media object not found in archive" }, 404);
+      }
+      if (err instanceof EncryptedObjectIntegrityError) {
+        return c.json({ error: "Recording archive integrity verification failed" }, 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/meetings/:id/recordings/:recordingId/transcript", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "meetings:read")) {
+      return c.json({ error: "Missing meetings:read scope" }, 403);
+    }
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    const recordingId = (c.req.param("recordingId") ?? "").trim();
+    const room = await repos.cal.getMeetingRoomRowOnly(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    if (!(await canAccessMeetingArtifacts(repos, room, actor))) {
+      return c.json({ error: "Not authorized to read transcripts for this meeting" }, 403);
+    }
+
+    const rec = await repos.cal.getMeetingRecordingById(recordingId);
+    if (!rec || rec.meetingId !== room.id) {
+      return c.json({ error: "Meeting recording not found" }, 404);
+    }
+
+    if (rec.transcriptStatus !== "ready" || !rec.transcriptTextEncrypted) {
+      return c.json({
+        recordingId: rec.id,
+        meetingId: room.id,
+        status: rec.transcriptStatus,
+        language: rec.transcriptLanguage,
+        text: null,
+        summary: null,
+        ...(rec.transcriptError ? { error: rec.transcriptError } : {}),
+      });
+    }
+
+    const decrypted = await decryptMeetingTranscriptPayload(runtime, rec);
+    return c.json({
+      recordingId: rec.id,
+      meetingId: room.id,
+      status: rec.transcriptStatus,
+      language: rec.transcriptLanguage,
+      text: decrypted.text,
+      summary: decrypted.summary,
+    });
+  });
+
+  app.post("/api/v1/meetings/:id/recordings/:recordingId/transcribe", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "meetings:write")) {
+      return c.json({ error: "Missing meetings:write scope" }, 403);
+    }
+
+    const env = runtime.getEnv();
+    if (!isTranscriptionGloballyEnabled(env)) {
+      return c.json(
+        {
+          error: "Meeting transcription is disabled globally on this deployment",
+          code: "TRANSCRIPTION_GLOBALLY_DISABLED",
+        },
+        403,
+      );
+    }
+    if (!env.AI || typeof env.AI.run !== "function") {
+      return c.json(
+        {
+          error: "Workers AI binding (AI) is not configured",
+          code: "AI_BINDING_UNCONFIGURED",
+        },
+        503,
+      );
+    }
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    const recordingId = (c.req.param("recordingId") ?? "").trim();
+    const room = await repos.cal.getMeetingRoomById(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    if (!isMeetingModerator(room, actor)) {
+      return c.json(
+        { error: "Only meeting hosts, cohosts, or admins can transcribe recordings" },
+        403,
+      );
+    }
+
+    const rec = await repos.cal.getMeetingRecordingById(recordingId);
+    if (!rec || rec.meetingId !== room.id) {
+      return c.json({ error: "Meeting recording not found" }, 404);
+    }
+    if (!rec.r2ObjectKey || !rec.dekWrapped) {
+      return c.json(
+        { error: "Recording media archive is not available yet", code: "RECORDING_NOT_READY" },
+        409,
+      );
+    }
+
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsed = transcribeRecordingBodySchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid transcription options", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    let mediaBytes: Uint8Array<ArrayBuffer>;
+    try {
+      const decrypted = await decryptMeetingRecordingBytes(runtime, rec);
+      mediaBytes = decrypted.bytes;
+    } catch (err) {
+      if (err instanceof EncryptedObjectNotFoundError) {
+        return c.json({ error: "Recording media object not found in archive" }, 404);
+      }
+      throw err;
+    }
+
+    if (mediaBytes.byteLength === 0) {
+      return c.json({ error: "Recording audio payload is empty" }, 400);
+    }
+    if (mediaBytes.byteLength > WHISPER_MAX_AUDIO_BYTES) {
+      return c.json(
+        {
+          error: "Recording exceeds 25 MiB Whisper transcription limit",
+          code: "AUDIO_TOO_LARGE",
+        },
+        413,
+      );
+    }
+
+    await repos.cal.updateMeetingRecording(rec.id, {
+      transcriptStatus: "processing",
+      transcriptError: null,
+    });
+
+    try {
+      const result = await transcribeAudioWithWhisper(env.AI, mediaBytes, {
+        ...(parsed.data.language ? { language: parsed.data.language } : {}),
+        ...(parsed.data.prompt ? { prompt: parsed.data.prompt } : {}),
+      });
+      const encrypted = await encryptMeetingTranscriptPayload(
+        runtime,
+        room.id,
+        rec.id,
+        result.text,
+      );
+      await repos.cal.updateMeetingRecording(rec.id, {
+        transcriptStatus: "ready",
+        transcriptTextEncrypted: encrypted.transcriptTextEncrypted,
+        transcriptDekWrapped: encrypted.transcriptDekWrapped,
+        transcriptSummaryEncrypted: encrypted.transcriptSummaryEncrypted,
+        transcriptLanguage: result.language,
+        transcriptError: null,
+      });
+
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "meetings.recordings.transcribe",
+        `meeting_recording:${rec.id}`,
+        "ok",
+        {
+          meetingId: room.id,
+          model: result.model,
+          language: result.language,
+          wordCount: result.wordCount,
+        },
+      );
+
+      return c.json({
+        ok: true,
+        recordingId: rec.id,
+        meetingId: room.id,
+        status: "ready",
+        model: result.model,
+        language: result.language,
+        wordCount: result.wordCount,
+        text: result.text,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message.slice(0, 500) : "Transcription failed";
+      await repos.cal.updateMeetingRecording(rec.id, {
+        transcriptStatus: "failed",
+        transcriptError: errMsg,
+      });
+      await runtime.appendAudit(
+        repos,
+        actor,
+        "meetings.recordings.transcribe",
+        `meeting_recording:${rec.id}`,
+        "denied",
+        {
+          meetingId: room.id,
+          reason: errMsg.slice(0, 200),
+        },
+      );
+      return c.json({ error: "Whisper transcription failed", code: "TRANSCRIPTION_FAILED" }, 502);
+    }
+  });
+
+  app.post("/api/v1/webhooks/realtimekit", async (c) => {
+    const declaredLengthRaw = c.req.header("content-length");
+    if (declaredLengthRaw) {
+      const declaredLength = Number.parseInt(declaredLengthRaw, 10);
+      if (Number.isFinite(declaredLength) && declaredLength > PROVIDER_WEBHOOK_MAX_BYTES) {
+        return c.json(
+          { error: `Webhook payload exceeds ${PROVIDER_WEBHOOK_MAX_BYTES} byte limit` },
+          413,
+        );
+      }
+    }
+
+    const env = runtime.getEnv();
+    const webhookSecret = env.CF_REALTIME_WEBHOOK_SECRET?.trim() ?? "";
+    if (!webhookSecret) {
+      return c.json(
+        {
+          error: "RealtimeKit webhook secret is not configured",
+          code: "WEBHOOK_SECRET_UNCONFIGURED",
+        },
+        401,
+      );
+    }
+
+    const sigHeader =
+      c.req.header("rtk-signature") ??
+      c.req.header("dyte-signature") ??
+      c.req.header("x-rtk-signature");
+    if (!sigHeader) {
+      return c.json(
+        { error: "Missing rtk-signature webhook header", code: "MISSING_WEBHOOK_SIGNATURE" },
+        401,
+      );
+    }
+
+    const bodyRead = await readStreamBytesWithLimit(
+      c.req.raw.body,
+      () => c.req.raw.arrayBuffer(),
+      PROVIDER_WEBHOOK_MAX_BYTES,
+    );
+    if (!bodyRead.ok) {
+      return c.json(
+        { error: `Webhook payload exceeds ${PROVIDER_WEBHOOK_MAX_BYTES} byte limit` },
+        413,
+      );
+    }
+
+    const validSignature = await verifyRealtimeKitWebhookSignature(
+      bodyRead.bytes,
+      sigHeader,
+      webhookSecret,
+    );
+    if (!validSignature) {
+      return c.json(
+        { error: "Invalid RealtimeKit webhook signature", code: "INVALID_WEBHOOK_SIGNATURE" },
+        401,
+      );
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ error: "Invalid webhook JSON object" }, 400);
+      }
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "Malformed webhook JSON body" }, 400);
+    }
+
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const eventName = typeof payload.event === "string" ? payload.event.trim() : "";
+    const asObj = (val: unknown): Record<string, unknown> | null =>
+      val && typeof val === "object" && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : null;
+    const readStr = (...vals: unknown[]): string | null => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim().length > 0) return v.trim();
+      }
+      return null;
+    };
+    const readNum = (...vals: unknown[]): number | null => {
+      for (const v of vals) {
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+      }
+      return null;
+    };
+
+    const dataObj = asObj(payload.data);
+    const recordingObj = asObj(payload.recording) ?? asObj(dataObj?.recording);
+    const meetingObj = asObj(payload.meeting) ?? asObj(dataObj?.meeting);
+    const participantObj = asObj(payload.participant) ?? asObj(dataObj?.participant);
+
+    if (eventName === "recording.statusUpdate") {
+      const providerRecordingId = readStr(
+        payload.recordingId,
+        payload.recording_id,
+        recordingObj?.id,
+        dataObj?.recording_id,
+        dataObj?.id,
+      );
+      const providerMeetingId = readStr(
+        meetingObj?.id,
+        payload.meetingId,
+        payload.meeting_id,
+        recordingObj?.meetingId,
+        recordingObj?.meeting_id,
+        dataObj?.meeting_id,
+        dataObj?.meetingId,
+      );
+      const rawStatus =
+        readStr(payload.status, recordingObj?.status, dataObj?.status)?.toUpperCase() ?? "";
+      const downloadUrl = readStr(
+        payload.download_url,
+        payload.downloadUrl,
+        recordingObj?.download_url,
+        recordingObj?.downloadUrl,
+        dataObj?.download_url,
+        dataObj?.downloadUrl,
+      );
+      const durationSeconds = Math.trunc(
+        readNum(
+          payload.durationSeconds,
+          payload.duration,
+          recordingObj?.recordingDuration,
+          recordingObj?.duration,
+          dataObj?.recording_duration,
+          dataObj?.duration,
+        ) ?? 0,
+      );
+      const payloadMimeType = readStr(
+        payload.mimeType,
+        payload.mime_type,
+        payload.contentType,
+        recordingObj?.mimeType,
+        recordingObj?.mime_type,
+        dataObj?.mime_type,
+      );
+
+      let recording = providerRecordingId
+        ? await repos.cal.getMeetingRecordingByProviderId(providerRecordingId)
+        : null;
+      let room = recording ? await repos.cal.getMeetingRoomRowOnly(recording.meetingId) : null;
+      if (!room && providerMeetingId) {
+        room = await resolveMeetingRoomByProviderId(repos, providerMeetingId);
+      }
+      if (!room) {
+        return c.json({ ok: true, ignored: true, reason: "meeting_not_found" }, 202);
+      }
+
+      if (!recording) {
+        recording = await repos.cal.createMeetingRecording({
+          meetingId: room.id,
+          providerRecordingId,
+          status: "processing",
+          transcriptStatus:
+            isTranscriptionGloballyEnabled(env) && room.transcriptionEnabled
+              ? "pending"
+              : "disabled",
+        });
+      }
+
+      if (rawStatus === "FAILED" || rawStatus === "ERRORED") {
+        await repos.cal.updateMeetingRecording(recording.id, {
+          status: "failed",
+          endedAt: recording.endedAt ?? nowIso(),
+        });
+        await runtime.appendAudit(
+          repos,
+          null,
+          "webhooks.realtimekit.recording_failed",
+          `meeting_recording:${recording.id}`,
+          "denied",
+          {
+            meetingId: room.id,
+            providerRecordingId,
+            providerStatus: rawStatus,
+          },
+        );
+        return c.json({
+          ok: true,
+          event: eventName,
+          recordingId: recording.id,
+          meetingId: room.id,
+          status: "failed",
+        });
+      }
+
+      const isReadyEvent =
+        rawStatus === "UPLOADED" ||
+        rawStatus === "READY" ||
+        rawStatus === "COMPLETED" ||
+        Boolean(downloadUrl);
+
+      if (!isReadyEvent) {
+        const nextStatus =
+          rawStatus === "INVOKED" || rawStatus === "RECORDING" ? "recording" : "processing";
+        await repos.cal.updateMeetingRecording(recording.id, { status: nextStatus });
+        return c.json({
+          ok: true,
+          event: eventName,
+          recordingId: recording.id,
+          meetingId: room.id,
+          status: nextStatus,
+        });
+      }
+
+      if (!downloadUrl) {
+        return c.json({ error: "Missing download_url for ready recording webhook" }, 400);
+      }
+      if (!isSafeHttpsUrl(downloadUrl, { requirePort443: true })) {
+        return c.json({ error: "Unsafe recording download URL", code: "UNSAFE_DOWNLOAD_URL" }, 400);
+      }
+
+      // Idempotent retry handling for WORM archive bucket
+      let mediaBytes: Uint8Array<ArrayBuffer>;
+      if (recording.status === "ready" && recording.r2ObjectKey && recording.dekWrapped) {
+        const existingMedia = await decryptMeetingRecordingBytes(runtime, recording);
+        mediaBytes = existingMedia.bytes;
+      } else {
+        const fetchImpl = runtime.getRealtimeFetch() ?? fetch;
+        let mediaResp: Response;
+        try {
+          mediaResp = await fetchImpl(downloadUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(RECORDING_DOWNLOAD_TIMEOUT_MS),
+          });
+        } catch {
+          await repos.cal.updateMeetingRecording(recording.id, { status: "failed" });
+          return c.json({ error: "Failed to fetch recording media" }, 502);
+        }
+
+        if (mediaResp.redirected || (mediaResp.status >= 300 && mediaResp.status < 400)) {
+          await repos.cal.updateMeetingRecording(recording.id, { status: "failed" });
+          return c.json(
+            { error: "Recording download rejected HTTP redirect", code: "REDIRECT_REJECTED" },
+            400,
+          );
+        }
+        if (!mediaResp.ok) {
+          await repos.cal.updateMeetingRecording(recording.id, { status: "failed" });
+          return c.json({ error: `Recording download failed (HTTP ${mediaResp.status})` }, 502);
+        }
+
+        const mediaDeclaredLen = mediaResp.headers.get("content-length");
+        if (mediaDeclaredLen) {
+          const parsedLen = Number.parseInt(mediaDeclaredLen, 10);
+          if (Number.isFinite(parsedLen) && parsedLen > RECORDING_MAX_DOWNLOAD_BYTES) {
+            await repos.cal.updateMeetingRecording(recording.id, { status: "failed" });
+            return c.json({ error: "Recording exceeds 50 MiB archive size limit" }, 413);
+          }
+        }
+
+        const mediaRead = await readStreamBytesWithLimit(
+          mediaResp.body,
+          () => mediaResp.arrayBuffer(),
+          RECORDING_MAX_DOWNLOAD_BYTES,
+        );
+        if (!mediaRead.ok) {
+          await repos.cal.updateMeetingRecording(recording.id, { status: "failed" });
+          return c.json({ error: "Recording exceeds 50 MiB archive size limit" }, 413);
+        }
+        mediaBytes = mediaRead.bytes;
+
+        const mimeType = normalizeRecordingMimeType(
+          mediaResp.headers.get("content-type") ?? payloadMimeType,
+        );
+        const archived = await encryptAndStoreMeetingRecording(
+          runtime,
+          room.id,
+          recording.id,
+          mediaBytes,
+          mimeType,
+        );
+
+        const updatedAfterArchive = await repos.cal.updateMeetingRecording(recording.id, {
+          status: "ready",
+          r2ObjectKey: archived.r2ObjectKey,
+          dekWrapped: archived.dekWrapped,
+          sizeBytes: mediaBytes.byteLength,
+          durationSeconds,
+          mimeType,
+          endedAt: recording.endedAt ?? nowIso(),
+          transcriptStatus:
+            isTranscriptionGloballyEnabled(env) && room.transcriptionEnabled
+              ? "pending"
+              : "disabled",
+        });
+        if (updatedAfterArchive) {
+          recording = updatedAfterArchive;
+        }
+      }
+
+      // Strictly opt-in auto-transcription: requires global env flag AND room opt-in AND AI binding AND <= 25 MiB
+      if (
+        isTranscriptionGloballyEnabled(env) &&
+        room.transcriptionEnabled &&
+        recording.transcriptStatus !== "ready" &&
+        env.AI &&
+        typeof env.AI.run === "function" &&
+        mediaBytes.byteLength > 0 &&
+        mediaBytes.byteLength <= WHISPER_MAX_AUDIO_BYTES
+      ) {
+        await repos.cal.updateMeetingRecording(recording.id, {
+          transcriptStatus: "processing",
+          transcriptError: null,
+        });
+        try {
+          const result = await transcribeAudioWithWhisper(env.AI, mediaBytes);
+          const encrypted = await encryptMeetingTranscriptPayload(
+            runtime,
+            room.id,
+            recording.id,
+            result.text,
+          );
+          const updatedWithTranscript = await repos.cal.updateMeetingRecording(recording.id, {
+            transcriptStatus: "ready",
+            transcriptTextEncrypted: encrypted.transcriptTextEncrypted,
+            transcriptDekWrapped: encrypted.transcriptDekWrapped,
+            transcriptSummaryEncrypted: encrypted.transcriptSummaryEncrypted,
+            transcriptLanguage: result.language,
+            transcriptError: null,
+          });
+          if (updatedWithTranscript) {
+            recording = updatedWithTranscript;
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message.slice(0, 500) : "Transcription failed";
+          const updatedFailed = await repos.cal.updateMeetingRecording(recording.id, {
+            transcriptStatus: "failed",
+            transcriptError: errMsg,
+          });
+          if (updatedFailed) {
+            recording = updatedFailed;
+          }
+        }
+      }
+
+      await broadcastMeetingHubEvent(env, room.id, {
+        type: "meeting.recording.ready",
+        recordingId: recording.id,
+        status: recording.status,
+        transcriptStatus: recording.transcriptStatus,
+      });
+
+      await runtime.appendAudit(
+        repos,
+        null,
+        "webhooks.realtimekit.recording_ready",
+        `meeting_recording:${recording.id}`,
+        "ok",
+        {
+          meetingId: room.id,
+          providerRecordingId,
+          sizeBytes: recording.sizeBytes,
+          transcriptStatus: recording.transcriptStatus,
+        },
+      );
+
+      return c.json({
+        ok: true,
+        event: eventName,
+        recordingId: recording.id,
+        meetingId: room.id,
+        status: recording.status,
+        transcriptStatus: recording.transcriptStatus,
+      });
+    }
+
+    if (eventName === "meeting.participantLeft" || eventName === "meeting.ended") {
+      const providerMeetingId = readStr(
+        meetingObj?.id,
+        payload.meetingId,
+        payload.meeting_id,
+        dataObj?.meeting_id,
+        dataObj?.meetingId,
+      );
+      const room = providerMeetingId
+        ? await resolveMeetingRoomByProviderId(repos, providerMeetingId)
+        : null;
+      if (!room) {
+        return c.json({ ok: true, ignored: true, reason: "meeting_not_found" }, 202);
+      }
+
+      const now = nowIso();
+      await repos.cal.touchMeetingActivity(room.id, now);
+
+      if (eventName === "meeting.participantLeft") {
+        const customParticipantId = readStr(
+          participantObj?.customParticipantId,
+          participantObj?.custom_participant_id,
+          payload.customParticipantId,
+          payload.custom_participant_id,
+          dataObj?.custom_participant_id,
+        );
+        if (customParticipantId) {
+          const left = await repos.cal.leaveMeetingParticipantByIdentity(room.id, {
+            participantId: customParticipantId,
+          });
+          if (left) {
+            await broadcastMeetingHubEvent(env, room.id, {
+              type: "meeting.participant.left",
+              participantId: left.id,
+              userId: left.userId,
+              displayName: left.displayName,
+              role: left.role,
+            });
+          }
+        }
+      } else {
+        await repos.db
+          .prepare(
+            `UPDATE meeting_participants
+             SET admission_state = 'left', left_at = ?
+             WHERE meeting_id = ? AND left_at IS NULL`,
+          )
+          .bind(now, room.id)
+          .run();
+      }
+
+      return c.json({
+        ok: true,
+        event: eventName,
+        meetingId: room.id,
+      });
+    }
+
+    return c.json({ ok: true, ignored: true, event: eventName || "unknown" });
   });
 
   // ============================================================================

@@ -314,14 +314,11 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
   const loadPersonalContacts = useCallback(async (q: string) => {
     setPersonalLoading(true);
     try {
-      const params = new URLSearchParams();
-      if (q.trim()) params.set("q", q.trim());
-      const queryStr = params.toString();
-      const url = `/api/v1/contacts/personal${queryStr ? `?${queryStr}` : ""}`;
-      const res = await fetch(url, { headers: { Accept: "application/json" } });
-      if (!res.ok) return;
-      const data = (await res.json()) as { contacts?: PersonalContactItem[] };
-      setPersonalContacts(Array.isArray(data.contacts) ? data.contacts : []);
+      const trimmed = q.trim();
+      const data = await towerRpc.contacts.personal.list(trimmed ? { q: trimmed } : {});
+      setPersonalContacts(
+        Array.isArray(data.contacts) ? (data.contacts as unknown as PersonalContactItem[]) : [],
+      );
     } catch {
       // Ignore transient network errors
     } finally {
@@ -419,24 +416,29 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     setBookError(null);
     try {
       if (bookModalMode === "edit" && editingBook) {
-        const res = await fetch(`/api/v1/contacts/books/${encodeURIComponent(editingBook.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: trimmedName,
-            description: bookDescription.trim(),
-          }),
+        const data = await towerRpc.contacts.addressBooks.update({
+          id: editingBook.id,
+          name: trimmedName,
+          description: bookDescription.trim(),
         });
-        const data = (await res.json().catch(() => null)) as {
-          book?: AddressBookItem;
-          error?: string;
-        } | null;
-        if (!res.ok) {
-          setBookError(data?.error ?? "Unable to update address book.");
-          return;
-        }
-        if (data?.book) {
-          const updated = data.book;
+        const rawBook = data.addressBook as unknown as Partial<AddressBookItem> | undefined;
+        if (rawBook && typeof rawBook.id === "string" && rawBook.id.length > 0) {
+          const updated: AddressBookItem = {
+            ...editingBook,
+            ...rawBook,
+            id: rawBook.id,
+            mailboxId:
+              typeof rawBook.mailboxId === "string"
+                ? rawBook.mailboxId
+                : rawBook.mailboxId === null
+                  ? null
+                  : editingBook.mailboxId,
+            name: typeof rawBook.name === "string" ? rawBook.name : trimmedName,
+            description:
+              typeof rawBook.description === "string"
+                ? rawBook.description
+                : bookDescription.trim(),
+          };
           setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
         } else {
           await loadBooks();
@@ -473,7 +475,7 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
         getOrpcErrorMessage(
           err,
           bookModalMode === "edit"
-            ? "Network error while saving address book."
+            ? "Unable to update address book."
             : "Unable to create address book.",
         ),
       );
@@ -484,22 +486,15 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
 
   async function handleDeleteBook(book: AddressBookItem) {
     try {
-      const res = await fetch(`/api/v1/contacts/books/${encodeURIComponent(book.id)}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        showBanner("error", err?.error ?? "Unable to delete address book.");
-        return;
-      }
+      await towerRpc.contacts.addressBooks.delete({ id: book.id });
       setBooks((prev) => {
         const next = prev.filter((b) => b.id !== book.id);
         setSelectedBookId((curr) => (curr === book.id ? (next[0]?.id ?? null) : curr));
         return next;
       });
       showBanner("success", `Deleted address book "${book.name}".`);
-    } catch {
-      showBanner("error", "Network error while deleting address book.");
+    } catch (err) {
+      showBanner("error", getOrpcErrorMessage(err, "Unable to delete address book."));
     }
   }
 
@@ -672,28 +667,30 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     setCardError(null);
     try {
       const isEdit = cardModalMode === "edit" && editingCard;
-      const url = isEdit
-        ? `/api/v1/contacts/books/${encodeURIComponent(selectedBook.id)}/cards/${encodeURIComponent(editingCard.id)}`
-        : `/api/v1/contacts/books/${encodeURIComponent(selectedBook.id)}/cards`;
-      const res = await fetch(url, {
-        method: isEdit ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const primaryEmail = emails[0] ?? "";
+      const primaryPhone = phones[0] ?? "";
+      const trimmedOrg = cardOrg.trim();
+      const trimmedTitle = cardTitle.trim();
+
+      if (isEdit) {
+        await towerRpc.contacts.cards.update({
+          bookId: selectedBook.id,
+          cardId: editingCard.id,
           fullName,
-          emails,
-          phones,
-          organization: cardOrg.trim() || undefined,
-          title: cardTitle.trim() || undefined,
-          ...(isEdit && editingCard.etag ? { etag: editingCard.etag } : {}),
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        card?: ContactCardItem;
-        error?: string;
-      } | null;
-      if (!res.ok) {
-        setCardError(data?.error ?? "Unable to save contact card.");
-        return;
+          email: primaryEmail,
+          phone: primaryPhone,
+          organization: trimmedOrg,
+          title: trimmedTitle,
+        });
+      } else {
+        await towerRpc.contacts.cards.create({
+          bookId: selectedBook.id,
+          fullName,
+          ...(primaryEmail ? { email: primaryEmail } : {}),
+          ...(primaryPhone ? { phone: primaryPhone } : {}),
+          ...(trimmedOrg ? { organization: trimmedOrg } : {}),
+          ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        });
       }
       setCardModalMode(null);
       await loadCards(selectedBook.id, cardQuery);
@@ -701,8 +698,8 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
         "success",
         isEdit ? `Updated "${fullName}".` : `Added "${fullName}" to ${selectedBook.name}.`,
       );
-    } catch {
-      setCardError("Network error while saving contact card.");
+    } catch (err) {
+      setCardError(getOrpcErrorMessage(err, "Unable to save contact card."));
     } finally {
       setCardSaving(false);
     }

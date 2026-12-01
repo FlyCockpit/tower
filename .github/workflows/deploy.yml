@@ -98,6 +98,7 @@ jobs:
           TOWER_MAIL_DOMAIN: ${{ vars.TOWER_MAIL_DOMAIN }}
           TOWER_APP_NAME: ${{ vars.TOWER_APP_NAME }}
           AWS_SES_REGION: ${{ vars.AWS_SES_REGION }}
+          TOWER_ENABLE_TRANSCRIPTION: ${{ vars.TOWER_ENABLE_TRANSCRIPTION || 'false' }}
         run: |
           node --input-type=module <<'EOF'
           import { execFileSync } from "node:child_process";
@@ -170,6 +171,10 @@ jobs:
           const mailDomain = (process.env.TOWER_MAIL_DOMAIN ?? "").trim();
           const appName = (process.env.TOWER_APP_NAME ?? "").trim();
           const awsSesRegion = (process.env.AWS_SES_REGION ?? "").trim();
+          const enableTranscription =
+            (process.env.TOWER_ENABLE_TRANSCRIPTION ?? "false").trim() === "true"
+              ? "true"
+              : "false";
           const injections = [];
           if (primaryDomain && !/"routes"\s*:/.test(updated)) {
             injections.push(
@@ -177,11 +182,17 @@ jobs:
             );
             console.log(`Configured Cloudflare Custom Domain route: ${primaryDomain}`);
           }
-          const runtimeVars = {};
+          const runtimeVars = {
+            TOWER_ENABLE_TRANSCRIPTION: enableTranscription,
+          };
           if (primaryDomain) runtimeVars.TOWER_PRIMARY_DOMAIN = primaryDomain;
           if (mailDomain) runtimeVars.TOWER_MAIL_DOMAIN = mailDomain;
           if (appName) runtimeVars.TOWER_APP_NAME = appName;
           if (awsSesRegion) runtimeVars.AWS_SES_REGION = awsSesRegion;
+          if (enableTranscription === "true" && !/"ai"\s*:/.test(updated)) {
+            injections.push('  "ai": { "binding": "AI" }');
+            console.log("Configured Cloudflare Workers AI binding (AI) for opt-in transcription");
+          }
           if (Object.keys(runtimeVars).length > 0 && !/"vars"\s*:/.test(updated)) {
             injections.push(`  "vars": ${JSON.stringify(runtimeVars)}`);
           }
@@ -235,6 +246,7 @@ jobs:
           CF_REALTIME_APP_ID: ${{ secrets.CF_REALTIME_APP_ID || vars.CF_REALTIME_APP_ID }}
           PROVISIONED_REALTIME_APP_ID: ${{ steps.provision.outputs.realtime_app_id }}
           CF_REALTIME_API_TOKEN: ${{ secrets.CF_REALTIME_API_TOKEN }}
+          CF_REALTIME_WEBHOOK_SECRET: ${{ secrets.CF_REALTIME_WEBHOOK_SECRET }}
           TOWER_GATEWAY_HMAC_SECRET: ${{ secrets.TOWER_GATEWAY_HMAC_SECRET }}
         run: |
           node --input-type=module <<'EOF'
@@ -267,6 +279,7 @@ jobs:
             "AWS_SES_SECRET_ACCESS_KEY",
             "CF_REALTIME_APP_ID",
             "CF_REALTIME_API_TOKEN",
+            "CF_REALTIME_WEBHOOK_SECRET",
             "TOWER_GATEWAY_HMAC_SECRET",
           ];
 

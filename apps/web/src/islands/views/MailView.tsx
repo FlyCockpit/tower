@@ -52,6 +52,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 
 export interface ComposePrefill {
   to?: string;
@@ -1000,12 +1001,8 @@ export function MailView({
   const fetchDrafts = useCallback(async () => {
     setDraftsLoading(true);
     try {
-      const res = await fetch(
-        `/api/v1/mail/drafts?mailboxId=${encodeURIComponent(resolvedMailboxId)}`,
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as { drafts?: SavedDraftItem[] };
-      const list = Array.isArray(data.drafts) ? data.drafts : [];
+      const data = await towerRpc.mail.drafts.list();
+      const list = Array.isArray(data.drafts) ? (data.drafts as unknown as SavedDraftItem[]) : [];
       setDrafts(list);
       setSelectedDraftId((curr) =>
         curr && list.some((d) => d.id === curr) ? curr : (list[0]?.id ?? null),
@@ -1015,7 +1012,7 @@ export function MailView({
     } finally {
       setDraftsLoading(false);
     }
-  }, [resolvedMailboxId]);
+  }, []);
 
   useEffect(() => {
     if (activeFolder !== "drafts") return;
@@ -1196,6 +1193,7 @@ export function MailView({
   useEffect(() => {
     if (!rawActiveMessage) return;
     const messageId = rawActiveMessage.id;
+    const mailboxId = rawActiveMessage.mailboxId;
     const hasInlineBody = Boolean(rawActiveMessage.textBody || rawActiveMessage.htmlBody);
     if (hasInlineBody || loadedBodiesById[messageId] || fetchedBodyIdsRef.current.has(messageId)) {
       return;
@@ -1203,51 +1201,69 @@ export function MailView({
 
     fetchedBodyIdsRef.current.add(messageId);
     const controller = new AbortController();
+    let cancelled = false;
     setLoadingBodyId(messageId);
 
-    const params = new URLSearchParams();
-    if (rawActiveMessage.mailboxId) {
-      params.set("mailboxId", rawActiveMessage.mailboxId);
-    }
-    const qs = params.toString();
-    const url = `/api/v1/mail/messages/${encodeURIComponent(messageId)}${qs ? `?${qs}` : ""}`;
+    const applyFullMessage = (
+      full: Partial<MailMessageView> & { bodyText?: string; bodyHtml?: string },
+    ) => {
+      const textBody = full.textBody ?? full.bodyText ?? "";
+      const htmlBody = full.htmlBody ?? full.bodyHtml;
+      setLoadedBodiesById((prev) => ({
+        ...prev,
+        [messageId]: {
+          textBody,
+          ...(htmlBody ? { htmlBody } : {}),
+          ...(Array.isArray(full.attachments) ? { attachments: full.attachments } : {}),
+          ...(Array.isArray(full.spamReasons) ? { spamReasons: full.spamReasons } : {}),
+          ...(full.listUnsubscribe !== undefined ? { listUnsubscribe: full.listUnsubscribe } : {}),
+          ...(full.rfcMessageId !== undefined ? { rfcMessageId: full.rfcMessageId } : {}),
+          ...(Array.isArray(full.references) ? { references: full.references } : {}),
+        },
+      }));
+    };
 
-    void fetch(url, { signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok || controller.signal.aborted) return;
-        const payload = (await res.json()) as {
-          message?: Partial<MailMessageView> & { bodyText?: string; bodyHtml?: string };
-        } & Partial<MailMessageView> & { bodyText?: string; bodyHtml?: string };
-        const full = payload.message ?? payload;
-        const textBody = full.textBody ?? full.bodyText ?? "";
-        const htmlBody = full.htmlBody ?? full.bodyHtml;
-        setLoadedBodiesById((prev) => ({
-          ...prev,
-          [messageId]: {
-            textBody,
-            ...(htmlBody ? { htmlBody } : {}),
-            ...(Array.isArray(full.attachments) ? { attachments: full.attachments } : {}),
-            ...(Array.isArray(full.spamReasons) ? { spamReasons: full.spamReasons } : {}),
-            ...(full.listUnsubscribe !== undefined
-              ? { listUnsubscribe: full.listUnsubscribe }
-              : {}),
-            ...(full.rfcMessageId !== undefined ? { rfcMessageId: full.rfcMessageId } : {}),
-            ...(Array.isArray(full.references) ? { references: full.references } : {}),
-          },
-        }));
+    void towerRpc.mail.messages
+      .get({ id: messageId })
+      .then((payload) => {
+        if (cancelled) return;
+        const full = payload.message as unknown as Partial<MailMessageView> & {
+          bodyText?: string;
+          bodyHtml?: string;
+        };
+        applyFullMessage(full);
       })
-      .catch(() => {
-        if (controller.signal.aborted) {
+      .catch(async () => {
+        if (cancelled) {
           fetchedBodyIdsRef.current.delete(messageId);
+          return;
+        }
+        // Graceful fallback for delegated non-primary mailboxes
+        if (!mailboxId) return;
+        try {
+          const qs = new URLSearchParams({ mailboxId }).toString();
+          const res = await fetch(`/api/v1/mail/messages/${encodeURIComponent(messageId)}?${qs}`, {
+            signal: controller.signal,
+          });
+          if (!res.ok || cancelled || controller.signal.aborted) return;
+          const payload = (await res.json()) as {
+            message?: Partial<MailMessageView> & { bodyText?: string; bodyHtml?: string };
+          } & Partial<MailMessageView> & { bodyText?: string; bodyHtml?: string };
+          applyFullMessage(payload.message ?? payload);
+        } catch {
+          if (cancelled || controller.signal.aborted) {
+            fetchedBodyIdsRef.current.delete(messageId);
+          }
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!cancelled && !controller.signal.aborted) {
           setLoadingBodyId((current) => (current === messageId ? null : current));
         }
       });
 
     return () => {
+      cancelled = true;
       controller.abort();
     };
   }, [rawActiveMessage, loadedBodiesById]);
@@ -1515,6 +1531,100 @@ export function MailView({
     return () => controller.abort();
   }, [activeMessage, isDraftsView]);
 
+  const showLegalHoldAlert = useCallback(
+    (detail?: string) => {
+      const msg =
+        detail && /legal hold/i.test(detail)
+          ? detail
+          : "Protected by an active Legal Hold — this message cannot be permanently deleted or purged.";
+      setLegalHoldWarning(msg);
+      onNotify?.(msg, "warning");
+    },
+    [onNotify],
+  );
+
+  const updateMessageFlags = useCallback(
+    async (id: string, patch: Record<string, unknown>) => {
+      // Labels are not part of the typed oRPC messages.update contract
+      if ("labels" in patch || !onRefreshMail) {
+        await onUpdateMessage(id, patch);
+        return;
+      }
+
+      const targetMsg = messages.find((m) => m.id === id);
+      // Moving a trashed/archived/spam message into a custom folder requires resetting status="received"
+      if (
+        typeof patch.folderId === "string" &&
+        patch.status === "received" &&
+        targetMsg &&
+        targetMsg.status !== "received"
+      ) {
+        await onUpdateMessage(id, patch);
+        return;
+      }
+
+      const rpcInput: {
+        id: string;
+        read?: boolean;
+        starred?: boolean;
+        folderId?: string | null;
+        snoozedUntil?: string | null;
+      } = { id };
+      let supportedByRpc = false;
+
+      if (typeof patch.read === "boolean") {
+        rpcInput.read = patch.read;
+        supportedByRpc = true;
+      }
+      if (typeof patch.starred === "boolean") {
+        rpcInput.starred = patch.starred;
+        supportedByRpc = true;
+      }
+      if (patch.snoozedUntil === null || typeof patch.snoozedUntil === "string") {
+        rpcInput.snoozedUntil = patch.snoozedUntil;
+        supportedByRpc = true;
+      }
+      if (typeof patch.folderId === "string") {
+        rpcInput.folderId = patch.folderId;
+        supportedByRpc = true;
+      } else if (patch.status === "archived") {
+        rpcInput.folderId = "archive";
+        supportedByRpc = true;
+      } else if (patch.status === "trashed") {
+        rpcInput.folderId = "trash";
+        supportedByRpc = true;
+      } else if (patch.status === "spam") {
+        rpcInput.folderId = "spam";
+        supportedByRpc = true;
+      } else if (
+        patch.status === "received" &&
+        (patch.folderId === null || patch.folderId === undefined)
+      ) {
+        rpcInput.folderId = "inbox";
+        supportedByRpc = true;
+      }
+
+      if (!supportedByRpc) {
+        await onUpdateMessage(id, patch);
+        return;
+      }
+
+      try {
+        await towerRpc.mail.messages.update(rpcInput);
+        await onRefreshMail();
+      } catch (err) {
+        const errMsg = getOrpcErrorMessage(err, "");
+        if (/legal hold/i.test(errMsg)) {
+          showLegalHoldAlert(errMsg);
+          return;
+        }
+        // Graceful fallback for delegated non-primary mailboxes
+        await onUpdateMessage(id, patch);
+      }
+    },
+    [messages, onRefreshMail, onUpdateMessage, showLegalHoldAlert],
+  );
+
   // Keyboard shortcuts: J / K (next/prev message), / (focus search), ? (shortcuts help modal)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1561,7 +1671,7 @@ export function MailView({
         const next = filtered[Math.min(filtered.length - 1, idx + 1)];
         if (next) {
           setSelectedId(next.id);
-          if (!next.read) void onUpdateMessage(next.id, { read: true });
+          if (!next.read) void updateMessageFlags(next.id, { read: true });
         }
         return;
       }
@@ -1581,7 +1691,7 @@ export function MailView({
         const prev = filtered[Math.max(0, idx - 1)];
         if (prev) {
           setSelectedId(prev.id);
-          if (!prev.read) void onUpdateMessage(prev.id, { read: true });
+          if (!prev.read) void updateMessageFlags(prev.id, { read: true });
         }
       }
     };
@@ -1594,7 +1704,7 @@ export function MailView({
     drafts,
     activeDraft,
     isDraftsView,
-    onUpdateMessage,
+    updateMessageFlags,
     keyboardShortcutsEnabled,
   ]);
 
@@ -1622,15 +1732,6 @@ export function MailView({
     } else {
       setSelectedBulkIds(filtered.map((m) => m.id));
     }
-  }
-
-  function showLegalHoldAlert(detail?: string) {
-    const msg =
-      detail && /legal hold/i.test(detail)
-        ? detail
-        : "Protected by an active Legal Hold — this message cannot be permanently deleted or purged.";
-    setLegalHoldWarning(msg);
-    onNotify?.(msg, "warning");
   }
 
   async function runBulkAction(
@@ -1668,39 +1769,50 @@ export function MailView({
       purge: "Permanently purged",
     };
 
-    const firstMsg = filtered.find((m) => m.id === targetIds[0]);
-    const mailboxId = firstMsg?.mailboxId ?? resolvedMailboxId;
+    const rpcBulkPayload = (() => {
+      switch (action) {
+        case "read":
+          return { action: "mark_read" as const };
+        case "unread":
+          return { action: "mark_unread" as const };
+        case "archive":
+          return { action: "move" as const, folderId: "archive" };
+        case "spam":
+          return { action: "move" as const, folderId: "spam" };
+        case "inbox":
+          return { action: "move" as const, folderId: "inbox" };
+        case "trash":
+          return { action: "trash" as const };
+        case "folder":
+          return { action: "move" as const, folderId: targetFolderId ?? null };
+        case "purge":
+          return { action: "delete" as const };
+      }
+    })();
 
     try {
       let bulkSucceeded = false;
       let bulkFailedMessage: string | null = null;
       try {
-        const res = await fetch("/api/v1/mail/messages/bulk", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mailboxId,
-            action,
-            messageIds: targetIds,
-            ...(action === "folder" && targetFolderId ? { targetFolderId } : {}),
-          }),
-        });
-        if (res.status === 422) {
-          const errBody = (await res.json().catch(() => null)) as {
-            error?: string;
-            code?: string;
-          } | null;
-          if (!errBody?.code || errBody.code === "LEGAL_HOLD_ACTIVE") {
-            showLegalHoldAlert(errBody?.error);
-            return;
-          }
+        let totalProcessed = 0;
+        let totalSkipped = 0;
+        for (let offset = 0; offset < targetIds.length; offset += 100) {
+          const chunk = targetIds.slice(offset, offset + 100);
+          const result = await towerRpc.mail.messages.bulk({
+            messageIds: chunk,
+            ...rpcBulkPayload,
+          });
+          totalProcessed += result.processedIds.length;
+          totalSkipped += result.skippedIds.length;
         }
-        bulkSucceeded = res.ok;
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-          bulkFailedMessage = errBody?.error ?? null;
+        bulkSucceeded = totalProcessed > 0 || totalSkipped === 0;
+      } catch (err) {
+        const errMsg = getOrpcErrorMessage(err, "");
+        if (/legal hold/i.test(errMsg)) {
+          showLegalHoldAlert(errMsg);
+          return;
         }
-      } catch {
+        bulkFailedMessage = errMsg || null;
         bulkSucceeded = false;
       }
 
@@ -1879,57 +1991,32 @@ export function MailView({
     setAddingSenderContact(true);
     try {
       let bookId: string | null = null;
-      const booksRes = await fetch("/api/v1/contacts/books");
-      if (booksRes.ok) {
-        const booksData = (await booksRes.json()) as {
-          books?: Array<{ id: string; name?: string }>;
-        };
-        bookId = booksData.books?.[0]?.id ?? null;
-      }
+      const booksData = await towerRpc.contacts.addressBooks.list();
+      bookId = booksData.addressBooks[0]?.id ?? null;
       if (!bookId) {
-        const createBookRes = await fetch("/api/v1/contacts/books", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mailboxId: msg.mailboxId || resolvedMailboxId,
-            name: "Personal",
-          }),
-        });
-        if (createBookRes.ok) {
-          const created = (await createBookRes.json()) as {
-            book?: { id: string };
-            id?: string;
-          };
-          bookId = created.book?.id ?? created.id ?? null;
-        }
+        const created = await towerRpc.contacts.addressBooks.create({ name: "Personal" });
+        const rawBook = created.addressBook as { id?: unknown } | undefined;
+        bookId = typeof rawBook?.id === "string" ? rawBook.id : null;
       }
       if (!bookId) {
         onNotify?.("Could not locate an address book to save this contact.", "error");
         return;
       }
 
-      const cardRes = await fetch(`/api/v1/contacts/books/${encodeURIComponent(bookId)}/cards`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fullName: msg.fromName?.trim() || msg.fromAddress,
-          emails: [msg.fromAddress],
-        }),
+      await towerRpc.contacts.cards.create({
+        bookId,
+        fullName: msg.fromName?.trim() || msg.fromAddress,
+        email: msg.fromAddress,
       });
-      if (cardRes.ok) {
-        setAddedContactEmails((prev) => ({
-          ...prev,
-          [msg.fromAddress.toLowerCase()]: true,
-        }));
-        const notice = `Added ${msg.fromName || msg.fromAddress} to Contacts`;
-        showBriefNotice(notice);
-        onNotify?.(notice, "success");
-      } else {
-        const err = (await cardRes.json().catch(() => null)) as { error?: string } | null;
-        onNotify?.(err?.error ?? "Could not add sender to Contacts.", "error");
-      }
-    } catch {
-      onNotify?.("Could not add sender to Contacts while offline.", "error");
+      setAddedContactEmails((prev) => ({
+        ...prev,
+        [msg.fromAddress.toLowerCase()]: true,
+      }));
+      const notice = `Added ${msg.fromName || msg.fromAddress} to Contacts`;
+      showBriefNotice(notice);
+      onNotify?.(notice, "success");
+    } catch (err) {
+      onNotify?.(getOrpcErrorMessage(err, "Could not add sender to Contacts."), "error");
     } finally {
       setAddingSenderContact(false);
     }
@@ -1938,7 +2025,7 @@ export function MailView({
   async function handleSnoozeOneDay(msg: MailMessageView) {
     const snoozedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     setSnoozedUntilById((prev) => ({ ...prev, [msg.id]: snoozedUntil }));
-    await onUpdateMessage(msg.id, { snoozedUntil });
+    await updateMessageFlags(msg.id, { snoozedUntil });
     showBriefNotice(
       `Snoozed until ${new Date(snoozedUntil).toLocaleString([], {
         month: "short",
@@ -1996,32 +2083,20 @@ export function MailView({
     if (deletingDraftId === draft.id) return;
     setDeletingDraftId(draft.id);
     try {
-      const res = await fetch(
-        `/api/v1/mail/drafts/${encodeURIComponent(draft.id)}?mailboxId=${encodeURIComponent(draft.mailboxId || resolvedMailboxId)}`,
-        { method: "DELETE" },
-      );
-      if (res.status === 422) {
-        const errBody = (await res.json().catch(() => null)) as {
-          error?: string;
-          code?: string;
-        } | null;
-        if (!errBody?.code || errBody.code === "LEGAL_HOLD_ACTIVE") {
-          showLegalHoldAlert(errBody?.error);
-          return;
-        }
+      await towerRpc.mail.drafts.delete({ id: draft.id });
+      setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
+      if (selectedDraftId === draft.id) {
+        setSelectedDraftId(null);
       }
-      if (res.ok) {
-        setDrafts((prev) => prev.filter((d) => d.id !== draft.id));
-        if (selectedDraftId === draft.id) {
-          setSelectedDraftId(null);
-        }
-        showBriefNotice("Draft deleted");
-        onNotify?.("Draft deleted", "success");
-      } else {
-        onNotify?.("Could not delete draft.", "error");
+      showBriefNotice("Draft deleted");
+      onNotify?.("Draft deleted", "success");
+    } catch (err) {
+      const errMsg = getOrpcErrorMessage(err, "");
+      if (/legal hold/i.test(errMsg)) {
+        showLegalHoldAlert(errMsg);
+        return;
       }
-    } catch {
-      onNotify?.("Could not delete draft while offline.", "error");
+      onNotify?.(errMsg || "Could not delete draft.", "error");
     } finally {
       setDeletingDraftId(null);
     }
@@ -2955,7 +3030,7 @@ export function MailView({
                     <button
                       type="button"
                       aria-label={msg.starred ? "Remove star" : "Star message"}
-                      onClick={() => void onUpdateMessage(msg.id, { starred: !msg.starred })}
+                      onClick={() => void updateMessageFlags(msg.id, { starred: !msg.starred })}
                       className="flex min-h-11 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
                     >
                       <Star
@@ -2974,7 +3049,7 @@ export function MailView({
                         setSpamPanelOpen(false);
                         setLabelPopoverOpen(false);
                         setSenderPopoverMsgId(null);
-                        if (!msg.read) void onUpdateMessage(msg.id, { read: true });
+                        if (!msg.read) void updateMessageFlags(msg.id, { read: true });
                       }}
                       className="min-w-0 flex-1 cursor-pointer py-1 pe-1 text-start"
                     >
@@ -3179,7 +3254,7 @@ export function MailView({
                     variant="ghost"
                     size="sm"
                     onClick={() =>
-                      void onUpdateMessage(activeMessage.id, { read: !activeMessage.read })
+                      void updateMessageFlags(activeMessage.id, { read: !activeMessage.read })
                     }
                   >
                     {activeMessage.read ? (
@@ -3193,7 +3268,7 @@ export function MailView({
                     variant="ghost"
                     size="sm"
                     onClick={() =>
-                      void onUpdateMessage(activeMessage.id, {
+                      void updateMessageFlags(activeMessage.id, {
                         status: activeMessage.status === "spam" ? "received" : "spam",
                       })
                     }
@@ -3215,16 +3290,16 @@ export function MailView({
                         const target = e.target.value;
                         if (!target) return;
                         if (target === "__inbox") {
-                          void onUpdateMessage(activeMessage.id, {
+                          void updateMessageFlags(activeMessage.id, {
                             status: "received",
                             folderId: null,
                           });
                         } else if (target === "__archive") {
-                          void onUpdateMessage(activeMessage.id, { status: "archived" });
+                          void updateMessageFlags(activeMessage.id, { status: "archived" });
                         } else if (target === "__trash") {
-                          void onUpdateMessage(activeMessage.id, { status: "trashed" });
+                          void updateMessageFlags(activeMessage.id, { status: "trashed" });
                         } else {
-                          void onUpdateMessage(activeMessage.id, {
+                          void updateMessageFlags(activeMessage.id, {
                             status: "received",
                             folderId: target,
                           });
@@ -3349,7 +3424,9 @@ export function MailView({
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => void onUpdateMessage(activeMessage.id, { status: "archived" })}
+                    onClick={() =>
+                      void updateMessageFlags(activeMessage.id, { status: "archived" })
+                    }
                   >
                     <Archive className="size-3.5" aria-hidden="true" />
                     <span>Archive</span>
@@ -3357,7 +3434,7 @@ export function MailView({
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => void onUpdateMessage(activeMessage.id, { status: "trashed" })}
+                    onClick={() => void updateMessageFlags(activeMessage.id, { status: "trashed" })}
                   >
                     <Trash2 className="size-3.5" aria-hidden="true" />
                     <span>Trash</span>
@@ -3519,7 +3596,7 @@ export function MailView({
                           delete next[activeMessage.id];
                           return next;
                         });
-                        void onUpdateMessage(activeMessage.id, { snoozedUntil: null });
+                        void updateMessageFlags(activeMessage.id, { snoozedUntil: null });
                       }}
                     >
                       Wake now

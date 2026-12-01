@@ -224,11 +224,29 @@ export interface IcalEvent {
   alarms?: Array<Record<string, string>>;
 }
 
+export type IcalTodoStatus = "NEEDS-ACTION" | "IN-PROCESS" | "COMPLETED" | "CANCELLED";
+
+export interface IcalTodo {
+  uid: string;
+  summary: string;
+  description?: string;
+  status?: IcalTodoStatus;
+  priority?: number;
+  due?: string | null;
+  dueTzid?: string;
+  completed?: string | null;
+  percentComplete?: number;
+  dtstamp?: string;
+  rrule?: string;
+  alarms?: Array<Record<string, string>>;
+}
+
 export interface ParsedIcalendar {
   version: string;
   prodId: string | null;
   method: ItipMethod | null;
   events: IcalEvent[];
+  todos: IcalTodo[];
 }
 
 const tzFormatterCache = new Map<string, Intl.DateTimeFormat | null>();
@@ -541,7 +559,7 @@ export function formatRrule(rrule: IcalRrule): string {
 }
 
 /**
- * Parses an RFC 5545 `VCALENDAR` payload into structured VEVENT entries.
+ * Parses an RFC 5545 `VCALENDAR` payload into structured VEVENT and VTODO entries.
  */
 export function parseIcalendar(ics: string): ParsedIcalendar {
   const lines = unfoldContentLines(ics);
@@ -549,8 +567,9 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
   let prodId: string | null = null;
   let method: ItipMethod | null = null;
   const events: IcalEvent[] = [];
+  const todos: IcalTodo[] = [];
 
-  let inEvent = false;
+  let activeComponent: "VEVENT" | "VTODO" | null = null;
   let inValarm = false;
   let nestedComponentDepth = 0;
   let currentAlarm: Record<string, string> | null = null;
@@ -560,6 +579,9 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
     alarms: Array<Record<string, string>>;
     durationMs?: number;
   } = { attendees: [], exdates: [], alarms: [] };
+  let currentTodo: Partial<IcalTodo> & {
+    alarms: Array<Record<string, string>>;
+  } = { alarms: [] };
 
   for (const rawLine of lines) {
     const parsed = parseContentLine(rawLine);
@@ -567,15 +589,23 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
 
     if (parsed.name === "BEGIN") {
       const component = parsed.value.trim().toUpperCase();
-      if (!inEvent && component === "VEVENT") {
-        inEvent = true;
+      if (activeComponent === null && component === "VEVENT") {
+        activeComponent = "VEVENT";
         inValarm = false;
         nestedComponentDepth = 0;
         currentAlarm = null;
         current = { attendees: [], exdates: [], alarms: [] };
         continue;
       }
-      if (inEvent) {
+      if (activeComponent === null && component === "VTODO") {
+        activeComponent = "VTODO";
+        inValarm = false;
+        nestedComponentDepth = 0;
+        currentAlarm = null;
+        currentTodo = { alarms: [] };
+        continue;
+      }
+      if (activeComponent !== null) {
         if (nestedComponentDepth === 0 && component === "VALARM") {
           inValarm = true;
           currentAlarm = {};
@@ -588,10 +618,14 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
 
     if (parsed.name === "END") {
       const component = parsed.value.trim().toUpperCase();
-      if (inEvent && nestedComponentDepth > 0) {
+      if (activeComponent !== null && nestedComponentDepth > 0) {
         if (nestedComponentDepth === 1 && inValarm && component === "VALARM") {
           if (currentAlarm && Object.keys(currentAlarm).length > 0) {
-            current.alarms.push(currentAlarm);
+            if (activeComponent === "VEVENT") {
+              current.alarms.push(currentAlarm);
+            } else {
+              currentTodo.alarms.push(currentAlarm);
+            }
           }
           inValarm = false;
           currentAlarm = null;
@@ -599,7 +633,7 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
         nestedComponentDepth -= 1;
         continue;
       }
-      if (inEvent && component === "VEVENT") {
+      if (activeComponent === "VEVENT" && component === "VEVENT") {
         if (current.uid && current.dtstart) {
           let resolvedDtend = current.dtend;
           if (!resolvedDtend && current.durationMs !== undefined) {
@@ -630,7 +664,34 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
             ...(current.alarms.length > 0 ? { alarms: current.alarms } : {}),
           });
         }
-        inEvent = false;
+        activeComponent = null;
+        inValarm = false;
+        nestedComponentDepth = 0;
+        currentAlarm = null;
+        continue;
+      }
+      if (activeComponent === "VTODO" && component === "VTODO") {
+        if (currentTodo.uid) {
+          todos.push({
+            uid: currentTodo.uid,
+            summary: currentTodo.summary ?? "",
+            ...(currentTodo.description !== undefined
+              ? { description: currentTodo.description }
+              : {}),
+            ...(currentTodo.status ? { status: currentTodo.status } : {}),
+            ...(currentTodo.priority !== undefined ? { priority: currentTodo.priority } : {}),
+            ...(currentTodo.due !== undefined ? { due: currentTodo.due } : {}),
+            ...(currentTodo.dueTzid ? { dueTzid: currentTodo.dueTzid } : {}),
+            ...(currentTodo.completed !== undefined ? { completed: currentTodo.completed } : {}),
+            ...(currentTodo.percentComplete !== undefined
+              ? { percentComplete: currentTodo.percentComplete }
+              : {}),
+            ...(currentTodo.dtstamp ? { dtstamp: currentTodo.dtstamp } : {}),
+            ...(currentTodo.rrule ? { rrule: currentTodo.rrule } : {}),
+            ...(currentTodo.alarms.length > 0 ? { alarms: currentTodo.alarms } : {}),
+          });
+        }
+        activeComponent = null;
         inValarm = false;
         nestedComponentDepth = 0;
         currentAlarm = null;
@@ -639,7 +700,7 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
       continue;
     }
 
-    if (!inEvent) {
+    if (activeComponent === null) {
       if (parsed.name === "VERSION") version = parsed.value.trim();
       else if (parsed.name === "PRODID") prodId = parsed.value.trim();
       else if (parsed.name === "METHOD") {
@@ -654,6 +715,69 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
     if (nestedComponentDepth > 0) {
       if (inValarm && nestedComponentDepth === 1 && currentAlarm) {
         currentAlarm[parsed.name] = unescapeIcalText(parsed.value);
+      }
+      continue;
+    }
+
+    if (activeComponent === "VTODO") {
+      switch (parsed.name) {
+        case "UID":
+          currentTodo.uid = parsed.value.trim();
+          break;
+        case "SUMMARY":
+          currentTodo.summary = unescapeIcalText(parsed.value);
+          break;
+        case "DESCRIPTION":
+          currentTodo.description = unescapeIcalText(parsed.value);
+          break;
+        case "STATUS": {
+          const st = parsed.value.trim().toUpperCase();
+          if (
+            st === "NEEDS-ACTION" ||
+            st === "IN-PROCESS" ||
+            st === "COMPLETED" ||
+            st === "CANCELLED"
+          ) {
+            currentTodo.status = st;
+          }
+          break;
+        }
+        case "PRIORITY": {
+          const prio = Number.parseInt(parsed.value.trim(), 10);
+          if (Number.isInteger(prio) && prio >= 0 && prio <= 9) {
+            currentTodo.priority = prio;
+          }
+          break;
+        }
+        case "PERCENT-COMPLETE": {
+          const pct = Number.parseInt(parsed.value.trim(), 10);
+          if (Number.isInteger(pct) && pct >= 0 && pct <= 100) {
+            currentTodo.percentComplete = pct;
+          }
+          break;
+        }
+        case "DUE": {
+          const tzid = parsed.params.TZID?.[0]?.trim();
+          const dt = parseIcalDateTime(parsed.value, tzid);
+          currentTodo.due = dt.iso;
+          if (tzid) {
+            currentTodo.dueTzid = tzid;
+          }
+          break;
+        }
+        case "COMPLETED": {
+          const tzid = parsed.params.TZID?.[0]?.trim();
+          currentTodo.completed = parseIcalDateTime(parsed.value, tzid).iso;
+          break;
+        }
+        case "DTSTAMP":
+          currentTodo.dtstamp = parseIcalDateTime(parsed.value).iso;
+          break;
+        case "RRULE": {
+          const rr = parsed.value.trim().replace(/^RRULE:/i, "");
+          if (rr) currentTodo.rrule = rr;
+          break;
+        }
       }
       continue;
     }
@@ -758,7 +882,7 @@ export function parseIcalendar(ics: string): ParsedIcalendar {
     }
   }
 
-  return { version, prodId, method, events };
+  return { version, prodId, method, events, todos };
 }
 
 export interface GenerateIcalendarInput {
@@ -928,6 +1052,130 @@ export function generateVfreebusyIcalendar(input: GenerateVfreebusyInput): strin
   lines.push("END:VFREEBUSY");
   lines.push("END:VCALENDAR");
   return `${lines.map((l) => foldContentLine(l)).join("\r\n")}\r\n`;
+}
+
+export interface GenerateVtodoIcalendarOptions {
+  prodid?: string;
+  calName?: string;
+}
+
+/**
+ * Generates a folded RFC 5545 `VCALENDAR` containing `BEGIN:VTODO ... END:VTODO` components
+ * with strict UTF-8 octet folding and RFC 5545 text escaping.
+ */
+export function generateVtodoIcalendar(
+  todos: IcalTodo[],
+  options?: GenerateVtodoIcalendarOptions,
+): string {
+  const prodid = (options?.prodid ?? "-//FlyCockpit//Tower//EN").replace(/[\r\n]/g, "");
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    `PRODID:${prodid}`,
+    "CALSCALE:GREGORIAN",
+  ];
+  if (options?.calName) {
+    lines.push(`X-WR-CALNAME:${escapeIcalText(options.calName)}`);
+  }
+
+  for (const todo of todos) {
+    lines.push("BEGIN:VTODO");
+    lines.push(`UID:${todo.uid.replace(/[\r\n]/g, "")}`);
+    lines.push(`DTSTAMP:${formatIcalDateTime(todo.dtstamp ?? new Date().toISOString(), false)}`);
+    lines.push(`SUMMARY:${escapeIcalText(todo.summary)}`);
+    if (todo.description !== undefined) {
+      lines.push(`DESCRIPTION:${escapeIcalText(todo.description)}`);
+    }
+    if (todo.status) {
+      lines.push(`STATUS:${todo.status}`);
+    }
+    if (todo.priority !== undefined && Number.isFinite(todo.priority)) {
+      const clampedPriority = Math.max(0, Math.min(9, Math.round(todo.priority)));
+      lines.push(`PRIORITY:${clampedPriority}`);
+    }
+    if (todo.due) {
+      const dueLocal = todo.dueTzid ? formatIcalDateTimeInTz(todo.due, todo.dueTzid) : null;
+      if (todo.dueTzid && dueLocal) {
+        lines.push(`DUE;TZID=${quoteParam(todo.dueTzid)}:${dueLocal}`);
+      } else {
+        lines.push(`DUE:${formatIcalDateTime(todo.due, false)}`);
+      }
+    }
+    if (todo.completed) {
+      lines.push(`COMPLETED:${formatIcalDateTime(todo.completed, false)}`);
+    }
+    if (todo.percentComplete !== undefined && Number.isFinite(todo.percentComplete)) {
+      const clampedPct = Math.max(0, Math.min(100, Math.round(todo.percentComplete)));
+      lines.push(`PERCENT-COMPLETE:${clampedPct}`);
+    }
+    if (todo.rrule) {
+      const cleanRrule = todo.rrule
+        .trim()
+        .replace(/^RRULE:/i, "")
+        .replace(/[\r\n]/g, "");
+      if (cleanRrule) {
+        lines.push(`RRULE:${cleanRrule}`);
+      }
+    }
+    for (const alarm of todo.alarms ?? []) {
+      lines.push("BEGIN:VALARM");
+      for (const [rawKey, rawVal] of Object.entries(alarm)) {
+        const key = rawKey
+          .trim()
+          .toUpperCase()
+          .replace(/[\r\n:;]/g, "");
+        if (!key) continue;
+        const isTextProp = key === "SUMMARY" || key === "DESCRIPTION";
+        const formattedVal = isTextProp ? escapeIcalText(rawVal) : rawVal.replace(/[\r\n]/g, "");
+        lines.push(`${key}:${formattedVal}`);
+      }
+      lines.push("END:VALARM");
+    }
+    lines.push("END:VTODO");
+  }
+
+  lines.push("END:VCALENDAR");
+  return `${lines.map((l) => foldContentLine(l)).join("\r\n")}\r\n`;
+}
+
+export interface CaldavScheduleResponseItem {
+  recipient: string;
+  requestStatus: string;
+  calendarData?: string;
+}
+
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/**
+ * Builds an RFC 6638 CalDAV `<c:schedule-response>` XML document with strict XML escaping.
+ */
+export function generateCaldavScheduleResponseXml(responses: CaldavScheduleResponseItem[]): string {
+  const blocks = responses.map((item) => {
+    const trimmedRecipient = item.recipient.trim();
+    const href = /^[a-z][a-z0-9+.-]*:/i.test(trimmedRecipient)
+      ? trimmedRecipient
+      : `mailto:${trimmedRecipient}`;
+    const calendarDataLine =
+      item.calendarData !== undefined
+        ? `\n    <c:calendar-data>${escapeXmlText(item.calendarData)}</c:calendar-data>`
+        : "";
+    return [
+      "  <c:response>",
+      `    <c:recipient><d:href>${escapeXmlText(href)}</d:href></c:recipient>`,
+      `    <c:request-status>${escapeXmlText(item.requestStatus)}</c:request-status>${calendarDataLine}`,
+      "  </c:response>",
+    ].join("\n");
+  });
+
+  const inner = blocks.length > 0 ? `\n${blocks.join("\n")}\n` : "";
+  return `<?xml version="1.0" encoding="utf-8"?>\n<c:schedule-response xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${inner}</c:schedule-response>`;
 }
 
 export function createItipInvitation(event: IcalEvent): string {

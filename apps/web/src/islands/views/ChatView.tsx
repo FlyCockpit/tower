@@ -36,6 +36,7 @@ import {
   useState,
 } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 
 const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
@@ -432,12 +433,11 @@ export function ChatView({
     const channelId = activeChannelKey;
     setLoadingChannelId(channelId);
 
-    void fetch(`/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages?limit=25`)
-      .then(async (res) => {
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { messages?: ChatMessageExtended[] };
-        if (!Array.isArray(data.messages) || cancelled) return;
-        const fetched = data.messages;
+    void towerRpc.chat.messages
+      .list({ channelId, limit: 25 })
+      .then((data) => {
+        if (cancelled || !Array.isArray(data.messages)) return;
+        const fetched = data.messages as unknown as ChatMessageExtended[];
         fetchedChannelIdsRef.current.add(channelId);
         setLoadedMessagesByChannel((prev) => ({
           ...prev,
@@ -871,30 +871,43 @@ export function ChatView({
     setCreatingChannel(true);
     setCreateChannelError(null);
     try {
-      const res = await fetch("/api/v1/chat/channels", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      let created: ChatChannelView | undefined;
+      if (newChannelKind === "dm") {
+        const res = await fetch("/api/v1/chat/channels", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            slug,
+            kind: newChannelKind,
+            topic: newChannelTopic.trim(),
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          channel?: ChatChannelView;
+          error?: string;
+        } | null;
+
+        if (!res.ok) {
+          setCreateChannelError(data?.error ?? "Unable to create channel.");
+          return;
+        }
+        created = data?.channel;
+      } else {
+        const trimmedTopic = newChannelTopic.trim();
+        const data = await towerRpc.chat.channels.create({
           name,
           slug,
-          kind: newChannelKind,
-          topic: newChannelTopic.trim(),
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        channel?: ChatChannelView;
-        error?: string;
-      } | null;
-
-      if (!res.ok) {
-        setCreateChannelError(data?.error ?? "Unable to create channel.");
-        return;
+          isPrivate: newChannelKind === "private",
+          ...(trimmedTopic ? { description: trimmedTopic } : {}),
+        });
+        created = data.channel as unknown as ChatChannelView | undefined;
       }
 
-      if (data?.channel) {
-        const created = data.channel;
-        setLocalChannels((prev) => [...prev, created]);
-        handleSelectChannel(created.id, created.slug);
+      if (created && typeof created.id === "string") {
+        const channelToAdd = created;
+        setLocalChannels((prev) => [...prev, channelToAdd]);
+        handleSelectChannel(channelToAdd.id, channelToAdd.slug);
       }
       setCreateChannelOpen(false);
       setNewChannelName("");
@@ -903,8 +916,8 @@ export function ChatView({
       setNewChannelKind("public");
       setNewChannelTopic("");
       onNotify?.(`Created channel #${slug}.`, "success");
-    } catch {
-      setCreateChannelError("Network error while creating channel.");
+    } catch (err) {
+      setCreateChannelError(getOrpcErrorMessage(err, "Unable to create channel."));
     } finally {
       setCreatingChannel(false);
     }
@@ -1239,10 +1252,48 @@ export function ChatView({
   async function handleSubmit(e: SyntheticEvent) {
     e.preventDefault();
     if (!activeChannel || !draft.trim() || sending) return;
+    const channelId = activeChannel.id;
+    const body = draft.trim();
     setSending(true);
     try {
-      await onSendMessage(activeChannel.id, draft.trim());
+      const data = await towerRpc.chat.messages.send({ channelId, body });
+      const persisted = data.message as unknown as ChatMessageExtended | undefined;
+      if (persisted && typeof persisted.id === "string") {
+        setLoadedMessagesByChannel((prev) => {
+          const existing = prev[channelId] ?? [];
+          if (existing.some((m) => m.id === persisted.id)) return prev;
+          const next = [...existing, persisted].sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+          );
+          return { ...prev, [channelId]: next };
+        });
+        const mergedById = new Map<string, ChatMessageView>();
+        for (const item of [
+          ...(messagesByChannel[channelId] ?? []),
+          ...(loadedMessagesByChannel[channelId] ?? []),
+          persisted,
+        ]) {
+          mergedById.set(item.id, item);
+        }
+        onChannelMessagesLoadedRef.current?.(
+          channelId,
+          [...mergedById.values()].sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+          ),
+        );
+      }
       setDraft("");
+    } catch (err) {
+      if (!(err instanceof Error && "status" in err)) {
+        try {
+          await onSendMessage(channelId, body);
+          setDraft("");
+          return;
+        } catch {
+          // Fall through to notification
+        }
+      }
+      onNotify?.(getOrpcErrorMessage(err, "Unable to send message."), "error");
     } finally {
       setSending(false);
     }
@@ -1276,25 +1327,19 @@ export function ChatView({
     }));
 
     try {
-      const res = await fetch(
-        `/api/v1/chat/channels/${encodeURIComponent(activeChannel.id)}/messages`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ body, threadRootId: rootId }),
-        },
-      );
-      if (res.ok) {
-        const data = (await res.json()) as { message?: ChatMessageExtended };
-        if (data.message) {
-          const persisted = data.message;
-          setThreadRepliesByRoot((prev) => ({
-            ...prev,
-            [rootId]: (prev[rootId] ?? []).map((item) =>
-              item.id === optimisticId ? persisted : item,
-            ),
-          }));
-        }
+      const data = await towerRpc.chat.messages.send({
+        channelId: activeChannel.id,
+        body,
+        parentMessageId: rootId,
+      });
+      const persisted = data.message as unknown as ChatMessageExtended | undefined;
+      if (persisted && typeof persisted.id === "string") {
+        setThreadRepliesByRoot((prev) => ({
+          ...prev,
+          [rootId]: (prev[rootId] ?? []).map((item) =>
+            item.id === optimisticId ? persisted : item,
+          ),
+        }));
       }
     } catch {
       // Optimistic local reply remains visible cleanly

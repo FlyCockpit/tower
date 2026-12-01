@@ -180,7 +180,7 @@ describe("Lane D2: CalDAV & CardDAV Native-Client Hardening", () => {
       "<d:current-user-principal><d:href>/dav/</d:href></d:current-user-principal>",
     );
     expect(calsHomeXml).toContain(
-      '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>',
+      '<c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set>',
     );
     expect(calsHomeXml).toContain('<apple:calendar-color xmlns:apple="http://apple.com/ns/ical/">');
     expect(calsHomeXml).toContain("<c:max-resource-size>5242880</c:max-resource-size>");

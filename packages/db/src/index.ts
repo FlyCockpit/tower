@@ -65,8 +65,10 @@ export { type DemoWorkspaceSeedResult, seedDemoWorkspace } from "./repositories/
 export {
   applyInitialMigration,
   CORE_MIGRATIONS,
+  DAV_SYNC_AND_RAW_ICS_MIGRATION_SQL,
   INITIAL_MIGRATION_SQL,
   INITIAL_SCHEMA_SQL,
+  RECORDINGS_TRANSCRIPTS_VTODO_MIGRATION_SQL,
   WORKSPACE_SUITE_MIGRATION_SQL,
 } from "./schema-sql.ts";
 export { createId, normalizeCollisionKey, nowIso, sha256Hex } from "./utils.ts";
@@ -86,6 +88,20 @@ export const TOWER_MIGRATIONS = [
     description:
       "Additive workspace suite schema (drafts, staged attachments, OOO log, send rates, password reset, step-up, upstream SSO state, branding/settings, calendar/address-book sharing, WORM journal, KEK rotation, eDiscovery, GDPR/DSAR, SIEM, anomaly alerts, backups, DLQ, FTS rebuild, JMAP state)",
   },
+  {
+    id: "core:0003_dav_sync_and_raw_ics.sql",
+    track: "core",
+    filename: "0003_dav_sync_and_raw_ics.sql",
+    description:
+      "Additive CalDAV/CardDAV schema (raw_ics/dav_href preservation, calendar descriptions, monotonic RFC 6578 sync counters and tombstones)",
+  },
+  {
+    id: "core:0004_recordings_transcripts_vtodo.sql",
+    track: "core",
+    filename: "0004_recordings_transcripts_vtodo.sql",
+    description:
+      "Additive meeting recordings, opt-in encrypted Whisper transcripts, idle meeting activity/schedule tracking, and CalDAV VTODO tasks",
+  },
 ] as const;
 
 export interface TowerEnvBindings {
@@ -101,9 +117,12 @@ export interface TowerEnvBindings {
   TOWER_APP_NAME?: string;
   TOWER_PRIMARY_DOMAIN?: string;
   TOWER_MAIL_DOMAIN?: string;
+  TOWER_ENABLE_TRANSCRIPTION?: string;
   CF_ACCOUNT_ID?: string;
   CF_REALTIME_APP_ID?: string;
   CF_REALTIME_API_TOKEN?: string;
+  CF_REALTIME_WEBHOOK_SECRET?: string;
+  AI?: { run: (model: string, input: Record<string, unknown>) => Promise<unknown> };
   IMAP_GATEWAY_HOST?: string;
   SMTP_GATEWAY_HOST?: string;
 }

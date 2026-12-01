@@ -1139,6 +1139,74 @@ async function runScenario8(baseUrl) {
   );
 }
 
+async function runScenario9(baseUrl) {
+  const E2E_TASK_TITLE = "E2E CalDAV VTODO Task";
+  const E2E_CONTACT_NAME = "Ada Lovelace E2E";
+
+  // 1. Navigate to /calendar -> switch to Tasks (CalDAV VTODO) -> create task via towerRpc -> reload & verify persistence
+  ab(["open", `${baseUrl}/calendar`]);
+  await waitForBodyText("Calendar & Scheduling", "Calendar view for Tasks scenario");
+
+  ab(["find", "role", "tab", "click", "--name", "Tasks"]);
+  await waitForBodyText("Tasks & Reminders (CalDAV VTODO)", "Tasks (VTODO) tab heading");
+
+  ab(["find", "label", "New task", "fill", E2E_TASK_TITLE]);
+  ab(["find", "role", "button", "click", "--name", "Add Task"]);
+  await waitForBodyText(E2E_TASK_TITLE, "created CalDAV VTODO task rendered");
+
+  // Reload /calendar and confirm task persisted in D1 via towerRpc.calendar.tasks.list
+  ab(["reload"]);
+  await waitForBodyText("Calendar & Scheduling", "Calendar view after reload");
+  ab(["find", "role", "tab", "click", "--name", "Tasks"]);
+  await waitForBodyText(E2E_TASK_TITLE, "persisted CalDAV VTODO task after reload");
+
+  // 2. Navigate to /contacts -> create a contact card via towerRpc.contacts.cards.create -> reload & verify
+  ab(["open", `${baseUrl}/contacts`]);
+  await waitForBodyText("Contacts & Address Books", "Contacts view heading");
+  await waitForBodyText("Personal", "Personal address book loaded");
+
+  ab(["find", "role", "button", "click", "--name", "New Card"]);
+  await waitForCondition("Boolean(document.querySelector('input[placeholder=\"Elena Vance\"]'))", {
+    timeoutMs: 10_000,
+    label: "New Contact Card modal inputs",
+  });
+  ab(["find", "label", "Full name", "fill", E2E_CONTACT_NAME]);
+  ab(["find", "role", "button", "click", "--name", "Add Card"]);
+  await waitForBodyText(E2E_CONTACT_NAME, "created vCard contact rendered");
+
+  ab(["reload"]);
+  await waitForBodyText(E2E_CONTACT_NAME, "persisted vCard contact after reload");
+
+  // 3. Navigate to /meetings -> verify automatic roster (no Refresh Roster button) + global transcription opt-out
+  ab(["open", `${baseUrl}/meetings`]);
+  await waitForBodyText("Cloudflare Realtime Video Calls", "Meetings view heading");
+
+  const meetingsAudit = await abEval(`(async () => {
+    const body = document.body?.innerText ?? "";
+    const capRes = await fetch("/api/v2/meetings/capabilities", { credentials: "same-origin" });
+    const cap = await capRes.json().catch(() => null);
+    const oapiRes = await fetch("/api/v1/rpc/openapi.json", { credentials: "same-origin" });
+    const oapi = await oapiRes.json().catch(() => null);
+    return {
+      hasRefreshRoster: body.includes("Refresh Roster"),
+      capStatus: capRes.status,
+      transcriptionGloballyEnabled: cap?.transcriptionGloballyEnabled,
+      openapiVersion: oapi?.openapi,
+      openapiPathCount: Object.keys(oapi?.paths ?? {}).length,
+    };
+  })()`);
+
+  assert(
+    meetingsAudit &&
+      meetingsAudit.hasRefreshRoster === false &&
+      meetingsAudit.capStatus === 200 &&
+      meetingsAudit.transcriptionGloballyEnabled === false &&
+      meetingsAudit.openapiVersion === "3.1.1" &&
+      meetingsAudit.openapiPathCount >= 30,
+    `Meetings / oRPC E2E audit failed: ${JSON.stringify(meetingsAudit)}`,
+  );
+}
+
 async function main() {
   if (!existsSync(WRANGLER_CONFIG_PATH)) {
     throw new Error(`Wrangler config not found at ${WRANGLER_CONFIG_PATH}`);
@@ -1213,7 +1281,11 @@ async function main() {
         run: () => runScenario7(server.baseUrl),
       },
       {
-        name: "Scenario 8 — PWA Assets, Logos & Responsive Overflow + Zero Browser Errors",
+        name: "Scenario 8 — oRPC Tasks (VTODO), Contacts CRUD, Global Transcription Opt-Out & OpenAPI 3.1.1",
+        run: () => runScenario9(server.baseUrl),
+      },
+      {
+        name: "Scenario 9 — PWA Assets, Logos & Responsive Overflow + Zero Browser Errors",
         run: () => runScenario8(server.baseUrl),
       },
     ];
@@ -1261,7 +1333,7 @@ async function main() {
   console.log(`===================================================================`);
   console.log(`[e2e] Result: ${passCount}/${results.length} scenarios passed.`);
 
-  if (results.length !== 8 || passCount !== 8) {
+  if (results.length !== 9 || passCount !== 9) {
     process.exit(1);
   }
 }

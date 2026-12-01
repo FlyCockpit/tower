@@ -7,9 +7,12 @@ import {
   expandRruleOccurrences,
   extractVcardSearchKeys,
   formatRrule,
+  generateCaldavScheduleResponseXml,
   generateIcalendar,
   generateVfreebusyIcalendar,
+  generateVtodoIcalendar,
   type IcalEvent,
+  type IcalTodo,
   mergeVcardFields,
   parseIcalendar,
   parseRrule,
@@ -671,5 +674,168 @@ describe("@tower/core iCalendar (RFC 5545) & vCard 3.0/4.0", () => {
     const reparsedEmoji = parseIcalendar(icsEmoji);
     expect(reparsedEmoji.events[0]?.summary).toBe(`${"🚀".repeat(25)} Launch Plan 日本語`);
     expect(reparsedEmoji.events[0]?.description).toBe(`${"🎉".repeat(30)} Celebration`);
+  });
+
+  it("parses VTODO components with VALARM nesting guard, DUE;TZID, VALUE=DATE, PRIORITY, STATUS, PERCENT-COMPLETE, and RRULE", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Test//Tasks//EN",
+      "BEGIN:VEVENT",
+      "UID:evt-mixed-1@tower.example",
+      "DTSTART:20261202T100000Z",
+      "DTEND:20261202T110000Z",
+      "SUMMARY:Keep VEVENT Compatible",
+      "END:VEVENT",
+      "BEGIN:VTODO",
+      "UID:todo-1@tower.example",
+      "DTSTAMP:20261201T120000Z",
+      "SUMMARY:Ship Q4 Security Audit\\, Phase 2; Final",
+      "DESCRIPTION:Checklist:\\n1. Verify HMAC\\n2. Check boundaries",
+      "STATUS:IN-PROCESS",
+      "PRIORITY:2",
+      "PERCENT-COMPLETE:65",
+      "DUE;TZID=America/New_York:20261201T170000",
+      "RRULE:FREQ=WEEKLY;BYDAY=MO,FR",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-PT30M",
+      "SUMMARY:Alarm Summary (MUST NOT CLOBBER VTODO)",
+      "DESCRIPTION:Alarm Description (MUST NOT CLOBBER VTODO)",
+      "END:VALARM",
+      "END:VTODO",
+      "BEGIN:VTODO",
+      "UID:todo-2@tower.example",
+      "SUMMARY:Archive Old Backups",
+      "STATUS:COMPLETED",
+      "PRIORITY:9",
+      "PERCENT-COMPLETE:100",
+      "DUE;VALUE=DATE:20261215",
+      "COMPLETED:20261210T183000Z",
+      "END:VTODO",
+      "END:VCALENDAR",
+    ].join("\r\n");
+
+    const parsed = parseIcalendar(ics);
+    expect(parsed.prodId).toBe("-//Test//Tasks//EN");
+    expect(parsed.events).toHaveLength(1);
+    expect(parsed.events[0]?.uid).toBe("evt-mixed-1@tower.example");
+    expect(parsed.todos).toHaveLength(2);
+
+    const t1 = parsed.todos[0];
+    expect(t1).toEqual({
+      uid: "todo-1@tower.example",
+      summary: "Ship Q4 Security Audit, Phase 2; Final",
+      description: "Checklist:\n1. Verify HMAC\n2. Check boundaries",
+      status: "IN-PROCESS",
+      priority: 2,
+      percentComplete: 65,
+      due: "2026-12-01T22:00:00.000Z",
+      dueTzid: "America/New_York",
+      dtstamp: "2026-12-01T12:00:00.000Z",
+      rrule: "FREQ=WEEKLY;BYDAY=MO,FR",
+      alarms: [
+        {
+          ACTION: "DISPLAY",
+          TRIGGER: "-PT30M",
+          SUMMARY: "Alarm Summary (MUST NOT CLOBBER VTODO)",
+          DESCRIPTION: "Alarm Description (MUST NOT CLOBBER VTODO)",
+        },
+      ],
+    });
+
+    const t2 = parsed.todos[1];
+    expect(t2).toEqual({
+      uid: "todo-2@tower.example",
+      summary: "Archive Old Backups",
+      status: "COMPLETED",
+      priority: 9,
+      percentComplete: 100,
+      due: "2026-12-15T00:00:00.000Z",
+      completed: "2026-12-10T18:30:00.000Z",
+    });
+  });
+
+  it("round-trips generateVtodoIcalendar with folding, escaping, TZID, and VALARM intact", () => {
+    const todos: IcalTodo[] = [
+      {
+        uid: "vtodo-rt-1@tower.example",
+        summary: `Prepare Release Notes, v2; 日本語 ${"🚀".repeat(15)}`,
+        description: "Line 1: alpha\\beta\nLine 2: gamma, delta; epsilon",
+        status: "NEEDS-ACTION",
+        priority: 1,
+        due: "2026-12-01T22:00:00.000Z",
+        dueTzid: "America/New_York",
+        percentComplete: 25,
+        dtstamp: "2026-12-01T08:00:00.000Z",
+        rrule: "FREQ=MONTHLY;BYMONTHDAY=1",
+        alarms: [{ ACTION: "DISPLAY", TRIGGER: "-PT15M", DESCRIPTION: "Due soon!" }],
+      },
+      {
+        uid: "vtodo-rt-2@tower.example",
+        summary: "Completed task",
+        status: "COMPLETED",
+        completed: "2026-12-01T09:15:00.000Z",
+        percentComplete: 100,
+        dtstamp: "2026-12-01T09:15:00.000Z",
+      },
+    ];
+
+    const ics = generateVtodoIcalendar(todos, {
+      prodid: "-//Tower//Tasks//EN",
+      calName: "Engineering Tasks, Q4",
+    });
+
+    expect(ics).toContain("BEGIN:VCALENDAR\r\n");
+    expect(ics).toContain("PRODID:-//Tower//Tasks//EN\r\n");
+    expect(ics).toContain("X-WR-CALNAME:Engineering Tasks\\, Q4\r\n");
+    expect(ics).toContain("DUE;TZID=America/New_York:20261201T170000\r\n");
+    expect(ics).toContain("COMPLETED:20261201T091500Z\r\n");
+    expect(ics).toContain("END:VTODO\r\nEND:VCALENDAR\r\n");
+
+    // Verify strict <= 75 UTF-8 octet folding on every physical line
+    const encoder = new TextEncoder();
+    for (const line of ics.split("\r\n").filter((l) => l.length > 0)) {
+      expect(encoder.encode(line).byteLength).toBeLessThanOrEqual(75);
+    }
+
+    const reparsed = parseIcalendar(ics);
+    expect(reparsed.prodId).toBe("-//Tower//Tasks//EN");
+    expect(reparsed.events).toHaveLength(0);
+    expect(reparsed.todos).toEqual(todos);
+  });
+
+  it("builds RFC 6638 CalDAV schedule-response XML with strict XML escaping", () => {
+    const xml = generateCaldavScheduleResponseXml([
+      {
+        recipient: "bob@tower.example",
+        requestStatus: "2.0;Success",
+        calendarData: "BEGIN:VCALENDAR\r\nSUMMARY:A & B <Draft> \"quoted\" 'ok'\r\nEND:VCALENDAR",
+      },
+      {
+        recipient: "mailto:carol@tower.example",
+        requestStatus: "3.7;Invalid calendar user: <carol&co>",
+      },
+    ]);
+
+    expect(xml).toContain('<?xml version="1.0" encoding="utf-8"?>');
+    expect(xml).toContain(
+      '<c:schedule-response xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">',
+    );
+    expect(xml).toContain("<c:recipient><d:href>mailto:bob@tower.example</d:href></c:recipient>");
+    expect(xml).toContain("<c:request-status>2.0;Success</c:request-status>");
+    expect(xml).toContain(
+      "<c:calendar-data>BEGIN:VCALENDAR\r\nSUMMARY:A &amp; B &lt;Draft&gt; &quot;quoted&quot; &apos;ok&apos;\r\nEND:VCALENDAR</c:calendar-data>",
+    );
+    expect(xml).toContain("<c:recipient><d:href>mailto:carol@tower.example</d:href></c:recipient>");
+    expect(xml).toContain(
+      "<c:request-status>3.7;Invalid calendar user: &lt;carol&amp;co&gt;</c:request-status>",
+    );
+    expect(xml).toContain("</c:schedule-response>");
+
+    const emptyXml = generateCaldavScheduleResponseXml([]);
+    expect(emptyXml).toBe(
+      '<?xml version="1.0" encoding="utf-8"?>\n<c:schedule-response xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"></c:schedule-response>',
+    );
   });
 });

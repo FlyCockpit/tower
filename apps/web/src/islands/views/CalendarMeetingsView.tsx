@@ -18,12 +18,19 @@ import {
   Calendar,
   CalendarPlus,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Circle,
+  CircleCheck,
   Clock,
   Copy,
+  Download,
   Edit3,
+  FileText,
   Globe,
+  ListTodo,
   Lock,
   Mic,
   MicOff,
@@ -32,9 +39,12 @@ import {
   PhoneOff,
   Plus,
   Radio,
+  RefreshCw,
   Repeat,
   Share2,
   Shield,
+  Sparkles,
+  Square,
   Trash2,
   Unlock,
   UserCheck,
@@ -52,6 +62,7 @@ import {
   TrackVideo,
   useRealtimeMeeting,
 } from "../hooks/useRealtimeMeeting.ts";
+import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 
 interface CalendarMeetingsViewProps {
   mode: "calendar" | "meetings";
@@ -66,7 +77,66 @@ interface CalendarMeetingsViewProps {
   onCreateInstantMeeting: (title: string) => Promise<void>;
 }
 
-type CalendarViewMode = "month" | "week" | "day" | "agenda";
+type CalendarViewMode = "month" | "week" | "day" | "agenda" | "tasks";
+
+type CalendarTaskStatus = "NEEDS-ACTION" | "IN-PROCESS" | "COMPLETED" | "CANCELLED";
+
+interface CalendarTaskItem {
+  id: string;
+  calendarId: string;
+  summary: string;
+  description?: string;
+  status: CalendarTaskStatus;
+  priority: number;
+  dueAt: string | null;
+  completedAt?: string | null;
+  percentComplete: number;
+  timezone?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface MeetingsCapabilities {
+  realtimeConfigured: boolean;
+  recordingSupported: boolean;
+  transcriptionGloballyEnabled: boolean;
+  transcriptionModel: string;
+  aiBound: boolean;
+  idleTimeoutMinutes: number;
+}
+
+type RichMeetingRoomView = MeetingRoomView & {
+  transcriptionEnabled?: boolean;
+};
+
+interface MeetingRecordingItem {
+  id: string;
+  meetingId: string;
+  providerRecordingId?: string | null;
+  status: string;
+  sizeBytes?: number | null;
+  durationSeconds?: number | null;
+  mimeType?: string | null;
+  hasDownload?: boolean;
+  transcriptStatus?: string | null;
+  hasTranscript?: boolean;
+  transcriptLanguage?: string | null;
+  transcriptError?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  createdAt?: string | null;
+}
+
+interface TranscriptModalState {
+  roomId: string;
+  recordingId: string;
+  loading: boolean;
+  error: string | null;
+  status: string | null;
+  language: string | null;
+  text: string | null;
+  summary: string | null;
+}
 
 interface CalendarItem {
   id: string;
@@ -294,6 +364,51 @@ function getInitials(name: string): string {
     .toUpperCase();
 }
 
+function getOrpcStatusCode(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const candidate = err as { status?: unknown; code?: unknown };
+  if (typeof candidate.status === "number") return candidate.status;
+  if (candidate.code === "UNAUTHORIZED") return 401;
+  if (candidate.code === "FORBIDDEN") return 403;
+  if (candidate.code === "NOT_FOUND") return 404;
+  if (candidate.code === "CONFLICT") return 409;
+  if (candidate.code === "BAD_REQUEST") return 400;
+  if (candidate.code === "SERVICE_UNAVAILABLE") return 503;
+  return null;
+}
+
+function formatRecordingDuration(seconds?: number | null): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "—";
+  }
+  const total = Math.round(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+function formatRecordingBytes(bytes?: number | null): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return "—";
+  }
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getTaskPriorityMeta(
+  priority: number,
+): { label: string; tone: "destructive" | "warning" | "info" | "neutral" } | null {
+  if (!Number.isFinite(priority) || priority <= 0) return null;
+  if (priority <= 3) return { label: "High", tone: "destructive" };
+  if (priority <= 6) return { label: "Medium", tone: "warning" };
+  return { label: "Low", tone: "info" };
+}
+
 export function CalendarMeetingsView({
   mode,
   events,
@@ -328,16 +443,59 @@ export function CalendarMeetingsView({
   const [deletingCalendarId, setDeletingCalendarId] = useState<string | null>(null);
   const [newCalError, setNewCalError] = useState<string | null>(null);
 
-  // Create Meeting Modal State (supports optional passcode)
-  const [localCreatedMeetings, setLocalCreatedMeetings] = useState<MeetingRoomView[]>([]);
+  // Create Meeting Modal State (supports optional passcode & opt-in transcription)
+  const [fetchedMeetings, setFetchedMeetings] = useState<RichMeetingRoomView[]>([]);
+  const [localCreatedMeetings, setLocalCreatedMeetings] = useState<RichMeetingRoomView[]>([]);
   const [createMeetingOpen, setCreateMeetingOpen] = useState(false);
   const [newMeetingTitle, setNewMeetingTitle] = useState("Ad-hoc Tower Call");
   const [newMeetingPasscode, setNewMeetingPasscode] = useState("");
   const [newMeetingWaitingRoom, setNewMeetingWaitingRoom] = useState(true);
   const [newMeetingAllowGuests, setNewMeetingAllowGuests] = useState(true);
+  const [newMeetingTranscriptionEnabled, setNewMeetingTranscriptionEnabled] = useState(false);
   const [creatingMeeting, setCreatingMeeting] = useState(false);
   const [createMeetingError, setCreateMeetingError] = useState<string | null>(null);
   const [leavingCall, setLeavingCall] = useState(false);
+
+  // Meetings Capabilities, Recording & Whisper Transcription State
+  const [capabilities, setCapabilities] = useState<MeetingsCapabilities>({
+    realtimeConfigured: false,
+    recordingSupported: false,
+    transcriptionGloballyEnabled: false,
+    transcriptionModel: "@cf/openai/whisper-large-v3-turbo",
+    aiBound: false,
+    idleTimeoutMinutes: 30,
+  });
+  const [capabilitiesLoaded, setCapabilitiesLoaded] = useState(false);
+  const [roomRecordingById, setRoomRecordingById] = useState<Record<string, boolean>>({});
+  const [roomTranscriptionById, setRoomTranscriptionById] = useState<Record<string, boolean>>({});
+  const [expandedRecordingsRoomIds, setExpandedRecordingsRoomIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [recordingsByRoomId, setRecordingsByRoomId] = useState<
+    Record<string, MeetingRecordingItem[]>
+  >({});
+  const [recordingsLoadingByRoomId, setRecordingsLoadingByRoomId] = useState<
+    Record<string, boolean>
+  >({});
+  const [recordingsErrorByRoomId, setRecordingsErrorByRoomId] = useState<
+    Record<string, string | null>
+  >({});
+  const [transcribingRecordingId, setTranscribingRecordingId] = useState<string | null>(null);
+  const [transcriptModal, setTranscriptModal] = useState<TranscriptModalState | null>(null);
+  const [transcriptCopied, setTranscriptCopied] = useState(false);
+
+  // CalDAV VTODO Tasks & Reminders State
+  const [tasks, setTasks] = useState<CalendarTaskItem[]>([]);
+  const [tasksLoading, setTasksLoading] = useState(false);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [taskStatusFilter, setTaskStatusFilter] = useState<"all" | "open" | "completed">("all");
+  const [newTaskSummary, setNewTaskSummary] = useState("");
+  const [newTaskDueAt, setNewTaskDueAt] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState<number>(0);
+  const [newTaskCalendarId, setNewTaskCalendarId] = useState("");
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
+  const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
 
   // Attendee Autocomplete State (org directory + contacts address books)
   const [attendeeSuggestions, setAttendeeSuggestions] = useState<AttendeeSuggestion[]>([]);
@@ -486,16 +644,20 @@ export function CalendarMeetingsView({
   );
 
   const mergedMeetings = useMemo(() => {
-    const byId = new Map<string, MeetingRoomView>();
+    const byId = new Map<string, RichMeetingRoomView>();
     for (const m of meetings) {
       byId.set(m.id, m);
+    }
+    for (const m of fetchedMeetings) {
+      const existing = byId.get(m.id);
+      byId.set(m.id, existing ? { ...existing, ...m } : m);
     }
     for (const m of localCreatedMeetings) {
       const existing = byId.get(m.id);
       byId.set(m.id, existing ? { ...m, ...existing } : m);
     }
     return [...byId.values()];
-  }, [meetings, localCreatedMeetings]);
+  }, [meetings, fetchedMeetings, localCreatedMeetings]);
 
   const activeCall = mergedMeetings.find((m) => m.id === activeCallId) ?? null;
   const greenroomRoom =
@@ -503,18 +665,52 @@ export function CalendarMeetingsView({
       ? (mergedMeetings.find((m) => m.id === greenroomRoomId) ?? null)
       : null;
 
-  // ---- Load Calendars & Events ----
+  // ---- Load Meetings Capabilities & Rooms via towerRpc ----
+  useEffect(() => {
+    let cancelled = false;
+    void towerRpc.meetings
+      .capabilities()
+      .then((caps) => {
+        if (cancelled) return;
+        setCapabilities(caps);
+        setCapabilitiesLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCapabilitiesLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const loadMeetingRooms = useCallback(async () => {
+    try {
+      const data = await towerRpc.meetings.rooms.list();
+      if (Array.isArray(data.rooms)) {
+        setFetchedMeetings(data.rooms as unknown as RichMeetingRoomView[]);
+      }
+    } catch {
+      // Offline / preview fallback
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode === "meetings" || activeCallId) {
+      void loadMeetingRooms();
+    }
+  }, [mode, activeCallId, loadMeetingRooms]);
+
+  // ---- Load Calendars, Events & CalDAV VTODO Tasks via towerRpc ----
   const loadCalendars = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/calendar/calendars", {
-        headers: { Accept: "application/json" },
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as { calendars?: CalendarItem[] };
+      const data = await towerRpc.calendar.calendars.list();
       if (Array.isArray(data.calendars)) {
-        const list = data.calendars;
+        const list = data.calendars as unknown as CalendarItem[];
         setCalendars(list);
         setEventCalendarId((prev) => prev || list[0]?.id || "");
+        setNewTaskCalendarId((prev) => prev || list[0]?.id || "");
         setShareCalendarId((prev) => prev || list[0]?.id || "");
         setFbCalendarIds((prev) => (prev.length > 0 ? prev : list.map((c) => c.id)));
       }
@@ -526,23 +722,33 @@ export function CalendarMeetingsView({
   const loadCalendarEvents = useCallback(async (calendarFilter: string) => {
     setCalendarLoading(true);
     try {
-      const params = new URLSearchParams();
-      if (calendarFilter && calendarFilter !== "all") {
-        params.set("calendarId", calendarFilter);
-      }
-      const query = params.toString();
-      const res = await fetch(`/api/v1/calendar/events${query ? `?${query}` : ""}`, {
-        headers: { Accept: "application/json" },
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as { events?: RichCalendarEvent[] };
+      const data = await towerRpc.calendar.events.list(
+        calendarFilter && calendarFilter !== "all" ? { calendarId: calendarFilter } : {},
+      );
       if (Array.isArray(data.events)) {
-        setFetchedEvents(data.events);
+        setFetchedEvents(data.events as unknown as RichCalendarEvent[]);
       }
     } catch {
       // Offline / preview fallback
     } finally {
       setCalendarLoading(false);
+    }
+  }, []);
+
+  const loadCalendarTasks = useCallback(async (calendarFilter: string) => {
+    setTasksLoading(true);
+    setTasksError(null);
+    try {
+      const data = await towerRpc.calendar.tasks.list(
+        calendarFilter && calendarFilter !== "all" ? { calendarId: calendarFilter } : {},
+      );
+      if (Array.isArray(data.tasks)) {
+        setTasks(data.tasks as unknown as CalendarTaskItem[]);
+      }
+    } catch (err) {
+      setTasksError(getOrpcErrorMessage(err, "Unable to load CalDAV tasks."));
+    } finally {
+      setTasksLoading(false);
     }
   }, []);
 
@@ -555,6 +761,11 @@ export function CalendarMeetingsView({
     if (mode !== "calendar") return;
     void loadCalendarEvents(selectedCalendarId);
   }, [mode, selectedCalendarId, loadCalendarEvents]);
+
+  useEffect(() => {
+    if (mode !== "calendar" || calendarView !== "tasks") return;
+    void loadCalendarTasks(selectedCalendarId);
+  }, [mode, calendarView, selectedCalendarId, loadCalendarTasks]);
 
   // Attendee autocomplete: load org directory + CardDAV address book contacts while composer is open
   const activeAttendeeToken = useMemo(() => {
@@ -887,33 +1098,146 @@ export function CalendarMeetingsView({
   const fetchMeetingParticipants = useCallback(
     async (meetingId: string): Promise<"ok" | "terminal" | "retry"> => {
       try {
-        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(meetingId)}/participants`, {
-          headers: { Accept: "application/json" },
-        });
-        if (!res.ok) {
-          if (res.status === 403) {
-            setParticipantsError("Host or admin role required to manage waiting room.");
-            return "terminal";
-          }
-          if (res.status === 404) {
-            setParticipantsError("Meeting room not found or has ended.");
-            return "terminal";
-          }
-          return "retry";
-        }
-        const data = (await res.json()) as { participants?: LiveMeetingParticipant[] };
+        const data = await towerRpc.meetings.rooms.participants({ id: meetingId });
         if (Array.isArray(data.participants)) {
-          setLiveParticipants(data.participants);
+          setLiveParticipants(data.participants as unknown as LiveMeetingParticipant[]);
           setParticipantsLoaded(true);
           setParticipantsError(null);
         }
         return "ok";
-      } catch {
+      } catch (err) {
+        const status = getOrpcStatusCode(err);
+        if (status === 403) {
+          setParticipantsError(
+            getOrpcErrorMessage(err, "Host or admin role required to manage waiting room."),
+          );
+          return "terminal";
+        }
+        if (status === 404) {
+          setParticipantsError(getOrpcErrorMessage(err, "Meeting room not found or has ended."));
+          return "terminal";
+        }
         // Leave current roster gracefully
         return "retry";
       }
     },
     [],
+  );
+
+  // ---- Recordings & Whisper Transcripts Handlers (towerRpc) ----
+  const loadRoomRecordings = useCallback(async (roomId: string) => {
+    setRecordingsLoadingByRoomId((prev) => ({ ...prev, [roomId]: true }));
+    setRecordingsErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    try {
+      const data = await towerRpc.meetings.rooms.recordings.list({ id: roomId });
+      setRecordingsByRoomId((prev) => ({
+        ...prev,
+        [roomId]: Array.isArray(data.recordings)
+          ? (data.recordings as unknown as MeetingRecordingItem[])
+          : [],
+      }));
+    } catch (err) {
+      setRecordingsErrorByRoomId((prev) => ({
+        ...prev,
+        [roomId]: getOrpcErrorMessage(err, "Unable to load recordings for this room."),
+      }));
+    } finally {
+      setRecordingsLoadingByRoomId((prev) => ({ ...prev, [roomId]: false }));
+    }
+  }, []);
+
+  const toggleRoomRecordings = useCallback(
+    (roomId: string) => {
+      setExpandedRecordingsRoomIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(roomId)) {
+          next.delete(roomId);
+        } else {
+          next.add(roomId);
+          void loadRoomRecordings(roomId);
+        }
+        return next;
+      });
+    },
+    [loadRoomRecordings],
+  );
+
+  const handleOpenTranscript = useCallback(async (roomId: string, recordingId: string) => {
+    setTranscriptCopied(false);
+    setTranscriptModal({
+      roomId,
+      recordingId,
+      loading: true,
+      error: null,
+      status: null,
+      language: null,
+      text: null,
+      summary: null,
+    });
+    try {
+      const data = await towerRpc.meetings.rooms.recordings.transcript({
+        id: roomId,
+        recordingId,
+      });
+      setTranscriptModal({
+        roomId,
+        recordingId,
+        loading: false,
+        error: data.error ?? null,
+        status: data.status,
+        language: data.language,
+        text: data.text,
+        summary: data.summary,
+      });
+    } catch (err) {
+      setTranscriptModal({
+        roomId,
+        recordingId,
+        loading: false,
+        error: getOrpcErrorMessage(err, "Unable to load recording transcript."),
+        status: null,
+        language: null,
+        text: null,
+        summary: null,
+      });
+    }
+  }, []);
+
+  const handleTranscribeRecording = useCallback(
+    async (roomId: string, recordingId: string) => {
+      if (transcribingRecordingId) return;
+      setTranscribingRecordingId(recordingId);
+      setRecordingsErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+      try {
+        const result = await towerRpc.meetings.rooms.recordings.transcribe({
+          id: roomId,
+          recordingId,
+        });
+        setScheduleBanner(
+          `Transcribed recording with Whisper (${result.wordCount} word${result.wordCount === 1 ? "" : "s"}).`,
+        );
+        await loadRoomRecordings(roomId);
+        setTranscriptCopied(false);
+        setTranscriptModal({
+          roomId,
+          recordingId,
+          loading: false,
+          error: null,
+          status: result.status,
+          language: result.language,
+          text: result.text,
+          summary: null,
+        });
+      } catch (err) {
+        setRecordingsErrorByRoomId((prev) => ({
+          ...prev,
+          [roomId]: getOrpcErrorMessage(err, "Unable to transcribe recording with Whisper."),
+        }));
+      } finally {
+        setTranscribingRecordingId(null);
+      }
+    },
+    [transcribingRecordingId, loadRoomRecordings],
   );
 
   useEffect(() => {
@@ -1161,16 +1485,43 @@ export function CalendarMeetingsView({
         try {
           const parsed = JSON.parse(evt.data) as {
             type?: string;
-            event?: { type?: string; action?: string };
+            event?: {
+              type?: string;
+              action?: string;
+              locked?: boolean;
+              recordingEnabled?: boolean;
+              transcriptionEnabled?: boolean;
+            };
           };
           const eventType = parsed.event?.type ?? parsed.type ?? "";
           if (eventType.startsWith("meeting.")) {
             void pollParticipantsOnce();
-            if (parsed.event?.action === "lock_room") {
+            if (typeof parsed.event?.locked === "boolean") {
+              const nextLocked = parsed.event.locked;
+              setRoomLockedById((prev) => ({ ...prev, [roomId]: nextLocked }));
+            } else if (parsed.event?.action === "lock_room") {
               setRoomLockedById((prev) => ({ ...prev, [roomId]: true }));
             } else if (parsed.event?.action === "unlock_room") {
               setRoomLockedById((prev) => ({ ...prev, [roomId]: false }));
-            } else if (parsed.event?.action === "end_meeting") {
+            }
+            if (typeof parsed.event?.recordingEnabled === "boolean") {
+              const nextRecording = parsed.event.recordingEnabled;
+              setRoomRecordingById((prev) => ({ ...prev, [roomId]: nextRecording }));
+            } else if (parsed.event?.action === "start_recording") {
+              setRoomRecordingById((prev) => ({ ...prev, [roomId]: true }));
+            } else if (parsed.event?.action === "stop_recording") {
+              setRoomRecordingById((prev) => ({ ...prev, [roomId]: false }));
+            }
+            if (typeof parsed.event?.transcriptionEnabled === "boolean") {
+              const nextTranscription = parsed.event.transcriptionEnabled;
+              setRoomTranscriptionById((prev) => ({ ...prev, [roomId]: nextTranscription }));
+            } else if (parsed.event?.action === "enable_transcription") {
+              setRoomTranscriptionById((prev) => ({ ...prev, [roomId]: true }));
+            } else if (parsed.event?.action === "disable_transcription") {
+              setRoomTranscriptionById((prev) => ({ ...prev, [roomId]: false }));
+            }
+            if (parsed.event?.action === "end_meeting") {
+              setRoomRecordingById((prev) => ({ ...prev, [roomId]: false }));
               setEndedRoomIds((prev) => new Set(prev).add(roomId));
             }
           }
@@ -1286,32 +1637,50 @@ export function CalendarMeetingsView({
 
   async function handleModerateRoom(
     meetingId: string,
-    action: "lock_room" | "unlock_room" | "end_meeting" | "mute_participant" | "remove_participant",
+    action:
+      | "lock_room"
+      | "unlock_room"
+      | "end_meeting"
+      | "mute_participant"
+      | "remove_participant"
+      | "start_recording"
+      | "stop_recording"
+      | "enable_transcription"
+      | "disable_transcription",
     targetParticipantId?: string,
   ) {
     const key = `${action}:${targetParticipantId ?? "room"}`;
     setModeratingKey(key);
+    setParticipantsError(null);
     try {
-      const res = await fetch(`/api/v1/meetings/${encodeURIComponent(meetingId)}/moderate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          ...(targetParticipantId ? { targetParticipantId } : {}),
-        }),
+      const result = await towerRpc.meetings.rooms.moderate({
+        id: meetingId,
+        action,
+        ...(targetParticipantId ? { targetParticipantId } : {}),
       });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setParticipantsError(err?.error ?? `Moderation action "${action}" failed.`);
-        return;
-      }
+
+      setRoomLockedById((prev) => ({ ...prev, [meetingId]: result.locked }));
+      setRoomRecordingById((prev) => ({ ...prev, [meetingId]: result.recordingEnabled }));
+      setRoomTranscriptionById((prev) => ({ ...prev, [meetingId]: result.transcriptionEnabled }));
 
       if (action === "lock_room") {
-        setRoomLockedById((prev) => ({ ...prev, [meetingId]: true }));
         setScheduleBanner("Meeting room locked — new guests cannot enter.");
       } else if (action === "unlock_room") {
-        setRoomLockedById((prev) => ({ ...prev, [meetingId]: false }));
         setScheduleBanner("Meeting room unlocked.");
+      } else if (action === "start_recording") {
+        setScheduleBanner("Recording started — all participants are notified.");
+        if (expandedRecordingsRoomIds.has(meetingId)) {
+          void loadRoomRecordings(meetingId);
+        }
+      } else if (action === "stop_recording") {
+        setScheduleBanner("Recording stopped — archive is processing.");
+        if (expandedRecordingsRoomIds.has(meetingId)) {
+          void loadRoomRecordings(meetingId);
+        }
+      } else if (action === "enable_transcription") {
+        setScheduleBanner("AI transcription (Whisper) enabled — all participants are notified.");
+      } else if (action === "disable_transcription") {
+        setScheduleBanner("AI transcription disabled for this meeting.");
       } else if (action === "end_meeting") {
         setEndedRoomIds((prev) => new Set(prev).add(meetingId));
         setScheduleBanner("Meeting ended for all participants.");
@@ -1321,8 +1690,8 @@ export function CalendarMeetingsView({
       } else {
         await fetchMeetingParticipants(meetingId);
       }
-    } catch {
-      setParticipantsError("Network error while sending moderation command.");
+    } catch (err) {
+      setParticipantsError(getOrpcErrorMessage(err, `Moderation action "${action}" failed.`));
     } finally {
       setModeratingKey(null);
     }
@@ -1362,12 +1731,7 @@ export function CalendarMeetingsView({
       stopPreviewScreenShare();
       await Promise.allSettled([
         rtk.leaveMeeting(),
-        fetch(`/api/v1/meetings/${encodeURIComponent(activeCall.id)}/leave`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
-          keepalive: true,
-        }),
+        towerRpc.meetings.rooms.leave({ id: activeCall.id }),
       ]);
     } catch {
       // Best-effort leave notification; always clear local meeting state
@@ -1382,6 +1746,7 @@ export function CalendarMeetingsView({
     setNewMeetingPasscode("");
     setNewMeetingWaitingRoom(true);
     setNewMeetingAllowGuests(true);
+    setNewMeetingTranscriptionEnabled(false);
     setCreateMeetingError(null);
     setCreateMeetingOpen(true);
   }
@@ -1400,9 +1765,52 @@ export function CalendarMeetingsView({
       return;
     }
 
+    const requestedTranscription =
+      capabilities.transcriptionGloballyEnabled && newMeetingTranscriptionEnabled;
+
     setCreatingMeeting(true);
     setCreateMeetingError(null);
     try {
+      if (!passcode) {
+        try {
+          const data = await towerRpc.meetings.rooms.create({
+            title,
+            lobbyEnabled: newMeetingWaitingRoom,
+            allowGuests: newMeetingAllowGuests,
+            transcriptionEnabled: requestedTranscription,
+          });
+          const rawRoom = data.room as unknown as RichMeetingRoomView | undefined;
+          if (rawRoom?.id) {
+            const created: RichMeetingRoomView = {
+              ...rawRoom,
+              participants: Array.isArray(rawRoom.participants) ? rawRoom.participants : [],
+              transcriptionEnabled: Boolean(rawRoom.transcriptionEnabled ?? requestedTranscription),
+            };
+            setLocalCreatedMeetings((prev) => [
+              created,
+              ...prev.filter((m) => m.id !== created.id),
+            ]);
+            if (created.transcriptionEnabled) {
+              setRoomTranscriptionById((prev) => ({ ...prev, [created.id]: true }));
+            }
+            setCreateMeetingOpen(false);
+            setScheduleBanner(`Created meeting "${created.title}".`);
+            onJoinCall(created.id);
+          } else {
+            setCreateMeetingOpen(false);
+          }
+          return;
+        } catch (err) {
+          if (getOrpcStatusCode(err) === 503) {
+            await onCreateInstantMeeting(title);
+            setCreateMeetingOpen(false);
+            return;
+          }
+          setCreateMeetingError(getOrpcErrorMessage(err, "Unable to create meeting room."));
+          return;
+        }
+      }
+
       const res = await fetch("/api/v1/meetings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1410,44 +1818,42 @@ export function CalendarMeetingsView({
           title,
           waitingRoomEnabled: newMeetingWaitingRoom,
           allowGuests: newMeetingAllowGuests,
-          ...(passcode ? { passcode } : {}),
+          ...(requestedTranscription ? { transcriptionEnabled: true } : {}),
+          passcode,
         }),
       });
       const data = (await res.json().catch(() => null)) as {
-        meeting?: MeetingRoomView & { passcodeRequired?: boolean };
+        meeting?: RichMeetingRoomView & { passcodeRequired?: boolean };
         error?: string;
       } | null;
 
       if (!res.ok) {
-        if (res.status === 503 && !passcode) {
-          await onCreateInstantMeeting(title);
-          setCreateMeetingOpen(false);
-          return;
-        }
         setCreateMeetingError(data?.error ?? "Unable to create meeting room.");
         return;
       }
 
       if (data?.meeting) {
-        const created: MeetingRoomView = {
+        const created: RichMeetingRoomView = {
           ...data.meeting,
+          transcriptionEnabled: Boolean(
+            data.meeting.transcriptionEnabled ?? requestedTranscription,
+          ),
           hasPasscode: Boolean(
             data.meeting.hasPasscode || data.meeting.passcodeRequired || passcode,
           ),
         };
         setLocalCreatedMeetings((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+        if (created.transcriptionEnabled) {
+          setRoomTranscriptionById((prev) => ({ ...prev, [created.id]: true }));
+        }
         setCreateMeetingOpen(false);
-        setScheduleBanner(
-          created.hasPasscode
-            ? `Created passcode-protected meeting "${created.title}".`
-            : `Created meeting "${created.title}".`,
-        );
+        setScheduleBanner(`Created passcode-protected meeting "${created.title}".`);
         onJoinCall(created.id);
       } else {
         setCreateMeetingOpen(false);
       }
-    } catch {
-      setCreateMeetingError("Network error while creating meeting.");
+    } catch (err) {
+      setCreateMeetingError(getOrpcErrorMessage(err, "Network error while creating meeting."));
     } finally {
       setCreatingMeeting(false);
     }
@@ -1630,45 +2036,87 @@ export function CalendarMeetingsView({
         return;
       }
 
-      // Create new event
+      // Create new event (use typed towerRpc.calendar.events.create for standard events;
+      // fall back to extended REST endpoint when attaching a video room, attendees, hideGuestList, or busy-only privacy)
       let createdEvent: RichCalendarEvent | null = null;
-      const res = await fetch("/api/v1/calendar/events", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(eventCalendarId ? { calendarId: eventCalendarId } : {}),
-          title: trimmedTitle,
-          startsAt: startsIso,
-          endsAt: endsIso,
-          allDay: eventAllDay,
-          timezone: eventTimezone.trim() || "UTC",
-          rrule: eventRrule || null,
-          location: eventLocation.trim() || (attachVideoMeeting ? "Tower Video Room" : ""),
-          description: eventDescription.trim(),
-          privacy: eventPrivacy,
-          hideGuestList: eventHideGuestList,
-          attendees: parsedAttendees,
-          attachVideoMeeting,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { event?: RichCalendarEvent };
-        if (data.event) {
-          createdEvent = {
-            ...data.event,
-            calendarId: eventCalendarId || undefined,
+      const canUseOrpcCreate =
+        !attachVideoMeeting &&
+        parsedAttendees.length === 0 &&
+        !eventHideGuestList &&
+        eventPrivacy !== "busy-only";
+
+      if (canUseOrpcCreate) {
+        try {
+          const data = await towerRpc.calendar.events.create({
+            ...(eventCalendarId ? { calendarId: eventCalendarId } : {}),
+            title: trimmedTitle,
+            startsAt: startsIso,
+            endsAt: endsIso,
             allDay: eventAllDay,
             timezone: eventTimezone.trim() || "UTC",
             rrule: eventRrule || null,
-            privacy: eventPrivacy,
-            hideGuestList: eventHideGuestList,
-          };
+            location: eventLocation.trim(),
+            description: eventDescription.trim(),
+            privacy: eventPrivacy as "default" | "public" | "private",
+          });
+          const rawEvent = data.event as unknown as RichCalendarEvent | undefined;
+          if (rawEvent?.id) {
+            createdEvent = {
+              ...rawEvent,
+              attendees: Array.isArray(rawEvent.attendees) ? rawEvent.attendees : [],
+              calendarId: eventCalendarId || rawEvent.calendarId,
+              allDay: eventAllDay,
+              timezone: eventTimezone.trim() || "UTC",
+              rrule: eventRrule || null,
+              privacy: eventPrivacy,
+              hideGuestList: eventHideGuestList,
+            };
+          }
+        } catch (err) {
+          if (getOrpcStatusCode(err) !== 503) {
+            setScheduleError(getOrpcErrorMessage(err, "Unable to create event."));
+            return;
+          }
         }
       } else {
-        const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        if (res.status !== 503) {
-          setScheduleError(err?.error ?? "Unable to create event.");
-          return;
+        const res = await fetch("/api/v1/calendar/events", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(eventCalendarId ? { calendarId: eventCalendarId } : {}),
+            title: trimmedTitle,
+            startsAt: startsIso,
+            endsAt: endsIso,
+            allDay: eventAllDay,
+            timezone: eventTimezone.trim() || "UTC",
+            rrule: eventRrule || null,
+            location: eventLocation.trim() || (attachVideoMeeting ? "Tower Video Room" : ""),
+            description: eventDescription.trim(),
+            privacy: eventPrivacy,
+            hideGuestList: eventHideGuestList,
+            attendees: parsedAttendees,
+            attachVideoMeeting,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { event?: RichCalendarEvent };
+          if (data.event) {
+            createdEvent = {
+              ...data.event,
+              calendarId: eventCalendarId || undefined,
+              allDay: eventAllDay,
+              timezone: eventTimezone.trim() || "UTC",
+              rrule: eventRrule || null,
+              privacy: eventPrivacy,
+              hideGuestList: eventHideGuestList,
+            };
+          }
+        } else {
+          const err = (await res.json().catch(() => null)) as { error?: string } | null;
+          if (res.status !== 503) {
+            setScheduleError(err?.error ?? "Unable to create event.");
+            return;
+          }
         }
       }
 
@@ -1710,26 +2158,128 @@ export function CalendarMeetingsView({
   async function handleDeleteEvent(evt: RichCalendarEvent) {
     setDeletingEventId(evt.id);
     try {
-      const headers: Record<string, string> = {};
-      if (evt.etag) {
-        headers["If-Match"] = evt.etag;
-      }
-      const res = await fetch(`/api/v1/calendar/events/${encodeURIComponent(evt.id)}`, {
-        method: "DELETE",
-        headers,
-      });
-      if (!res.ok && res.status !== 404) {
-        const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setScheduleError(err?.error ?? "Unable to delete event.");
-        return;
-      }
+      await towerRpc.calendar.events.delete({ id: evt.id });
       setDeletedEventIds((prev) => new Set(prev).add(evt.id));
       setScheduleOpen(false);
       setScheduleBanner(`Deleted "${evt.title}".`);
-    } catch {
-      setScheduleError("Network error while deleting event.");
+    } catch (err) {
+      if (getOrpcStatusCode(err) === 404) {
+        setDeletedEventIds((prev) => new Set(prev).add(evt.id));
+        setScheduleOpen(false);
+        setScheduleBanner(`Deleted "${evt.title}".`);
+        return;
+      }
+      setScheduleError(getOrpcErrorMessage(err, "Unable to delete event."));
     } finally {
       setDeletingEventId(null);
+    }
+  }
+
+  // ---- CalDAV VTODO Tasks Handlers (towerRpc) ----
+  async function handleCreateTask(e: SyntheticEvent) {
+    e.preventDefault();
+    if (creatingTask) return;
+    const summary = newTaskSummary.trim();
+    if (!summary) {
+      setTasksError("Enter a task title before adding.");
+      return;
+    }
+
+    let dueIso: string | null = null;
+    if (newTaskDueAt.trim()) {
+      const parsedDue = Date.parse(newTaskDueAt);
+      if (Number.isNaN(parsedDue)) {
+        setTasksError("Please select a valid due date.");
+        return;
+      }
+      dueIso = new Date(parsedDue).toISOString();
+    }
+
+    const targetCalendarId =
+      selectedCalendarId !== "all"
+        ? selectedCalendarId
+        : newTaskCalendarId || calendars[0]?.id || undefined;
+
+    setCreatingTask(true);
+    setTasksError(null);
+    try {
+      const data = await towerRpc.calendar.tasks.create({
+        ...(targetCalendarId ? { calendarId: targetCalendarId } : {}),
+        summary,
+        priority: newTaskPriority,
+        dueAt: dueIso,
+        status: "NEEDS-ACTION",
+        percentComplete: 0,
+        timezone: getBrowserTimezone(),
+      });
+      const created = data.task as unknown as CalendarTaskItem | undefined;
+      if (created?.id) {
+        setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+      } else {
+        void loadCalendarTasks(selectedCalendarId);
+      }
+      setNewTaskSummary("");
+      setNewTaskDueAt("");
+      setNewTaskPriority(0);
+      setScheduleBanner(`Added task "${summary}" (synced via CalDAV VTODO).`);
+    } catch (err) {
+      setTasksError(getOrpcErrorMessage(err, "Unable to create CalDAV task."));
+    } finally {
+      setCreatingTask(false);
+    }
+  }
+
+  async function handleToggleTaskComplete(task: CalendarTaskItem) {
+    if (updatingTaskId === task.id) return;
+    const nextCompleted = task.status !== "COMPLETED";
+    setUpdatingTaskId(task.id);
+    setTasksError(null);
+    try {
+      const data = await towerRpc.calendar.tasks.update({
+        id: task.id,
+        status: nextCompleted ? "COMPLETED" : "NEEDS-ACTION",
+        percentComplete: nextCompleted ? 100 : 0,
+        completedAt: nextCompleted ? new Date().toISOString() : null,
+      });
+      const updated = data.task as unknown as CalendarTaskItem | undefined;
+      if (updated?.id) {
+        setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      } else {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === task.id
+              ? {
+                  ...t,
+                  status: nextCompleted ? "COMPLETED" : "NEEDS-ACTION",
+                  percentComplete: nextCompleted ? 100 : 0,
+                }
+              : t,
+          ),
+        );
+      }
+    } catch (err) {
+      setTasksError(getOrpcErrorMessage(err, "Unable to update task status."));
+    } finally {
+      setUpdatingTaskId(null);
+    }
+  }
+
+  async function handleDeleteTask(task: CalendarTaskItem) {
+    if (deletingTaskId === task.id) return;
+    setDeletingTaskId(task.id);
+    setTasksError(null);
+    try {
+      await towerRpc.calendar.tasks.delete({ id: task.id });
+      setTasks((prev) => prev.filter((t) => t.id !== task.id));
+      setScheduleBanner(`Deleted task "${task.summary}".`);
+    } catch (err) {
+      if (getOrpcStatusCode(err) === 404) {
+        setTasks((prev) => prev.filter((t) => t.id !== task.id));
+        return;
+      }
+      setTasksError(getOrpcErrorMessage(err, "Unable to delete task."));
+    } finally {
+      setDeletingTaskId(null);
     }
   }
 
@@ -2162,6 +2712,18 @@ export function CalendarMeetingsView({
   const activeCallLocked = activeCall
     ? Boolean(roomLockedById[activeCall.id] ?? activeCall.locked)
     : false;
+  const activeCallRecording = activeCall
+    ? Boolean(roomRecordingById[activeCall.id] ?? activeCall.recordingEnabled)
+    : false;
+  const activeCallTranscription = activeCall
+    ? Boolean(roomTranscriptionById[activeCall.id] ?? activeCall.transcriptionEnabled)
+    : false;
+  const greenroomRecording = greenroomRoom
+    ? Boolean(roomRecordingById[greenroomRoom.id] ?? greenroomRoom.recordingEnabled)
+    : false;
+  const greenroomTranscription = greenroomRoom
+    ? Boolean(roomTranscriptionById[greenroomRoom.id] ?? greenroomRoom.transcriptionEnabled)
+    : false;
   const selectedCalendar =
     selectedCalendarId !== "all"
       ? (calendars.find((c) => c.id === selectedCalendarId) ?? null)
@@ -2172,6 +2734,168 @@ export function CalendarMeetingsView({
     for (const cal of calendars) map.set(cal.id, cal);
     return map;
   }, [calendars]);
+
+  const filteredTasks = useMemo(() => {
+    return tasks.filter((t) => {
+      if (taskStatusFilter === "open") return t.status !== "COMPLETED" && t.status !== "CANCELLED";
+      if (taskStatusFilter === "completed") return t.status === "COMPLETED";
+      return true;
+    });
+  }, [tasks, taskStatusFilter]);
+
+  const openTaskCount = useMemo(
+    () => tasks.filter((t) => t.status !== "COMPLETED" && t.status !== "CANCELLED").length,
+    [tasks],
+  );
+  const completedTaskCount = useMemo(
+    () => tasks.filter((t) => t.status === "COMPLETED").length,
+    [tasks],
+  );
+
+  function renderRecordingsPanel(roomId: string) {
+    const items = recordingsByRoomId[roomId] ?? [];
+    const loading = Boolean(recordingsLoadingByRoomId[roomId]);
+    const error = recordingsErrorByRoomId[roomId] ?? null;
+
+    return (
+      <div className="space-y-2.5 border-t border-border bg-muted/25 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+            <FileText className="size-3.5 text-primary" aria-hidden="true" />
+            <span>Recordings &amp; Transcripts</span>
+            {items.length > 0 && <Badge tone="neutral">{items.length}</Badge>}
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="min-h-11"
+            disabled={loading}
+            onClick={() => void loadRoomRecordings(roomId)}
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>{loading ? "Refreshing…" : "Refresh"}</span>
+          </Button>
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+          >
+            {error}
+          </div>
+        )}
+
+        {loading && items.length === 0 ? (
+          <p className="text-xs text-muted-foreground">Loading recordings…</p>
+        ) : items.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No recordings archived for this room yet. Start recording during a live call to archive
+            media in R2.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {items.map((rec) => {
+              const statusTone =
+                rec.status === "ready"
+                  ? "success"
+                  : rec.status === "recording" || rec.status === "failed"
+                    ? "destructive"
+                    : "warning";
+              const canDownload = rec.status === "ready" || Boolean(rec.hasDownload);
+              const canViewTranscript = rec.transcriptStatus === "ready";
+              const canTranscribe =
+                capabilities.transcriptionGloballyEnabled &&
+                capabilities.aiBound &&
+                rec.status === "ready" &&
+                rec.transcriptStatus !== "ready";
+              const isTranscribing = transcribingRecordingId === rec.id;
+
+              return (
+                <div
+                  key={rec.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={statusTone}>{rec.status}</Badge>
+                      {rec.transcriptStatus && rec.transcriptStatus !== "disabled" && (
+                        <Badge
+                          tone={
+                            rec.transcriptStatus === "ready"
+                              ? "info"
+                              : rec.transcriptStatus === "failed"
+                                ? "destructive"
+                                : "warning"
+                          }
+                        >
+                          Transcript: {rec.transcriptStatus}
+                        </Badge>
+                      )}
+                      {rec.transcriptLanguage && (
+                        <Badge tone="neutral">{rec.transcriptLanguage}</Badge>
+                      )}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Duration: {formatRecordingDuration(rec.durationSeconds)} · Size:{" "}
+                      {formatRecordingBytes(rec.sizeBytes)}
+                      {rec.startedAt
+                        ? ` · ${new Date(rec.startedAt).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })}`
+                        : ""}
+                    </p>
+                    {rec.transcriptStatus === "failed" && rec.transcriptError && (
+                      <p className="text-xs text-destructive">{rec.transcriptError}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canDownload && (
+                      <a
+                        href={`/api/v1/meetings/${encodeURIComponent(roomId)}/recordings/${encodeURIComponent(rec.id)}/download`}
+                        download
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      >
+                        <Download className="size-3.5" aria-hidden="true" />
+                        <span>Download</span>
+                      </a>
+                    )}
+                    {canViewTranscript && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="min-h-11"
+                        onClick={() => void handleOpenTranscript(roomId, rec.id)}
+                      >
+                        <FileText className="size-3.5" aria-hidden="true" />
+                        <span>View Transcript</span>
+                      </Button>
+                    )}
+                    {canTranscribe && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        className="min-h-11"
+                        disabled={Boolean(transcribingRecordingId)}
+                        onClick={() => void handleTranscribeRecording(roomId, rec.id)}
+                      >
+                        <Sparkles className="size-3.5" aria-hidden="true" />
+                        <span>{isTranscribing ? "Transcribing…" : "Transcribe with Whisper"}</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="min-w-0 space-y-5">
@@ -2279,6 +3003,18 @@ export function CalendarMeetingsView({
                   Locked
                 </Badge>
               )}
+              {greenroomRecording && (
+                <Badge tone="destructive">
+                  <Radio className="size-3" aria-hidden="true" />
+                  Recording active
+                </Badge>
+              )}
+              {greenroomTranscription && (
+                <Badge tone="warning">
+                  <FileText className="size-3" aria-hidden="true" />
+                  AI transcription
+                </Badge>
+              )}
             </div>
             <Button
               variant="ghost"
@@ -2289,6 +3025,26 @@ export function CalendarMeetingsView({
               <X className="size-4" aria-hidden="true" />
             </Button>
           </div>
+
+          {(greenroomRecording || greenroomTranscription) && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-wrap items-center gap-2.5 border-b border-destructive/35 bg-destructive/10 px-4 py-2.5 text-xs text-foreground"
+            >
+              <span
+                className="size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+              <span className="font-semibold text-destructive">
+                {greenroomRecording && greenroomTranscription
+                  ? "Live recording & AI transcription active — all participants are notified."
+                  : greenroomRecording
+                    ? "This meeting is being recorded — all participants are notified."
+                    : "AI transcription is enabled for this meeting — all participants are notified."}
+              </span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-5 p-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
             <div className="flex flex-col gap-3">
@@ -2508,9 +3264,35 @@ export function CalendarMeetingsView({
                   Locked
                 </Badge>
               )}
+              {activeCallRecording && (
+                <Badge tone="destructive">
+                  <Radio className="size-3" aria-hidden="true" />
+                  Recording
+                </Badge>
+              )}
+              {activeCallTranscription && (
+                <Badge tone="warning">
+                  <FileText className="size-3" aria-hidden="true" />
+                  AI Transcription
+                </Badge>
+              )}
               {meetingWsConnected && <Badge tone="info">Live Roster Sync</Badge>}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant={expandedRecordingsRoomIds.has(activeCall.id) ? "secondary" : "outline"}
+                size="sm"
+                className="min-h-11"
+                onClick={() => toggleRoomRecordings(activeCall.id)}
+              >
+                <FileText className="size-3.5" aria-hidden="true" />
+                <span>Recordings &amp; Transcripts</span>
+                {expandedRecordingsRoomIds.has(activeCall.id) ? (
+                  <ChevronUp className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="size-3.5" aria-hidden="true" />
+                )}
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
@@ -2530,6 +3312,34 @@ export function CalendarMeetingsView({
               </Button>
             </div>
           </div>
+
+          {/* High-Visibility Live Recording / AI Transcription Consent Banner */}
+          {(activeCallRecording || activeCallTranscription) && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-consent-banner="active-call"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/35 bg-destructive/12 px-4 py-2.5 text-xs text-foreground"
+            >
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span className="font-semibold text-destructive">
+                  {activeCallRecording && activeCallTranscription
+                    ? "Live recording & AI transcription active — all participants are notified."
+                    : activeCallRecording
+                      ? "This meeting is being recorded — all participants are notified."
+                      : "AI transcription is active — all participants are notified."}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeCallRecording && <Badge tone="destructive">REC</Badge>}
+                {activeCallTranscription && <Badge tone="warning">Whisper Opt-In</Badge>}
+              </div>
+            </div>
+          )}
 
           {/* Honest RealtimeKit & Local Media Status Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background/70 px-4 py-2 text-xs text-muted-foreground">
@@ -2893,6 +3703,56 @@ export function CalendarMeetingsView({
               <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
             </Button>
             <Button
+              variant={activeCallRecording ? "destructive" : "outline"}
+              size="touch"
+              aria-pressed={activeCallRecording}
+              disabled={
+                moderatingKey === "start_recording:room" || moderatingKey === "stop_recording:room"
+              }
+              onClick={() =>
+                void handleModerateRoom(
+                  activeCall.id,
+                  activeCallRecording ? "stop_recording" : "start_recording",
+                )
+              }
+            >
+              {activeCallRecording ? (
+                <>
+                  <Square className="size-4" aria-hidden="true" />
+                  <span>Stop Recording</span>
+                </>
+              ) : (
+                <>
+                  <Radio className="size-4" aria-hidden="true" />
+                  <span>Record</span>
+                </>
+              )}
+            </Button>
+            {capabilities.transcriptionGloballyEnabled && (
+              <Button
+                variant={activeCallTranscription ? "secondary" : "outline"}
+                size="touch"
+                aria-pressed={activeCallTranscription}
+                disabled={
+                  moderatingKey === "enable_transcription:room" ||
+                  moderatingKey === "disable_transcription:room"
+                }
+                onClick={() =>
+                  void handleModerateRoom(
+                    activeCall.id,
+                    activeCallTranscription ? "disable_transcription" : "enable_transcription",
+                  )
+                }
+              >
+                <Sparkles className="size-4" aria-hidden="true" />
+                <span>
+                  {activeCallTranscription
+                    ? "Disable AI Transcription"
+                    : "Enable AI Transcription (Whisper)"}
+                </span>
+              </Button>
+            )}
+            <Button
               variant={activeCallLocked ? "secondary" : "outline"}
               size="touch"
               disabled={moderatingKey === "lock_room:room" || moderatingKey === "unlock_room:room"}
@@ -2935,6 +3795,7 @@ export function CalendarMeetingsView({
               <span>{leavingCall ? "Leaving…" : "Leave"}</span>
             </Button>
           </div>
+          {expandedRecordingsRoomIds.has(activeCall.id) && renderRecordingsPanel(activeCall.id)}
         </Card>
       )}
 
@@ -3019,7 +3880,7 @@ export function CalendarMeetingsView({
 
               {/* View Mode Switcher */}
               <Tabs label="Calendar views">
-                {(["month", "week", "day", "agenda"] as const).map((view) => (
+                {(["month", "week", "day", "agenda", "tasks"] as const).map((view) => (
                   <TabButton
                     key={view}
                     active={calendarView === view}
@@ -3033,7 +3894,7 @@ export function CalendarMeetingsView({
             </div>
 
             {/* Date Navigation Bar */}
-            {calendarView !== "agenda" && (
+            {calendarView !== "agenda" && calendarView !== "tasks" && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
                 <div className="flex items-center gap-1.5">
                   <Button
@@ -3399,6 +4260,256 @@ export function CalendarMeetingsView({
               )}
             </div>
           )}
+
+          {/* CALDAV VTODO TASKS & REMINDERS VIEW */}
+          {calendarView === "tasks" && (
+            <div className="space-y-4">
+              <Card className="space-y-3 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ListTodo className="size-4 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Tasks &amp; Reminders (CalDAV VTODO)
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone="info">Apple Reminders &amp; DAVx5 synced</Badge>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-11"
+                      disabled={tasksLoading}
+                      onClick={() => void loadCalendarTasks(selectedCalendarId)}
+                    >
+                      <RefreshCw className="size-3.5" aria-hidden="true" />
+                      <span>{tasksLoading ? "Syncing…" : "Refresh"}</span>
+                    </Button>
+                  </div>
+                </div>
+
+                {tasksError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                  >
+                    {tasksError}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleCreateTask}
+                  className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/25 p-3 md:grid-cols-12"
+                >
+                  <div className="md:col-span-5">
+                    <Input
+                      label="New task"
+                      required
+                      maxLength={300}
+                      placeholder="e.g. Review Q4 incident runbook"
+                      value={newTaskSummary}
+                      onChange={(e) => setNewTaskSummary(e.target.value)}
+                    />
+                  </div>
+                  <div className="md:col-span-3">
+                    <Input
+                      label="Due date (optional)"
+                      type="datetime-local"
+                      value={newTaskDueAt}
+                      onChange={(e) => setNewTaskDueAt(e.target.value)}
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <Select
+                      label="Priority"
+                      value={String(newTaskPriority)}
+                      onChange={(e) => setNewTaskPriority(Number(e.target.value) || 0)}
+                    >
+                      <option value="0">None</option>
+                      <option value="1">High</option>
+                      <option value="5">Medium</option>
+                      <option value="9">Low</option>
+                    </Select>
+                  </div>
+                  <div className="flex items-end md:col-span-2">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="touch"
+                      className="w-full"
+                      disabled={creatingTask}
+                    >
+                      <Plus className="size-4" aria-hidden="true" />
+                      <span>{creatingTask ? "Adding…" : "Add Task"}</span>
+                    </Button>
+                  </div>
+                  {selectedCalendarId === "all" && calendars.length > 1 && (
+                    <div className="md:col-span-4">
+                      <Select
+                        label="Target calendar"
+                        value={newTaskCalendarId}
+                        onChange={(e) => setNewTaskCalendarId(e.target.value)}
+                      >
+                        {calendars.map((cal) => (
+                          <option key={cal.id} value={cal.id}>
+                            {cal.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                  )}
+                </form>
+
+                {/* Status Filter Pills */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "all", label: `All (${tasks.length})` },
+                      { id: "open", label: `Open (${openTaskCount})` },
+                      { id: "completed", label: `Completed (${completedTaskCount})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setTaskStatusFilter(tab.id)}
+                      className={cn(
+                        "inline-flex min-h-11 cursor-pointer items-center rounded-lg border px-3 text-xs font-medium transition-colors duration-150",
+                        taskStatusFilter === tab.id
+                          ? "border-primary/40 bg-accent text-primary"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </Card>
+
+              {tasksLoading && tasks.length === 0 ? (
+                <Card className="p-6 text-center text-xs text-muted-foreground">
+                  Loading CalDAV VTODO tasks…
+                </Card>
+              ) : filteredTasks.length === 0 ? (
+                <EmptyState
+                  icon={<ListTodo className="size-5" />}
+                  title={
+                    tasks.length === 0 ? "No tasks or reminders yet" : "No tasks match this filter"
+                  }
+                  description="Tasks created here sync live as CalDAV VTODO items with Apple Reminders, Thunderbird, and DAVx5."
+                />
+              ) : (
+                <div className="space-y-2.5">
+                  {filteredTasks.map((task) => {
+                    const isCompleted = task.status === "COMPLETED";
+                    const priorityMeta = getTaskPriorityMeta(task.priority);
+                    const cal = calendarNameById.get(task.calendarId);
+                    const isOverdue =
+                      !isCompleted &&
+                      Boolean(task.dueAt) &&
+                      Date.parse(task.dueAt ?? "") < Date.now();
+                    const isBusy = updatingTaskId === task.id || deletingTaskId === task.id;
+
+                    return (
+                      <Card
+                        key={task.id}
+                        className="flex flex-wrap items-center justify-between gap-3 p-3.5"
+                      >
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
+                          <button
+                            type="button"
+                            aria-label={
+                              isCompleted
+                                ? `Mark "${task.summary}" incomplete`
+                                : `Mark "${task.summary}" complete`
+                            }
+                            aria-pressed={isCompleted}
+                            disabled={isBusy}
+                            onClick={() => void handleToggleTaskComplete(task)}
+                            className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-50"
+                          >
+                            {isCompleted ? (
+                              <CircleCheck
+                                className="size-5 text-state-success"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Circle className="size-5" aria-hidden="true" />
+                            )}
+                          </button>
+
+                          <div className="min-w-0 flex-1 py-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p
+                                className={cn(
+                                  "break-words text-sm font-medium",
+                                  isCompleted
+                                    ? "text-muted-foreground line-through"
+                                    : "text-foreground",
+                                )}
+                              >
+                                {task.summary}
+                              </p>
+                              {priorityMeta && (
+                                <Badge tone={priorityMeta.tone}>{priorityMeta.label}</Badge>
+                              )}
+                              {isCompleted && <Badge tone="success">Completed</Badge>}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                              {task.dueAt && (
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center gap-1",
+                                    isOverdue && "font-medium text-destructive",
+                                  )}
+                                >
+                                  <Clock className="size-3.5" aria-hidden="true" />
+                                  <span>
+                                    Due{" "}
+                                    {new Date(task.dueAt).toLocaleString([], {
+                                      month: "short",
+                                      day: "numeric",
+                                      hour: "numeric",
+                                      minute: "2-digit",
+                                    })}
+                                    {isOverdue ? " (Overdue)" : ""}
+                                  </span>
+                                </span>
+                              )}
+                              {cal && (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span
+                                    className="size-2 shrink-0 rounded-full"
+                                    style={{ backgroundColor: cal.color }}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{cal.name}</span>
+                                </span>
+                              )}
+                            </div>
+                            {task.description && (
+                              <p className="mt-1 break-words text-xs text-muted-foreground">
+                                {task.description}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <Button
+                          variant="ghost"
+                          size="icon-touch"
+                          aria-label={`Delete task ${task.summary}`}
+                          disabled={isBusy}
+                          onClick={() => void handleDeleteTask(task)}
+                        >
+                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                        </Button>
+                      </Card>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         /* MEETINGS MODE */
@@ -3408,82 +4519,120 @@ export function CalendarMeetingsView({
             const isInGreenroom = greenroomRoom?.id === room.id;
             const isEnded = room.status === "ended" || endedRoomIds.has(room.id);
             const isLocked = Boolean(roomLockedById[room.id] ?? room.locked);
+            const isRecording = Boolean(roomRecordingById[room.id] ?? room.recordingEnabled);
+            const isTranscribing = Boolean(
+              roomTranscriptionById[room.id] ?? room.transcriptionEnabled,
+            );
             const hasPasscode = Boolean(room.hasPasscode);
+            const recordingsExpanded = expandedRecordingsRoomIds.has(room.id);
             return (
-              <Card key={room.id} className="flex flex-col justify-between gap-4 p-4">
-                <div className="min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="truncate text-sm font-semibold text-foreground">{room.title}</h3>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {hasPasscode && (
-                        <Badge tone="info">
-                          <Lock className="size-3" aria-hidden="true" />
-                          <span>Passcode</span>
+              <Card key={room.id} className="flex flex-col justify-between overflow-hidden">
+                <div className="flex flex-1 flex-col justify-between gap-4 p-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="truncate text-sm font-semibold text-foreground">
+                        {room.title}
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isRecording && (
+                          <Badge tone="destructive">
+                            <Radio className="size-3" aria-hidden="true" />
+                            <span>Recording</span>
+                          </Badge>
+                        )}
+                        {isTranscribing && (
+                          <Badge tone="warning">
+                            <FileText className="size-3" aria-hidden="true" />
+                            <span>Transcription</span>
+                          </Badge>
+                        )}
+                        {hasPasscode && (
+                          <Badge tone="info">
+                            <Lock className="size-3" aria-hidden="true" />
+                            <span>Passcode</span>
+                          </Badge>
+                        )}
+                        {isLocked && (
+                          <Badge tone="warning">
+                            <Lock className="size-3" aria-hidden="true" />
+                            <span>Locked</span>
+                          </Badge>
+                        )}
+                        <Badge
+                          tone={
+                            isEnded ? "destructive" : room.status === "live" ? "success" : "neutral"
+                          }
+                        >
+                          {isEnded ? "Ended" : room.status === "live" ? "Live" : "Scheduled"}
                         </Badge>
-                      )}
-                      {isLocked && (
-                        <Badge tone="warning">
-                          <Lock className="size-3" aria-hidden="true" />
-                          <span>Locked</span>
-                        </Badge>
-                      )}
-                      <Badge
-                        tone={
-                          isEnded ? "destructive" : room.status === "live" ? "success" : "neutral"
-                        }
-                      >
-                        {isEnded ? "Ended" : room.status === "live" ? "Live" : "Scheduled"}
-                      </Badge>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      <span className="flex items-center gap-1">
+                        <Users className="size-3.5" aria-hidden="true" />
+                        {room.participants.length} participants
+                      </span>
+                      <span>·</span>
+                      <span>{room.allowGuests ? "Guest link allowed" : "Org only"}</span>
+                      <span>·</span>
+                      <span>{room.waitingRoomEnabled ? "Waiting room on" : "Direct entry"}</span>
                     </div>
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span className="flex items-center gap-1">
-                      <Users className="size-3.5" aria-hidden="true" />
-                      {room.participants.length} participants
-                    </span>
-                    <span>·</span>
-                    <span>{room.allowGuests ? "Guest link allowed" : "Org only"}</span>
-                    <span>·</span>
-                    <span>{room.waitingRoomEnabled ? "Waiting room on" : "Direct entry"}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Button
+                      variant={recordingsExpanded ? "secondary" : "ghost"}
+                      size="touch"
+                      aria-expanded={recordingsExpanded}
+                      onClick={() => toggleRoomRecordings(room.id)}
+                    >
+                      <FileText className="size-4" aria-hidden="true" />
+                      <span>Recordings &amp; Transcripts</span>
+                      {recordingsExpanded ? (
+                        <ChevronUp className="size-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="size-4" aria-hidden="true" />
+                      )}
+                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => void handleCopyGuestLink(room.id)}
+                      >
+                        {copiedRoomId === room.id ? (
+                          <Check className="size-4 text-state-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="size-4" aria-hidden="true" />
+                        )}
+                        <span>{copiedRoomId === room.id ? "Copied" : "Copy Link"}</span>
+                      </Button>
+                      <Button
+                        variant={isInGreenroom ? "secondary" : "primary"}
+                        size="touch"
+                        disabled={isEnded}
+                        onClick={() => {
+                          if (isInCall) {
+                            onJoinCall(room.id);
+                          } else {
+                            setGreenroomRoomId(room.id);
+                          }
+                        }}
+                      >
+                        <Video className="size-4" aria-hidden="true" />
+                        <span>
+                          {isEnded
+                            ? "Ended"
+                            : isInCall
+                              ? "In Call"
+                              : isInGreenroom
+                                ? "Greenroom Open"
+                                : "Join Room"}
+                        </span>
+                      </Button>
+                    </div>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <Button
-                    variant="outline"
-                    size="touch"
-                    onClick={() => void handleCopyGuestLink(room.id)}
-                  >
-                    {copiedRoomId === room.id ? (
-                      <Check className="size-4 text-state-success" aria-hidden="true" />
-                    ) : (
-                      <Copy className="size-4" aria-hidden="true" />
-                    )}
-                    <span>{copiedRoomId === room.id ? "Copied" : "Copy Link"}</span>
-                  </Button>
-                  <Button
-                    variant={isInGreenroom ? "secondary" : "primary"}
-                    size="touch"
-                    disabled={isEnded}
-                    onClick={() => {
-                      if (isInCall) {
-                        onJoinCall(room.id);
-                      } else {
-                        setGreenroomRoomId(room.id);
-                      }
-                    }}
-                  >
-                    <Video className="size-4" aria-hidden="true" />
-                    <span>
-                      {isEnded
-                        ? "Ended"
-                        : isInCall
-                          ? "In Call"
-                          : isInGreenroom
-                            ? "Greenroom Open"
-                            : "Join Room"}
-                    </span>
-                  </Button>
-                </div>
+                {recordingsExpanded && renderRecordingsPanel(room.id)}
               </Card>
             );
           })}
@@ -3924,6 +5073,18 @@ export function CalendarMeetingsView({
               label="Allow guest links"
               description="Permit unauthenticated attendees to join via /meet/<id>."
             />
+            {capabilities.transcriptionGloballyEnabled ? (
+              <Switch
+                checked={newMeetingTranscriptionEnabled}
+                onCheckedChange={setNewMeetingTranscriptionEnabled}
+                label="Enable AI Transcription (Whisper)"
+                description={`Opt in to automatic Whisper transcription (${capabilities.transcriptionModel}) when recordings finish. All participants will see a consent banner.`}
+              />
+            ) : capabilitiesLoaded ? (
+              <p className="border-t border-border pt-2 text-[11px] text-muted-foreground">
+                AI transcription is disabled globally on this deployment.
+              </p>
+            ) : null}
           </div>
         </form>
       </Modal>
@@ -4161,6 +5322,85 @@ export function CalendarMeetingsView({
             </form>
           )}
         </div>
+      </Modal>
+      {/* Decrypted Recording Transcript Modal */}
+      <Modal
+        open={transcriptModal !== null}
+        onClose={() => setTranscriptModal(null)}
+        title="Meeting Recording Transcript"
+        description="Decrypted on demand from encrypted archive storage."
+        size="md"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div>
+              {transcriptModal?.text && (
+                <Button
+                  variant="outline"
+                  size="touch"
+                  onClick={() => {
+                    if (!transcriptModal.text) return;
+                    void navigator.clipboard?.writeText(transcriptModal.text).catch(() => {});
+                    setTranscriptCopied(true);
+                    window.setTimeout(() => setTranscriptCopied(false), 2400);
+                  }}
+                >
+                  {transcriptCopied ? (
+                    <Check className="size-4 text-state-success" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-4" aria-hidden="true" />
+                  )}
+                  <span>{transcriptCopied ? "Copied Transcript" : "Copy Transcript"}</span>
+                </Button>
+              )}
+            </div>
+            <Button variant="outline" size="touch" onClick={() => setTranscriptModal(null)}>
+              Close
+            </Button>
+          </div>
+        }
+      >
+        {transcriptModal?.loading ? (
+          <p className="py-6 text-center text-xs text-muted-foreground">
+            Decrypting recording transcript…
+          </p>
+        ) : transcriptModal?.error ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-xs font-medium text-destructive"
+          >
+            {transcriptModal.error}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {transcriptModal?.status && <Badge tone="info">{transcriptModal.status}</Badge>}
+              {transcriptModal?.language && (
+                <Badge tone="neutral">Language: {transcriptModal.language}</Badge>
+              )}
+            </div>
+            {transcriptModal?.summary && (
+              <div className="rounded-lg border border-border bg-muted/35 p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Summary
+                </p>
+                <p className="mt-1 whitespace-pre-wrap text-xs text-foreground">
+                  {transcriptModal.summary}
+                </p>
+              </div>
+            )}
+            <div className="max-h-96 overflow-y-auto rounded-lg border border-border bg-background p-3.5">
+              {transcriptModal?.text ? (
+                <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                  {transcriptModal.text}
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Transcript text is not available yet for this recording.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

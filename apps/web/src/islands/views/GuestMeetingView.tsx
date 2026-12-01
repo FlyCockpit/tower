@@ -9,6 +9,7 @@ import { Badge, Button, Card, cn, Input, Select } from "@tower/ui";
 import {
   AlertCircle,
   Clock,
+  FileText,
   Lock,
   Mic,
   MicOff,
@@ -47,6 +48,7 @@ type GuestMeetingRoomState = Pick<
   locked?: boolean;
   passcodeRequired?: boolean;
   hasPasscode?: boolean;
+  transcriptionEnabled?: boolean;
 };
 
 interface GuestJoinResponsePayload {
@@ -96,6 +98,7 @@ function getInitials(name: string): string {
 
 const GUEST_TOKEN_STORAGE_PREFIX = "tower-guest-token:";
 const LOBBY_POLL_INTERVAL_MS = 4_000;
+const ROOM_METADATA_POLL_INTERVAL_MS = 10_000;
 
 function readStoredGuestToken(roomId: string): string | null {
   if (typeof window === "undefined" || !roomId) return null;
@@ -155,6 +158,7 @@ export function GuestMeetingView({
         waitingRoomEnabled: true,
         allowGuests: true,
         recordingEnabled: false,
+        transcriptionEnabled: false,
         passcodeRequired: false,
       },
   );
@@ -306,6 +310,8 @@ export function GuestMeetingView({
           ...prev,
           ...loadedRoom,
           id: meetingId,
+          recordingEnabled: Boolean(loadedRoom.recordingEnabled),
+          transcriptionEnabled: Boolean(loadedRoom.transcriptionEnabled),
           passcodeRequired: requiresPasscode,
           hasPasscode: requiresPasscode,
         }));
@@ -332,6 +338,74 @@ export function GuestMeetingView({
       cancelled = true;
     };
   }, [initialRoom, meetingId, reloadNonce, dispatchMeeting, clearGuestSessionCredentials]);
+
+  // Periodically poll public room metadata so guests immediately see recording / transcription consent updates.
+  useEffect(() => {
+    if (initialRoom || !meetingId || typeof window === "undefined") return;
+    if (
+      meetingState !== "greenroom" &&
+      meetingState !== "waiting_room" &&
+      meetingState !== "admitted_preview"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    const controller = new AbortController();
+
+    async function refreshPublicMetadata() {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(meetingId)}/public`, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        if (res.status === 409 || res.status === 410) {
+          clearGuestSessionCredentials(meetingId);
+          setErrorMessage("This meeting has ended.");
+          dispatchMeeting("ROOM_ENDED");
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          room?: Partial<GuestMeetingRoomState>;
+        } & Partial<GuestMeetingRoomState>;
+        const loadedRoom = data.room ?? data;
+        const requiresPasscode = Boolean(loadedRoom.passcodeRequired || loadedRoom.hasPasscode);
+        setRoom((prev) => ({
+          ...prev,
+          ...loadedRoom,
+          id: meetingId,
+          recordingEnabled: Boolean(loadedRoom.recordingEnabled),
+          transcriptionEnabled: Boolean(loadedRoom.transcriptionEnabled),
+          passcodeRequired: requiresPasscode,
+          hasPasscode: requiresPasscode,
+        }));
+        if (loadedRoom.status === "ended") {
+          clearGuestSessionCredentials(meetingId);
+          setErrorMessage("This meeting has ended.");
+          dispatchMeeting("ROOM_ENDED");
+        }
+      } catch {
+        // Ignore transient network errors while polling room metadata
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshPublicMetadata();
+    }, ROOM_METADATA_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearInterval(intervalId);
+    };
+  }, [initialRoom, meetingId, meetingState, dispatchMeeting, clearGuestSessionCredentials]);
 
   useEffect(() => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
@@ -826,6 +900,25 @@ export function GuestMeetingView({
 
   const callMediaNotice = rtk.error ?? rtk.screenShareError ?? previewScreenError;
 
+  const recordingActive = Boolean(room.recordingEnabled);
+  const transcriptionActive = Boolean(room.transcriptionEnabled);
+  const consentBannerTitle =
+    recordingActive && transcriptionActive
+      ? "Recording & AI transcription active"
+      : recordingActive
+        ? "Recording active"
+        : transcriptionActive
+          ? "AI transcription active"
+          : null;
+  const consentBannerDetail =
+    recordingActive && transcriptionActive
+      ? "This meeting is being recorded and transcribed with AI — all participants are notified."
+      : recordingActive
+        ? "This meeting is being recorded — all participants are notified."
+        : transcriptionActive
+          ? "AI transcription is enabled for this meeting — all participants are notified."
+          : null;
+
   return (
     <div
       className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8"
@@ -963,10 +1056,16 @@ export function GuestMeetingView({
                       {room.waitingRoomEnabled ? "Waiting room enabled" : "Direct room entry"}
                     </span>
                   </Badge>
-                  <Badge tone={room.recordingEnabled ? "warning" : "neutral"}>
+                  <Badge tone={recordingActive ? "destructive" : "neutral"}>
                     <Radio className="size-3.5" aria-hidden="true" />
-                    <span>{room.recordingEnabled ? "Recording enabled" : "Recording off"}</span>
+                    <span>{recordingActive ? "Recording active" : "Recording off"}</span>
                   </Badge>
+                  {transcriptionActive ? (
+                    <Badge tone="warning">
+                      <FileText className="size-3.5" aria-hidden="true" />
+                      <span>AI transcription active</span>
+                    </Badge>
+                  ) : null}
                   {room.passcodeRequired || room.hasPasscode ? (
                     <Badge tone="warning">
                       <Lock className="size-3.5" aria-hidden="true" />
@@ -979,6 +1078,24 @@ export function GuestMeetingView({
                   </Badge>
                 </div>
               </div>
+
+              {consentBannerTitle ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-consent-banner="greenroom"
+                  className="flex items-start gap-2.5 rounded-lg border border-destructive/35 bg-destructive/10 p-3 text-xs text-foreground"
+                >
+                  <span
+                    className="mt-1 size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold text-destructive">{consentBannerTitle}</p>
+                    <p className="text-muted-foreground">{consentBannerDetail}</p>
+                  </div>
+                </div>
+              ) : null}
 
               {statusMessage ? (
                 <div
@@ -1199,11 +1316,35 @@ export function GuestMeetingView({
                   <ShieldCheck className="size-3.5" aria-hidden="true" />
                   <span>Waiting room enabled</span>
                 </Badge>
-                <Badge tone={room.recordingEnabled ? "warning" : "neutral"}>
+                <Badge tone={recordingActive ? "destructive" : "neutral"}>
                   <Radio className="size-3.5" aria-hidden="true" />
-                  <span>{room.recordingEnabled ? "Recording enabled" : "Recording off"}</span>
+                  <span>{recordingActive ? "Recording active" : "Recording off"}</span>
                 </Badge>
+                {transcriptionActive ? (
+                  <Badge tone="warning">
+                    <FileText className="size-3.5" aria-hidden="true" />
+                    <span>AI transcription active</span>
+                  </Badge>
+                ) : null}
               </div>
+
+              {consentBannerTitle ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-consent-banner="waiting-room"
+                  className="flex items-start gap-2.5 rounded-lg border border-destructive/35 bg-destructive/10 p-3 text-left text-xs text-foreground"
+                >
+                  <span
+                    className="mt-1 size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold text-destructive">{consentBannerTitle}</p>
+                    <p className="text-muted-foreground">{consentBannerDetail}</p>
+                  </div>
+                </div>
+              ) : null}
 
               {/* Adjust pre-join mute state while waiting */}
               <div className="rounded-xl border border-border bg-muted/35 p-4 text-left">
@@ -1290,11 +1431,33 @@ export function GuestMeetingView({
                   <ShieldCheck className="size-3" aria-hidden="true" />
                   <span>{room.waitingRoomEnabled ? "Waiting room on" : "Open room"}</span>
                 </Badge>
-                <Badge tone={room.recordingEnabled ? "warning" : "neutral"}>
-                  <span>{room.recordingEnabled ? "Recording on" : "Recording off"}</span>
+                <Badge tone={recordingActive ? "destructive" : "neutral"}>
+                  <span>{recordingActive ? "Recording active" : "Recording off"}</span>
                 </Badge>
+                {transcriptionActive ? (
+                  <Badge tone="warning">
+                    <FileText className="size-3" aria-hidden="true" />
+                    <span>AI transcription</span>
+                  </Badge>
+                ) : null}
               </div>
             </div>
+
+            {consentBannerTitle ? (
+              <div
+                role="status"
+                aria-live="polite"
+                data-consent-banner="live-call"
+                className="flex flex-wrap items-center gap-2.5 border-b border-destructive/35 bg-destructive/12 px-4 py-2.5 text-xs text-foreground sm:px-5"
+              >
+                <span
+                  className="size-2.5 shrink-0 animate-pulse rounded-full bg-destructive motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span className="font-semibold text-destructive">{consentBannerTitle}</span>
+                <span className="text-muted-foreground">{consentBannerDetail}</span>
+              </div>
+            ) : null}
 
             {rtk.autoplayBlocked ? (
               <div
