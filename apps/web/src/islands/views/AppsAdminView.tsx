@@ -72,7 +72,7 @@ import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 export type AdminTab = "overview" | "users" | "domains" | "security" | "compliance";
 
 const ADMIN_TAB_LINK_BASE_CLASS =
-  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 const ADMIN_TAB_LINK_ACTIVE_CLASS = "bg-card text-foreground shadow-xs ring-1 ring-border";
 const ADMIN_TAB_LINK_INACTIVE_CLASS =
   "text-muted-foreground hover:bg-background/60 hover:text-foreground";
@@ -2128,8 +2128,8 @@ function IdpAppsManager({
             const accessPolicy = resolveEffectiveAppAccessPolicy(app);
             const isAllUsers = accessPolicy === "all_users" && app.assignedGroups.length === 0;
             return (
-              <Card key={app.id} className="flex flex-col justify-between gap-3 p-4">
-                <div>
+              <Card key={app.id} className="flex min-w-0 flex-col justify-between gap-3 p-4">
+                <div className="min-w-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-foreground">{app.name}</h3>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -2647,9 +2647,9 @@ function OverviewAdminTab({
   const pendingDlqCount = dlqJobs.filter((j) => j.status === "pending").length;
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge tone={loading ? "info" : "success"}>
             {loading ? "Syncing runtime health…" : `${checks.length} health checks live`}
           </Badge>
@@ -2674,21 +2674,21 @@ function OverviewAdminTab({
       {/* Live Cloudflare Bindings & Services */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
         {checks.map((chk) => (
-          <Card key={chk.id} className="p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Server className="size-4 text-primary" aria-hidden="true" />
-                {chk.label}
+          <Card key={chk.id} className="min-w-0 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                <Server className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                <span className="truncate">{chk.label}</span>
               </span>
               <Badge tone={chk.status === "ok" ? "success" : "warning"}>{chk.status}</Badge>
             </div>
-            <p className="mt-1.5 text-xs text-muted-foreground">{chk.detail}</p>
+            <p className="mt-1.5 break-words text-xs text-muted-foreground">{chk.detail}</p>
           </Card>
         ))}
       </div>
 
       {/* App Launcher & IdP App Lifecycle */}
-      <Card className="p-4">
+      <Card className="min-w-0 p-4">
         <IdpAppsManager
           apps={apps}
           workspaceGroups={workspaceGroups}
@@ -3475,7 +3475,7 @@ function UsersMailboxesAdminTab({
   );
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">{users.length} users</Badge>
@@ -3495,7 +3495,7 @@ function UsersMailboxesAdminTab({
       </div>
 
       {/* Users Table */}
-      <Card className="p-4">
+      <Card className="min-w-0 p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
@@ -3613,11 +3613,11 @@ function UsersMailboxesAdminTab({
       </Card>
 
       {/* Groups & Teams */}
-      <Card className="space-y-4 p-4">
+      <Card className="min-w-0 space-y-4 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Users className="size-4 text-primary" aria-hidden="true" />
+              <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
               Groups &amp; Teams
             </h3>
             <p className="mt-0.5 text-xs text-muted-foreground">
@@ -3660,36 +3660,40 @@ function UsersMailboxesAdminTab({
               return (
                 <div
                   key={group.id}
-                  className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                  className="flex min-w-0 flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs"
                 >
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-semibold text-foreground">
+                      <span className="break-words text-sm font-semibold text-foreground">
                         {group.displayName}
                       </span>
                       <Badge tone="info">
                         {group.memberCount} {group.memberCount === 1 ? "member" : "members"}
                       </Badge>
                       {group.linkedDistributionListId ? (
-                        <Badge tone="primary">
-                          <Mail className="me-1 inline size-3" aria-hidden="true" />
-                          <span>
+                        <Badge tone="primary" className="max-w-full">
+                          <Mail className="me-1 inline size-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">
                             {linkedDl ? linkedDl.address : group.linkedDistributionListId}
                           </span>
                         </Badge>
                       ) : null}
                       {group.linkedChatChannelId ? (
-                        <Badge tone="success">
-                          <Hash className="me-1 inline size-3" aria-hidden="true" />
-                          <span>{linkedCh ? linkedCh.name : group.linkedChatChannelId}</span>
+                        <Badge tone="success" className="max-w-full">
+                          <Hash className="me-1 inline size-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">
+                            {linkedCh ? linkedCh.name : group.linkedChatChannelId}
+                          </span>
                         </Badge>
                       ) : null}
                     </div>
                     {group.description ? (
-                      <p className="text-xs text-muted-foreground">{group.description}</p>
+                      <p className="break-words text-xs text-muted-foreground">
+                        {group.description}
+                      </p>
                     ) : null}
                     {previewMembers.length > 0 ? (
-                      <p className="text-[11px] text-muted-foreground">
+                      <p className="break-words text-[11px] text-muted-foreground">
                         Members: {previewMembers.join(", ")}
                         {overflowCount > 0 ? ` +${overflowCount} more` : ""}
                       </p>
@@ -3697,7 +3701,7 @@ function UsersMailboxesAdminTab({
                       <p className="text-[11px] text-muted-foreground">No members assigned yet.</p>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
                       size="touch"
@@ -5662,7 +5666,7 @@ function DomainsDeliverabilityAdminTab({
   const domainHostnameMap = new Map(domains.map((d) => [d.id, d.hostname]));
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">{domains.length} domains</Badge>
@@ -5688,7 +5692,7 @@ function DomainsDeliverabilityAdminTab({
       </div>
 
       {/* Managed Domains & Live DNS Verification */}
-      <Card className="space-y-4 p-4">
+      <Card className="min-w-0 space-y-4 p-4">
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
             <Globe className="size-4 text-primary" aria-hidden="true" />
@@ -5744,12 +5748,12 @@ function DomainsDeliverabilityAdminTab({
               return (
                 <div
                   key={dom.id}
-                  className="space-y-3 rounded-lg border border-border bg-muted/30 p-3.5"
+                  className="min-w-0 space-y-3 rounded-lg border border-border bg-muted/30 p-3.5"
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-foreground">
+                        <span className="break-all font-mono text-sm font-semibold text-foreground">
                           {dom.hostname}
                         </span>
                         <Badge tone={dom.status === "active" ? "success" : "warning"}>
@@ -5825,8 +5829,8 @@ function DomainsDeliverabilityAdminTab({
                   </div>
 
                   {dns && dns.records.length > 0 ? (
-                    <div className="space-y-2 rounded-lg border border-border bg-background p-3">
-                      <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
+                    <div className="min-w-0 space-y-2 rounded-lg border border-border bg-background p-3">
+                      <div className="w-full min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
                         <table className="w-full min-w-[760px] border-collapse text-left text-xs">
                           <thead>
                             <tr className="border-b border-border text-muted-foreground">
@@ -7174,7 +7178,7 @@ function DomainsDeliverabilityAdminTab({
         </form>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2">
             <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Reports ({dmarcReports.length})
             </h4>
@@ -8202,7 +8206,7 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
   const openAlerts = alerts.filter((a) => a.status === "open").length;
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">{ssoProviders.length} upstream SSO</Badge>
@@ -10064,7 +10068,7 @@ function ComplianceOpsAdminTab({
   const displayedAuditRows = auditEntriesLive ?? auditLog;
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone={pendingDlpCount > 0 ? "warning" : "success"}>
@@ -11540,7 +11544,7 @@ export function AppsAdminView({
 
   if (mode === "apps") {
     return (
-      <div className="space-y-5">
+      <div className="min-w-0 space-y-5 pb-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <img
@@ -11664,7 +11668,7 @@ export function AppsAdminView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5 pb-4">
       <SectionHeader
         title="Admin, Deliverability & Compliance Console"
         description="Live Cloudflare runtime health, users & shared mailboxes, domain DNS & outbound transports, enterprise SSO/SCIM/SIEM security, DLP, retention, WORM, eDiscovery, GDPR/DSAR, backups, and hash-chained audit logs."

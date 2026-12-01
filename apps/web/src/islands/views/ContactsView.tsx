@@ -947,7 +947,7 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
       {activeTab === "books" && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
           {/* Books Sidebar */}
-          <Card className="flex min-h-[380px] min-w-0 flex-col gap-3 p-4">
+          <Card className="flex min-w-0 flex-col gap-3 p-4 lg:min-h-[380px]">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-foreground">CardDAV Books</h3>
               <Button
@@ -1039,7 +1039,7 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
           </Card>
 
           {/* Selected Book Cards Pane */}
-          <Card className="flex min-h-[380px] min-w-0 flex-col space-y-4 p-4">
+          <Card className="flex min-h-[280px] min-w-0 flex-col space-y-4 p-4 lg:min-h-[380px]">
             {showBooksSkeleton ? (
               <div
                 className="flex flex-1 flex-col space-y-4"

@@ -2524,8 +2524,8 @@ export function MailView({
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3">
       {/* Top Folder Pill Bar */}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] sm:w-auto sm:flex-1 [&::-webkit-scrollbar]:hidden">
           {displayFolders.map((folder) => {
             const active =
               folder.id === activeFolder ||
@@ -2597,7 +2597,7 @@ export function MailView({
             );
           })}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 sm:justify-end">
           <Button
             variant={conversationMode ? "secondary" : "outline"}
             size="touch"
@@ -2610,11 +2610,12 @@ export function MailView({
             }}
           >
             <MessagesSquare className="size-4" aria-hidden="true" />
-            <span className="hidden sm:inline">Threads</span>
+            <span>Threads</span>
           </Button>
           <Button
             variant="ghost"
             size="icon-touch"
+            className="hidden md:inline-flex"
             aria-label="Keyboard shortcuts"
             title="Keyboard shortcuts (?)"
             onClick={() => setShortcutsModalOpen(true)}
@@ -2732,7 +2733,7 @@ export function MailView({
                 onFocus={() => setSearchFocused(true)}
                 onBlur={() => window.setTimeout(() => setSearchFocused(false), 180)}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search FTS5 (from:, is:unread, has:attachment)…"
+                placeholder="Search mail (from:, is:unread, has:attachment)..."
                 aria-label="Search mail"
                 className="min-h-11 w-full rounded-lg border border-input bg-background ps-9 pe-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
               />
@@ -2767,7 +2768,7 @@ export function MailView({
             {/* Select All Visible Row (hidden in Drafts view) */}
             {!isDraftsView && (
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                <label className="inline-flex min-h-11 min-w-11 cursor-pointer select-none items-center gap-2 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground">
                   <input
                     type="checkbox"
                     checked={allVisibleSelected}

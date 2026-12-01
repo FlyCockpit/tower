@@ -17,6 +17,7 @@ import {
   BellRing,
   Bot,
   Calendar,
+  ChevronRight,
   Clock,
   FileText,
   Grid,
@@ -28,6 +29,7 @@ import {
   MessageSquare,
   Minimize2,
   Moon,
+  MoreHorizontal,
   PanelLeft,
   Paperclip,
   Radio,
@@ -403,8 +405,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [callDocked, setCallDocked] = useState(false);
 
-  // Command Palette & Push State
+  // Command Palette, Mobile More Sheet & Push State
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [pushSubscribed, setPushSubscribed] = useState(false);
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
@@ -744,6 +747,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       const nextAdminTab = next.adminTab ?? adminTabRef.current;
 
       setSection(targetSection);
+      setMobileMoreOpen(false);
 
       if (next.mailFolder !== undefined) {
         const folderChanged = next.mailFolder !== activeFolderRef.current;
@@ -1680,6 +1684,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       }
       if (e.key === "Escape") {
         setCmdOpen(false);
+        setMobileMoreOpen(false);
         return;
       }
       if (
@@ -2240,7 +2245,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             onClick={() => void handleSignOut()}
             aria-label="Sign out"
             title="Sign out"
-            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
+            className="hidden min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:inline-flex"
           >
             <LogOut className="size-3.5 shrink-0" aria-hidden="true" />
             <span className="hidden sm:inline">{signingOut ? "Signing out…" : "Sign Out"}</span>
@@ -2393,7 +2398,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
 
           {/* Content Column sized cleanly to --app-page-height */}
           <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col">
-            <div className="mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col px-3 py-3 sm:px-5 sm:py-4 [--app-page-height:calc(100cqh-2rem)]">
+            <div className="mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col px-3 pt-3 pb-8 sm:px-5 sm:pt-4 md:pb-4 [--app-page-height:calc(100cqh-2rem)]">
               {/* Docked Active Video Call Banner when minimized */}
               {activeCall && callDocked && (
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5">
@@ -2468,11 +2473,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {workspace && mailSetupBanner && !mailSetupBannerDismissed && (
                 <div
                   role="status"
-                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-4 py-2.5 text-xs text-foreground"
+                  className="mb-3 grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2.5 rounded-xl border border-state-info/40 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-4"
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                  <div className="flex min-w-0 items-start gap-2 md:flex-1 md:items-center">
                     <Info
-                      className="mt-0.5 size-4 shrink-0 text-state-info sm:mt-0"
+                      className="mt-0.5 size-4 shrink-0 text-state-info md:mt-0"
                       aria-hidden="true"
                     />
                     <span className="min-w-0 break-words leading-relaxed">
@@ -2484,27 +2489,25 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                           : "Primary domain DNS records (MX/SPF/DMARC) are not yet verified."}
                     </span>
                   </div>
-                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-                    <a
-                      href="/admin/domains"
-                      onClick={(e) => {
-                        if (isModifiedLinkClick(e)) return;
-                        e.preventDefault();
-                        navigateWorkspace({ section: "admin", adminTab: "domains" });
-                      }}
-                      className="inline-flex min-h-9 max-w-full items-center rounded-lg border border-primary/30 bg-card px-2.5 py-1 text-xs font-semibold text-primary no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                    >
-                      Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport →
-                    </a>
-                    <button
-                      type="button"
-                      aria-label="Dismiss mail setup notice"
-                      onClick={() => setMailSetupBannerDismissed(true)}
-                      className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                    >
-                      <X className="size-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss mail setup notice"
+                    onClick={() => setMailSetupBannerDismissed(true)}
+                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-3 md:m-0"
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </button>
+                  <a
+                    href="/admin/domains"
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      e.preventDefault();
+                      navigateWorkspace({ section: "admin", adminTab: "domains" });
+                    }}
+                    className="col-span-2 inline-flex min-h-11 items-center justify-center rounded-lg border border-primary/30 bg-card px-3 py-1.5 text-center text-xs font-semibold text-primary no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-2 md:min-h-9 md:shrink-0 md:py-1"
+                  >
+                    Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport →
+                  </a>
                 </div>
               )}
 
@@ -2512,11 +2515,14 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {dlpHoldBanner && (
                 <div
                   role="status"
-                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-4 py-2.5 text-xs text-foreground"
+                  className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground sm:items-center sm:px-4"
                 >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Info className="size-4 shrink-0 text-state-info" aria-hidden="true" />
-                    <span className="break-words">
+                  <span className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                    <Info
+                      className="mt-0.5 size-4 shrink-0 text-state-info sm:mt-0"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 break-words leading-relaxed">
                       <strong>Message held for DLP compliance review — not yet sent.</strong>
                       {dlpHoldBanner.subject ? ` ("${dlpHoldBanner.subject}")` : ""}
                       {dlpHoldBanner.reason ? ` ${dlpHoldBanner.reason}` : ""}
@@ -2527,9 +2533,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     type="button"
                     aria-label="Dismiss DLP review notice"
                     onClick={() => setDlpHoldBanner(null)}
-                    className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:m-0"
                   >
-                    <X className="size-3.5" aria-hidden="true" />
+                    <X className="size-4" aria-hidden="true" />
                   </button>
                 </div>
               )}
@@ -2668,7 +2674,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation (< 768px, 44px touch targets) */}
+      {/* Mobile Bottom Navigation (< 768px, 44px+ touch targets) */}
       <nav
         data-bottom-nav=""
         aria-label="Mobile navigation"
@@ -2678,12 +2684,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           [
             { id: "mail", label: "Mail", icon: Mail },
             { id: "chat", label: "Chat", icon: MessageSquare },
-            { id: "contacts", label: "Contacts", icon: Users },
+            { id: "calendar", label: "Calendar", icon: Calendar },
             { id: "meetings", label: "Calls", icon: Video },
-            { id: "apps", label: "Apps", icon: Grid },
           ] as const
         ).map((item) => {
-          const active = section === item.id;
+          const active = !mobileMoreOpen && section === item.id;
           const Icon = item.icon;
           const targetRoute: Partial<ParsedWorkspaceRoute> =
             item.id === "mail"
@@ -2701,11 +2706,12 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               onClick={(e) => {
                 if (isModifiedLinkClick(e)) return;
                 e.preventDefault();
+                setMobileMoreOpen(false);
                 navigateWorkspace(targetRoute);
               }}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "flex min-h-[3.75rem] cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-medium no-underline transition-colors duration-150",
+                "flex min-h-[3.75rem] cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
                 active ? "text-primary" : "text-muted-foreground",
               )}
             >
@@ -2714,7 +2720,176 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             </a>
           );
         })}
+        <button
+          type="button"
+          onClick={() => setMobileMoreOpen((v) => !v)}
+          aria-expanded={mobileMoreOpen}
+          aria-haspopup="dialog"
+          aria-controls="mobile-more-sheet"
+          className={cn(
+            "flex min-h-[3.75rem] cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+            mobileMoreOpen ||
+              section === "contacts" ||
+              section === "agents" ||
+              section === "apps" ||
+              section === "settings" ||
+              section === "admin"
+              ? "text-primary"
+              : "text-muted-foreground",
+          )}
+        >
+          <MoreHorizontal className="size-4" aria-hidden="true" />
+          <span>More</span>
+        </button>
       </nav>
+
+      {/* Mobile "More" Workspace Navigation Sheet (< 768px) */}
+      {mobileMoreOpen && (
+        <div
+          id="mobile-more-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label="More workspace sections"
+          className="fixed inset-0 z-50 flex flex-col justify-end md:hidden"
+        >
+          <button
+            type="button"
+            aria-label="Close more sections menu"
+            onClick={() => setMobileMoreOpen(false)}
+            className="fixed inset-0 bg-black/50"
+          />
+          <div className="relative z-10 flex max-h-[85dvh] flex-col overflow-hidden rounded-t-2xl border-t border-border bg-card pb-[calc(var(--safe-area-bottom)+0.75rem)] shadow-2xl">
+            <div className="mx-auto mt-2.5 mb-1 h-1 w-10 shrink-0 rounded-full bg-muted-foreground/30" />
+
+            {/* User Profile Header */}
+            <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-semibold text-primary-foreground">
+                  {getInitials(workspace?.user.displayName ?? "Chris Kapic")}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-sm font-semibold text-foreground">
+                      {workspace?.user.displayName ?? "Cockpit Tower"}
+                    </span>
+                    {workspace?.user.role ? (
+                      <Badge tone="primary">{workspace.user.role}</Badge>
+                    ) : null}
+                  </div>
+                  {workspace?.user.email ? (
+                    <p className="truncate text-xs text-muted-foreground">{workspace.user.email}</p>
+                  ) : null}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close more sections menu"
+                onClick={() => setMobileMoreOpen(false)}
+                className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Secondary Workspace Sections */}
+            <nav
+              aria-label="Additional workspace sections"
+              className="flex-1 space-y-1 overflow-y-auto px-3 py-2.5"
+            >
+              {(
+                [
+                  {
+                    id: "contacts",
+                    label: "Contacts & Address Books",
+                    icon: Users,
+                    route: { section: "contacts" } as Partial<ParsedWorkspaceRoute>,
+                  },
+                  {
+                    id: "agents",
+                    label: "Agent Identities",
+                    icon: Bot,
+                    route: { section: "agents" } as Partial<ParsedWorkspaceRoute>,
+                  },
+                  {
+                    id: "apps",
+                    label: "Apps & SSO",
+                    icon: Grid,
+                    route: { section: "apps" } as Partial<ParsedWorkspaceRoute>,
+                  },
+                  {
+                    id: "settings",
+                    label: "Settings",
+                    icon: Settings,
+                    route: { section: "settings", settingsTab } as Partial<ParsedWorkspaceRoute>,
+                  },
+                  {
+                    id: "admin",
+                    label: "Admin Console",
+                    icon: Shield,
+                    route: { section: "admin", adminTab } as Partial<ParsedWorkspaceRoute>,
+                  },
+                ] as const
+              ).map((item) => {
+                const active = section === item.id;
+                const Icon = item.icon;
+                return (
+                  <a
+                    key={item.id}
+                    href={buildWorkspacePath(item.route)}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) {
+                        setMobileMoreOpen(false);
+                        return;
+                      }
+                      e.preventDefault();
+                      setMobileMoreOpen(false);
+                      navigateWorkspace(item.route);
+                    }}
+                    aria-current={active ? "page" : undefined}
+                    className={cn(
+                      "flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                      active
+                        ? "bg-sidebar-accent text-primary"
+                        : "text-foreground hover:bg-muted/70",
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-3">
+                      <Icon
+                        className={cn(
+                          "size-4 shrink-0",
+                          active ? "text-primary" : "text-muted-foreground",
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    <ChevronRight
+                      className="size-4 shrink-0 text-muted-foreground/70"
+                      aria-hidden="true"
+                    />
+                  </a>
+                );
+              })}
+            </nav>
+
+            {/* Sign Out Footer */}
+            <div className="border-t border-border px-3 pt-2.5">
+              <button
+                type="button"
+                disabled={signingOut}
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  void handleSignOut();
+                }}
+                className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-border bg-background px-4 text-sm font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <LogOut className="size-4 shrink-0" aria-hidden="true" />
+                <span>{signingOut ? "Signing out…" : "Sign out"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Upgraded Dockable Floating TipTap Mail Composer */}
       {composeOpen && (
@@ -2722,7 +2897,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           role="dialog"
           aria-label="Compose email"
           className={cn(
-            "fixed end-4 bottom-20 z-40 flex max-h-[calc(100svh-6rem)] w-[min(36rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl md:bottom-4",
+            "fixed z-40 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl",
+            composeMinimized
+              ? "inset-x-2 bottom-[calc(4.25rem+var(--safe-area-bottom))] w-auto md:inset-auto md:end-4 md:bottom-4 md:w-[min(24rem,calc(100vw-2rem))]"
+              : "inset-x-2 top-14 bottom-2 max-h-none w-auto md:inset-auto md:end-4 md:bottom-4 md:max-h-[calc(100svh-6rem)] md:w-[min(36rem,calc(100vw-2rem))]",
           )}
         >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/60 px-3.5 py-2">
@@ -2763,7 +2941,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           {!composeMinimized && (
             <form
               onSubmit={handleSendMail}
-              className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3.5"
+              className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3.5 pb-[calc(1.25rem+var(--safe-area-bottom))] md:pb-3.5"
             >
               {/* Draft Revision Conflict Banner (HTTP 409) */}
               {composeDraftStatus === "conflict" && (
@@ -2825,7 +3003,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       setComposeFrom(e.target.value);
                       setComposeDirty(true);
                     }}
-                    className="min-h-10 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:min-h-10 md:text-xs"
                   >
                     {composeSendAsOptions.map((addr) => (
                       <option key={addr} value={addr}>
@@ -2852,7 +3030,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     }}
                     placeholder="To (e.g. elena@northstar-ops.io)"
                     aria-label="Recipients"
-                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground"
+                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:text-sm"
                   />
                   <button
                     type="button"
@@ -2878,7 +3056,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       }}
                       placeholder="Cc"
                       aria-label="Cc recipients"
-                      className="min-h-10 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground"
+                      className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-xs"
                     />
                     <input
                       type="text"
@@ -2892,7 +3070,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       }}
                       placeholder="Bcc"
                       aria-label="Bcc recipients"
-                      className="min-h-10 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground"
+                      className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-xs"
                     />
                   </div>
                 )}
@@ -2961,14 +3139,14 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   }}
                   placeholder="Subject"
                   aria-label="Subject"
-                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground"
+                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:text-sm"
                 />
                 {composeTemplates.length > 0 && (
                   <select
                     aria-label="Insert email template"
                     value={composeSelectedTemplateId}
                     onChange={(e) => handleInsertTemplate(e.target.value)}
-                    className="min-h-11 max-w-44 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+                    className="min-h-11 max-w-44 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:text-xs"
                   >
                     <option value="">Insert template…</option>
                     {composeTemplates.map((tpl) => (
@@ -2992,7 +3170,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     }}
                     placeholder="Write your message…"
                     aria-label="Message body"
-                    className="w-full rounded-lg border border-input bg-background p-3 text-sm text-foreground"
+                    className="w-full rounded-lg border border-input bg-background p-3 text-base text-foreground md:text-sm"
                   />
                 }
               >
@@ -3070,7 +3248,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       setComposeScheduledAt(e.target.value);
                       setComposeDirty(true);
                     }}
-                    className="min-h-9 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                    className="min-h-11 flex-1 rounded-md border border-input bg-background px-2 text-base text-foreground md:min-h-9 md:text-xs"
                   />
                   {composeScheduledAt && (
                     <button
@@ -3100,7 +3278,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   <Button
                     type="button"
                     variant="ghost"
-                    size="sm"
+                    size="touch"
                     disabled={composeSending}
                     onClick={() => fileInputRef.current?.click()}
                   >
@@ -3110,7 +3288,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   <Button
                     type="button"
                     variant={composeScheduleOpen ? "secondary" : "ghost"}
-                    size="sm"
+                    size="touch"
                     disabled={composeSending}
                     onClick={() => setComposeScheduleOpen((v) => !v)}
                   >

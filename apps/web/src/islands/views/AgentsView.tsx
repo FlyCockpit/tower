@@ -483,7 +483,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
   }
 
   return (
-    <div className="min-w-0 space-y-5">
+    <div className="min-w-0 space-y-5 pb-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-foreground">Agent Identities</h2>
@@ -668,18 +668,19 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
         </div>
 
         {/* Live Full MCP Endpoint URL */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5">
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0 flex-1">
             <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
               Live Streamable-HTTP MCP Endpoint
             </p>
-            <p className="truncate font-mono text-xs font-medium text-foreground">
+            <p className="break-all font-mono text-xs font-medium text-foreground sm:truncate">
               {mcpEndpointUrl}
             </p>
           </div>
           <Button
             variant="outline"
             size="touch"
+            className="w-full shrink-0 sm:w-auto"
             onClick={() =>
               void copyText(mcpEndpointUrl, () => {
                 setCopiedMcpUrl(true);

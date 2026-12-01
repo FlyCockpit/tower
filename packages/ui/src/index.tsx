@@ -5,7 +5,9 @@ import {
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
+  useEffect,
   useId,
+  useRef,
 } from "react";
 import { cn } from "./lib/utils.ts";
 
@@ -75,7 +77,7 @@ export function Input({
       aria-invalid={error ? true : undefined}
       aria-describedby={describedBy}
       className={cn(
-        "min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
+        "min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
         error && "border-destructive focus-visible:outline-destructive",
         className,
       )}
@@ -137,7 +139,7 @@ export function Textarea({
       aria-invalid={error ? true : undefined}
       aria-describedby={describedBy}
       className={cn(
-        "min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2.5 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
+        "min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2.5 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
         error && "border-destructive focus-visible:outline-destructive",
         className,
       )}
@@ -200,7 +202,7 @@ export function Select({
       aria-invalid={error ? true : undefined}
       aria-describedby={describedBy}
       className={cn(
-        "min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
+        "min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
         error && "border-destructive focus-visible:outline-destructive",
         className,
       )}
@@ -242,12 +244,32 @@ export interface TabsProps extends HTMLAttributes<HTMLDivElement> {
 }
 
 export function Tabs({ label, className, children, ...props }: TabsProps) {
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const parent = listRef.current;
+    if (!parent || parent.scrollWidth <= parent.clientWidth) return;
+    const active = parent.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    if (!active) return;
+    const elLeft = active.offsetLeft;
+    const elRight = elLeft + active.offsetWidth;
+    const viewLeft = parent.scrollLeft;
+    const viewRight = viewLeft + parent.clientWidth;
+    if (elLeft < viewLeft || elRight > viewRight) {
+      parent.scrollLeft = Math.max(
+        0,
+        elLeft - Math.floor((parent.clientWidth - active.offsetWidth) / 2),
+      );
+    }
+  });
+
   return (
     <div
+      ref={listRef}
       role="tablist"
       aria-label={label}
       className={cn(
-        "inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-border bg-muted/60 p-1",
+        "relative inline-flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border border-border bg-muted/60 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         className,
       )}
       {...props}
@@ -268,7 +290,7 @@ export function TabButton({ active, className, type = "button", ...props }: TabB
       role="tab"
       aria-selected={active}
       className={cn(
-        "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50",
+        "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50",
         active
           ? "bg-card text-foreground shadow-xs ring-1 ring-border"
           : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
@@ -340,7 +362,9 @@ export function SectionHeader({
         </div>
         {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}
       </div>
-      {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
+      {actions ? (
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div>
+      ) : null}
     </div>
   );
 }

@@ -3967,8 +3967,8 @@ export function CalendarMeetingsView({
 
           {/* MONTH VIEW */}
           {calendarView === "month" && (
-            <Card className="overflow-x-auto p-3">
-              <div className="min-w-[640px]">
+            <Card className="overflow-x-auto p-2 sm:p-3">
+              <div className="sm:min-w-[640px]">
                 <div className="grid grid-cols-7 gap-1 pb-2 text-center text-xs font-semibold text-muted-foreground">
                   {DAY_NAMES.map((day) => (
                     <div key={day} className="py-1">
@@ -3985,7 +3985,7 @@ export function CalendarMeetingsView({
                       <div
                         key={day.toISOString()}
                         className={cn(
-                          "flex min-h-24 flex-col rounded-lg border p-1.5",
+                          "flex min-h-[3.25rem] flex-col rounded-lg border p-1 sm:min-h-[5.5rem] sm:p-1.5",
                           isToday
                             ? "border-primary/50 bg-accent/35"
                             : inCurrentMonth
@@ -3993,15 +3993,16 @@ export function CalendarMeetingsView({
                               : "border-border/40 bg-muted/25 text-muted-foreground",
                         )}
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-center sm:justify-between">
                           <button
                             type="button"
+                            title={`View ${day.toDateString()}`}
                             onClick={() => {
                               setAnchorDate(day);
                               setCalendarView("day");
                             }}
                             className={cn(
-                              "inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-xs font-semibold",
+                              "inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-full text-xs font-semibold sm:size-7 sm:min-h-0 sm:min-w-0",
                               isToday ? "bg-primary text-primary-foreground" : "hover:bg-muted",
                             )}
                           >
@@ -4011,12 +4012,29 @@ export function CalendarMeetingsView({
                             type="button"
                             aria-label={`Schedule event on ${day.toDateString()}`}
                             onClick={() => openCreateEventModal(day)}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                            className="hidden size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex"
                           >
                             <Plus className="size-3" aria-hidden="true" />
                           </button>
                         </div>
-                        <div className="mt-1 space-y-1">
+                        {dayEvents.length > 0 && (
+                          <div className="mt-0.5 flex items-center justify-center gap-0.5 sm:hidden">
+                            {dayEvents.slice(0, 3).map((evt) => {
+                              const cal = evt.calendarId
+                                ? calendarNameById.get(evt.calendarId)
+                                : undefined;
+                              return (
+                                <span
+                                  key={evt.id}
+                                  className="size-1.5 rounded-full"
+                                  style={{ backgroundColor: cal?.color ?? "#4f46e5" }}
+                                  aria-hidden="true"
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+                        <div className="mt-1 hidden space-y-1 sm:block">
                           {dayEvents.slice(0, 3).map((evt) => {
                             const cal = evt.calendarId
                               ? calendarNameById.get(evt.calendarId)
@@ -4595,7 +4613,8 @@ export function CalendarMeetingsView({
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <span className="flex items-center gap-1">
                         <Users className="size-3.5" aria-hidden="true" />
-                        {room.participants.length} participants
+                        {room.participants.length}{" "}
+                        {room.participants.length === 1 ? "participant" : "participants"}
                       </span>
                       <span>·</span>
                       <span>{room.allowGuests ? "Guest link allowed" : "Org only"}</span>

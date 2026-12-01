@@ -1351,13 +1351,13 @@ export function ChatView({
   const activeThreadReplies = activeThreadRoot ? getThreadReplies(activeThreadRoot.id) : [];
 
   return (
-    <div className="grid h-full min-h-0 min-w-0 flex-1 grid-cols-1 overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-[240px_1fr]">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card lg:grid lg:grid-cols-[240px_1fr]">
       {/* Channel & DM Sidebar */}
       <aside
         aria-label="Channels and direct messages"
-        className="flex min-h-0 min-w-0 flex-col border-b border-border bg-sidebar/60 p-3 lg:border-e lg:border-b-0"
+        className="flex shrink-0 min-w-0 flex-row items-center gap-1.5 border-b border-border bg-sidebar/60 p-2.5 lg:min-h-0 lg:flex-col lg:items-stretch lg:gap-0 lg:border-e lg:border-b-0 lg:p-3"
       >
-        <div className="flex items-center justify-between gap-2 px-1 pb-1.5">
+        <div className="hidden items-center justify-between gap-2 px-1 pb-1.5 lg:flex">
           <p className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
             Channels
           </p>
@@ -1375,7 +1375,7 @@ export function ChatView({
           </Button>
         </div>
 
-        <div className="flex gap-1 overflow-x-auto lg:flex-col">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] lg:flex-none lg:flex-col lg:items-stretch lg:gap-1 lg:overflow-x-visible [&::-webkit-scrollbar]:hidden">
           {mergedChannels
             .filter((c) => c.kind !== "dm")
             .map((ch) => {
@@ -1396,13 +1396,13 @@ export function ChatView({
                     handleSelectChannel(ch.id, channelSlug);
                   }}
                   className={cn(
-                    "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium no-underline transition-colors duration-150",
+                    "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-colors duration-150 lg:border-transparent",
                     isActive
-                      ? "bg-sidebar-accent text-primary"
-                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      ? "border-primary/30 bg-sidebar-accent text-primary lg:border-transparent"
+                      : "border-border/70 bg-card/80 text-muted-foreground hover:bg-muted hover:text-foreground lg:bg-transparent",
                   )}
                 >
-                  <span className="flex items-center gap-2 truncate">
+                  <span className="flex items-center gap-1.5 truncate lg:gap-2">
                     {ch.kind === "private" ? (
                       <Lock className="size-3.5 shrink-0" aria-hidden="true" />
                     ) : (
@@ -1420,6 +1420,20 @@ export function ChatView({
               );
             })}
         </div>
+
+        <Button
+          variant="outline"
+          size="icon-touch"
+          className="shrink-0 lg:hidden"
+          aria-label="Create channel"
+          title="Create channel"
+          onClick={() => {
+            setCreateChannelError(null);
+            setCreateChannelOpen(true);
+          }}
+        >
+          <Plus className="size-4" aria-hidden="true" />
+        </Button>
 
         <p className="mt-4 hidden px-2 pb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground lg:block">
           Agent DMs
@@ -1464,7 +1478,7 @@ export function ChatView({
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
             {/* Room Header */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <div className="flex flex-col gap-2 border-b border-border px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="truncate text-base font-semibold text-foreground">
@@ -1510,12 +1524,12 @@ export function ChatView({
                   </p>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] sm:w-auto sm:flex-wrap sm:gap-2 sm:overflow-visible [&::-webkit-scrollbar]:hidden">
                 {activeChannel.kind !== "dm" && (
                   <Button
                     variant={membersOpen ? "secondary" : "outline"}
                     size="sm"
-                    className="min-h-11"
+                    className="min-h-11 shrink-0 whitespace-nowrap"
                     onClick={() => {
                       setMembersOpen((open) => {
                         const next = !open;
@@ -1532,7 +1546,7 @@ export function ChatView({
                   <Button
                     variant="outline"
                     size="sm"
-                    className="min-h-11"
+                    className="min-h-11 shrink-0 whitespace-nowrap"
                     aria-label="Channel settings"
                     onClick={() => openChannelSettingsModal(activeChannel)}
                   >
@@ -1543,7 +1557,7 @@ export function ChatView({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="min-h-11"
+                  className="min-h-11 shrink-0 whitespace-nowrap"
                   onClick={() => setInviteOpen(true)}
                 >
                   <UserPlus className="size-3.5" aria-hidden="true" />
@@ -1553,7 +1567,7 @@ export function ChatView({
                   <Button
                     variant="primary"
                     size="sm"
-                    className="min-h-11"
+                    className="min-h-11 shrink-0 whitespace-nowrap"
                     onClick={() => {
                       if (activeChannel.activeHuddleId) {
                         onJoinMeeting(activeChannel.activeHuddleId);
@@ -1567,7 +1581,7 @@ export function ChatView({
                   <Button
                     variant="secondary"
                     size="sm"
-                    className="min-h-11"
+                    className="min-h-11 shrink-0 whitespace-nowrap"
                     onClick={() => void onStartHuddle(activeChannel)}
                   >
                     <Headphones className="size-3.5" aria-hidden="true" />
@@ -1578,18 +1592,20 @@ export function ChatView({
             </div>
 
             {/* Explicit Agent Presence Disclosure Bar */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-border bg-muted/40 px-4 py-2 text-xs">
-              <span className="flex items-center gap-1 font-medium text-muted-foreground">
+            <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-muted/40 px-3 py-1.5 text-xs [scrollbar-width:none] sm:flex-wrap sm:px-4 [&::-webkit-scrollbar]:hidden">
+              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-muted-foreground">
                 <Bot className="size-3.5 text-primary" aria-hidden="true" />
                 Agents in room:
               </span>
               {activeChannel.agents.length === 0 ? (
-                <span className="text-muted-foreground">None (default-deny — humans only)</span>
+                <span className="shrink-0 whitespace-nowrap text-muted-foreground">
+                  None (default-deny — humans only)
+                </span>
               ) : (
                 activeChannel.agents.map((ag) => (
                   <span
                     key={ag.agentId}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-primary/25 bg-accent px-2 py-0.5 text-xs font-medium text-foreground"
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-primary/25 bg-accent px-2 py-0.5 text-xs font-medium text-foreground"
                   >
                     <span>@{ag.handle}</span>
                     <span className="text-[10px] text-muted-foreground">
@@ -1879,7 +1895,7 @@ export function ChatView({
             </div>
 
             {/* Composer */}
-            <form onSubmit={handleSubmit} className="border-t border-border p-3">
+            <form onSubmit={handleSubmit} className="shrink-0 border-t border-border p-2.5 sm:p-3">
               {activeChannel.archived ? (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
                   <span className="flex items-center gap-2">

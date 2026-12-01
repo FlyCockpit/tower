@@ -183,6 +183,22 @@
   }
 }
 
+/* iOS Safari / standalone PWA auto-zoom prevention:
+   Any form field or contenteditable below 16px triggers automatic viewport zoom
+   on focus in Safari on iOS. Keep unlayered so it overrides utility classes
+   like text-sm/text-xs cleanly on mobile viewports (< 768px) without blocking
+   accessibility pinch-to-zoom. */
+@media (width < 48rem) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not(
+    [type="hidden"]
+  ),
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: max(1rem, 16px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

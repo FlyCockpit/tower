@@ -57,7 +57,7 @@ import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-rou
 export type SettingsTab = "security" | "connections" | "mail";
 
 const SETTINGS_TAB_LINK_BASE_CLASS =
-  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 const SETTINGS_TAB_LINK_ACTIVE_CLASS = "bg-card text-foreground shadow-xs ring-1 ring-border";
 const SETTINGS_TAB_LINK_INACTIVE_CLASS =
   "text-muted-foreground hover:bg-background/60 hover:text-foreground";
@@ -3779,7 +3779,7 @@ export function SettingsConnectionsView({
                 {revealedToken.value}
               </code>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="touch"
@@ -3808,9 +3808,9 @@ export function SettingsConnectionsView({
           {/* Passkeys */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Fingerprint className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Fingerprint className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">
                     Passkeys (WebAuthn / FIDO2)
                   </h3>
@@ -3870,9 +3870,9 @@ export function SettingsConnectionsView({
           {/* Authenticator App (TOTP) & Recovery Codes */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Smartphone className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Smartphone className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">
                     Authenticator App (TOTP) &amp; Recovery Codes
                   </h3>
@@ -3964,9 +3964,9 @@ export function SettingsConnectionsView({
           {/* Email OTP Recovery Email */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <MailCheck className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <MailCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">
                     Email OTP 2FA (Recovery Address)
                   </h3>
@@ -4108,9 +4108,9 @@ export function SettingsConnectionsView({
           {/* Active Sessions */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <MonitorSmartphone className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <MonitorSmartphone className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">Active Sessions</h3>
                   <Badge tone="neutral">{sessions.length} devices</Badge>
                 </div>
@@ -4233,9 +4233,9 @@ export function SettingsConnectionsView({
           {/* Agent API Keys */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <KeyRound className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <KeyRound className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">Agent API Keys</h3>
                   <Badge tone="neutral">{apiKeys.length} / 25</Badge>
                 </div>
@@ -4346,8 +4346,8 @@ export function SettingsConnectionsView({
           {/* OAuth 2.1 App Consents */}
           <Card className="p-5">
             <div>
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-foreground">OAuth 2.1 App Consents</h3>
                 <Badge tone="neutral">{oauthConsents.length} connected</Badge>
               </div>
@@ -4431,8 +4431,11 @@ export function SettingsConnectionsView({
           {/* Device Passwords & Native Sync Protocols */}
           <Card className="p-5">
             <div>
-              <div className="flex items-center gap-2">
-                <Server className="size-4 text-primary" aria-hidden="true" />
+              <div className="flex items-start gap-2 sm:items-center">
+                <Server
+                  className="mt-0.5 size-4 shrink-0 text-primary sm:mt-0"
+                  aria-hidden="true"
+                />
                 <h3 className="text-sm font-semibold text-foreground">
                   Device Passwords &amp; Sync Clients (JMAP / CalDAV / CardDAV)
                 </h3>
@@ -4596,7 +4599,7 @@ export function SettingsConnectionsView({
                                 e.target.value as "" | "read" | "write",
                               )
                             }
-                            className="min-h-11 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            className="min-h-11 shrink-0 rounded-md border border-input bg-background px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-xs"
                           >
                             <option value="">None</option>
                             <option value="read">Read</option>
@@ -4833,17 +4836,17 @@ export function SettingsConnectionsView({
                     <div className="rounded-lg border border-border bg-card p-3 text-xs">
                       <p className="font-semibold text-foreground">Inbound IMAP4rev1</p>
                       <dl className="mt-2 space-y-1 text-muted-foreground">
-                        <div className="flex justify-between gap-2">
-                          <dt>Host:</dt>
-                          <dd className="font-mono text-foreground">{imapGatewayHost}</dd>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Host:</dt>
+                          <dd className="break-all font-mono text-foreground">{imapGatewayHost}</dd>
                         </div>
-                        <div className="flex justify-between gap-2">
-                          <dt>Ports:</dt>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Ports:</dt>
                           <dd className="font-mono text-foreground">993 (TLS) / 143 (STARTTLS)</dd>
                         </div>
-                        <div className="flex justify-between gap-2">
-                          <dt>Username:</dt>
-                          <dd className="font-mono text-foreground">{user.email}</dd>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Username:</dt>
+                          <dd className="break-all font-mono text-foreground">{user.email}</dd>
                         </div>
                       </dl>
                     </div>
@@ -4852,17 +4855,17 @@ export function SettingsConnectionsView({
                     <div className="rounded-lg border border-border bg-card p-3 text-xs">
                       <p className="font-semibold text-foreground">Outbound SMTP Submission</p>
                       <dl className="mt-2 space-y-1 text-muted-foreground">
-                        <div className="flex justify-between gap-2">
-                          <dt>Host:</dt>
-                          <dd className="font-mono text-foreground">{smtpGatewayHost}</dd>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Host:</dt>
+                          <dd className="break-all font-mono text-foreground">{smtpGatewayHost}</dd>
                         </div>
-                        <div className="flex justify-between gap-2">
-                          <dt>Ports:</dt>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Ports:</dt>
                           <dd className="font-mono text-foreground">465 (TLS) / 587 (STARTTLS)</dd>
                         </div>
-                        <div className="flex justify-between gap-2">
-                          <dt>Username:</dt>
-                          <dd className="font-mono text-foreground">{user.email}</dd>
+                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                          <dt className="shrink-0">Username:</dt>
+                          <dd className="break-all font-mono text-foreground">{user.email}</dd>
                         </div>
                       </dl>
                     </div>
@@ -4970,9 +4973,9 @@ export function SettingsConnectionsView({
             {/* Org Directory Opt-In */}
             <Card className="p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Users className="size-4 text-primary" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
                     <h3 className="text-sm font-semibold text-foreground">
                       Org Directory Visibility
                     </h3>
@@ -5094,9 +5097,9 @@ export function SettingsConnectionsView({
             {/* External Forwarding Card */}
             <Card className="p-5">
               <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Forward className="size-4 text-primary" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Forward className="size-4 shrink-0 text-primary" aria-hidden="true" />
                     <h3 className="text-sm font-semibold text-foreground">External Forwarding</h3>
                     {forwarding ? (
                       <Badge
@@ -5212,8 +5215,8 @@ export function SettingsConnectionsView({
 
             {/* Mailbox Avatar Upload Card */}
             <Card className="p-5">
-              <div className="flex items-center gap-2">
-                <ImagePlus className="size-4 text-primary" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2">
+                <ImagePlus className="size-4 shrink-0 text-primary" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-foreground">Mailbox Avatar</h3>
                 <Badge tone="neutral">PNG / JPEG / WebP · ≤ 512 KB</Badge>
               </div>
@@ -5361,9 +5364,9 @@ export function SettingsConnectionsView({
           {/* Email Templates CRUD */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <FileText className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">Email Templates</h3>
                   <Badge tone="neutral">{templates.length}</Badge>
                 </div>
@@ -5397,7 +5400,7 @@ export function SettingsConnectionsView({
                       </p>
                       <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{tpl.body}</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         variant="outline"
                         size="touch"
@@ -5424,8 +5427,8 @@ export function SettingsConnectionsView({
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
             {/* Custom Folders */}
             <Card className="p-5">
-              <div className="flex items-center gap-2">
-                <Folder className="size-4 text-primary" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2">
+                <Folder className="size-4 shrink-0 text-primary" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-foreground">Custom Folders</h3>
                 <Badge tone="neutral">{customFolders.length}</Badge>
               </div>
@@ -5435,13 +5438,13 @@ export function SettingsConnectionsView({
               </p>
 
               <form onSubmit={handleAddFolder} className="mt-4 space-y-3">
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Input
                     aria-label="New folder name"
                     value={newFolderName}
                     onChange={(e) => setNewFolderName(e.target.value)}
                     placeholder="Folder name (e.g. Vendors)"
-                    containerClassName="flex-1"
+                    containerClassName="min-w-0 flex-1"
                   />
                   <Button type="submit" variant="primary" size="touch">
                     <Plus className="size-4" aria-hidden="true" />
@@ -5479,9 +5482,9 @@ export function SettingsConnectionsView({
                 {customFolders.map((folder, index) => (
                   <div
                     key={folder.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2"
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span
                         className="size-3 shrink-0 rounded-full"
                         style={{ backgroundColor: folder.color }}
@@ -5491,7 +5494,7 @@ export function SettingsConnectionsView({
                         {folder.name}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-1">
                       <Button
                         variant="ghost"
                         size="icon-touch"
@@ -5526,8 +5529,8 @@ export function SettingsConnectionsView({
 
             {/* Labels */}
             <Card className="p-5">
-              <div className="flex items-center gap-2">
-                <Tag className="size-4 text-primary" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag className="size-4 shrink-0 text-primary" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-foreground">Labels</h3>
                 <Badge tone="neutral">{labels.length} / 200</Badge>
               </div>
@@ -5537,13 +5540,13 @@ export function SettingsConnectionsView({
               </p>
 
               <form onSubmit={handleAddLabel} className="mt-4 space-y-3">
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Input
                     aria-label="New label name"
                     value={newLabelName}
                     onChange={(e) => setNewLabelName(e.target.value)}
                     placeholder="Label name (e.g. Priority)"
-                    containerClassName="flex-1"
+                    containerClassName="min-w-0 flex-1"
                   />
                   <Button type="submit" variant="primary" size="touch">
                     <Plus className="size-4" aria-hidden="true" />
@@ -5605,8 +5608,8 @@ export function SettingsConnectionsView({
 
           {/* Mail Rules Builder */}
           <Card className="p-5">
-            <div className="flex items-center gap-2">
-              <Filter className="size-4 text-primary" aria-hidden="true" />
+            <div className="flex flex-wrap items-center gap-2">
+              <Filter className="size-4 shrink-0 text-primary" aria-hidden="true" />
               <h3 className="text-sm font-semibold text-foreground">Mailbox Automation Rules</h3>
               <Badge tone="neutral">{mailRules.length} rules</Badge>
             </div>
@@ -5935,9 +5938,9 @@ export function SettingsConnectionsView({
           {/* Data Import & Export (.mbox / .eml) */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Upload className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Upload className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">
                     Data Import &amp; Export
                   </h3>
@@ -6077,9 +6080,9 @@ export function SettingsConnectionsView({
           {/* PWA Push Notifications */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <BellRing className="size-4 text-primary" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <BellRing className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">PWA Push Notifications</h3>
                   <Badge tone={livePushConfig.configured ? "success" : "warning"}>
                     {livePushConfig.configured ? "VAPID ready" : "VAPID unconfigured"}
@@ -6162,9 +6165,9 @@ export function SettingsConnectionsView({
                     key={dev.id}
                     className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-2.5"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium text-foreground">{dev.label}</p>
-                      <p className="font-mono text-xs text-muted-foreground">
+                      <p className="break-all font-mono text-xs text-muted-foreground">
                         {dev.endpointHost} · Subscribed {dev.subscribedAt}
                       </p>
                     </div>
@@ -6227,7 +6230,7 @@ export function SettingsConnectionsView({
             <option value="platform">Platform authenticator (Touch ID / Windows Hello)</option>
             <option value="roaming">Roaming security key (USB / NFC FIDO2)</option>
           </Select>
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <Button
               variant="outline"
               size="touch"
@@ -6273,7 +6276,7 @@ export function SettingsConnectionsView({
             placeholder="123456"
             className="text-center font-mono text-base tracking-widest"
           />
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
             <Button variant="outline" size="touch" onClick={() => setTotpModalOpen(false)}>
               Cancel
             </Button>
@@ -6342,7 +6345,7 @@ export function SettingsConnectionsView({
               ? "Use 6-digit authenticator code instead"
               : "Use a single-use recovery code instead"}
           </Button>
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
             <Button
               type="button"
               variant="outline"
@@ -6396,7 +6399,7 @@ export function SettingsConnectionsView({
             placeholder="123456"
             className="text-center font-mono text-base tracking-widest"
           />
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
             <Button
               type="button"
               variant="outline"
@@ -6537,7 +6540,7 @@ export function SettingsConnectionsView({
                         onChange={(e) =>
                           setNewKeyCollectionGrant(col.key, e.target.value as "" | "read" | "write")
                         }
-                        className="min-h-11 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                        className="min-h-11 shrink-0 rounded-md border border-input bg-background px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-xs"
                       >
                         <option value="">None</option>
                         <option value="read">Read</option>
@@ -6552,7 +6555,7 @@ export function SettingsConnectionsView({
 
           {/* Explicit finite scopes from @tower/contracts */}
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-foreground">
                 Explicit Finite Scopes ({newKeyScopes.length} / {TOWER_SCOPES.length} selected)
               </span>
@@ -6591,7 +6594,7 @@ export function SettingsConnectionsView({
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <Button variant="outline" size="touch" onClick={() => setApiKeyModalOpen(false)}>
               Cancel
             </Button>
@@ -6651,7 +6654,7 @@ export function SettingsConnectionsView({
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <Button
                 type="button"
                 variant="outline"
@@ -6748,7 +6751,7 @@ export function SettingsConnectionsView({
               </div>
             ) : null}
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <Button
                 variant="outline"
                 size="touch"
@@ -6800,7 +6803,7 @@ export function SettingsConnectionsView({
             onChange={(e) => setTemplateBody(e.target.value)}
             placeholder="Hi there, ..."
           />
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <Button variant="outline" size="touch" onClick={() => setTemplateModalOpen(false)}>
               Cancel
             </Button>
