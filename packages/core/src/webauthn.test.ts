@@ -214,5 +214,25 @@ describe("@tower/core WebAuthn / Passkeys helpers", () => {
       expectedRpId: rpId,
     });
     expect(wrongOrigin.valid).toBe(false);
+
+    // 64-byte raw P1363 signature whose first byte happens to be 0x30 must not
+    // fail DER parsing (must proceed to ECDSA verification)
+    const rawStartingWith0x30 = new Uint8Array(64);
+    rawStartingWith0x30[0] = 0x30;
+    rawStartingWith0x30[1] = 0xff;
+    const raw0x30Res = await verifyWebAuthnAssertion({
+      clientDataJSON: clientDataBytes,
+      authenticatorData: authDataBytes,
+      signature: rawStartingWith0x30,
+      publicKey: kp.publicJwk,
+      expectedChallenge: challenge,
+      expectedOrigin: origin,
+      expectedRpId: rpId,
+      expectedSignCount: 11,
+    });
+    expect(raw0x30Res.valid).toBe(false);
+    if (!raw0x30Res.valid) {
+      expect(raw0x30Res.error).toBe("Invalid WebAuthn ES256 assertion signature");
+    }
   });
 });

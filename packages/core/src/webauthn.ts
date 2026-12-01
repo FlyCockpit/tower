@@ -510,7 +510,22 @@ export async function verifyWebAuthnAssertion(
   let p1363Sig: Uint8Array<ArrayBuffer>;
   try {
     const rawSig = decodeWebAuthnBytes(input.signature);
-    p1363Sig = rawSig.byteLength === 64 && rawSig[0] !== 0x30 ? rawSig : derToP1363Es256(rawSig);
+    if (rawSig.byteLength === 64) {
+      // A raw 64-byte IEEE P1363 signature has a 1-in-256 chance of starting
+      // with 0x30 (ASN.1 SEQUENCE tag). Only decode as DER if it is structurally
+      // valid DER; otherwise keep it as raw 64-byte P1363.
+      if (rawSig[0] === 0x30) {
+        try {
+          p1363Sig = derToP1363Es256(rawSig);
+        } catch {
+          p1363Sig = rawSig;
+        }
+      } else {
+        p1363Sig = rawSig;
+      }
+    } else {
+      p1363Sig = derToP1363Es256(rawSig);
+    }
   } catch (err) {
     return {
       valid: false,
