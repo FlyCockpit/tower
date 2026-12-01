@@ -51,6 +51,15 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  type AdminTabId,
+  buildWorkspacePath,
+  isModifiedLinkClick,
+  type ParsedWorkspaceRoute,
+  parseWorkspaceRoute,
+  type SettingsTabId,
+  type WorkspaceSectionId,
+} from "../lib/workspace-routes.ts";
 import { type RealtimeEvent, useRealtimeSocket } from "./hooks/useRealtimeSocket.ts";
 import { type ComposePrefill, MailView, type PendingSendJob } from "./views/MailView.tsx";
 import type { MailboxOption } from "./views/SettingsConnectionsView.tsx";
@@ -88,6 +97,9 @@ const ADMIN_OVERVIEW_ROLES = new Set([
   "compliance_manager",
 ]);
 
+const MAIL_SETUP_BANNER_ROLES = new Set(["owner", "admin", "super_admin", "mail_admin"]);
+const TRANSPORT_READ_ROLES = new Set(["owner", "admin", "super_admin"]);
+
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -95,20 +107,48 @@ function canFetchAdminOverview(role: string | undefined): boolean {
   return typeof role === "string" && ADMIN_OVERVIEW_ROLES.has(role);
 }
 
+function canInspectMailSetup(role: string | undefined): boolean {
+  return typeof role === "string" && MAIL_SETUP_BANNER_ROLES.has(role);
+}
+
+function canFetchTransports(role: string | undefined): boolean {
+  return typeof role === "string" && TRANSPORT_READ_ROLES.has(role);
+}
+
+function isDnsStatePassing(state: unknown): boolean {
+  return state === "verified" || state === "pass";
+}
+
+function isPrimaryDomainDnsVerified(
+  domains: Array<{ hostname?: string; dnsAuditJson?: string }>,
+  primaryDomain: string,
+): boolean {
+  if (domains.length === 0) return false;
+  const target =
+    domains.find((d) => d.hostname?.toLowerCase() === primaryDomain.toLowerCase()) ?? domains[0];
+  const raw = target?.dnsAuditJson;
+  if (!raw || raw.trim() === "" || raw.trim() === "{}") return false;
+  try {
+    const parsed = JSON.parse(raw) as { mx?: unknown; spf?: unknown; dmarc?: unknown };
+    return (
+      isDnsStatePassing(parsed?.mx) &&
+      isDnsStatePassing(parsed?.spf) &&
+      isDnsStatePassing(parsed?.dmarc)
+    );
+  } catch {
+    return false;
+  }
+}
+
 type RealtimeRefreshDomain = "mail" | "chat" | "agents" | "calendar" | "meetings" | "workspace";
 
 type ToastTone = "success" | "error" | "info" | "warning";
 
-type SectionId =
-  | "mail"
-  | "chat"
-  | "contacts"
-  | "agents"
-  | "calendar"
-  | "meetings"
-  | "apps"
-  | "settings"
-  | "admin";
+type SectionId = WorkspaceSectionId;
+
+export interface TowerWorkspaceProps {
+  initialPathname?: string;
+}
 
 interface LiveMailbox {
   id: string;
@@ -266,8 +306,15 @@ function getActiveRecipientToken(raw: string): string {
   return (lastComma < 0 ? raw : raw.slice(lastComma + 1)).trim().toLowerCase();
 }
 
-export default function TowerWorkspace() {
-  const [section, setSection] = useState<SectionId>("mail");
+export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps = {}) {
+  const initialRoute = useMemo(
+    () =>
+      parseWorkspaceRoute(
+        initialPathname ?? (typeof window !== "undefined" ? window.location.pathname : "/"),
+      ),
+    [initialPathname],
+  );
+  const [section, setSection] = useState<SectionId>(initialRoute.section);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
@@ -284,7 +331,20 @@ export default function TowerWorkspace() {
     count: number;
     brokenAtSeq?: number;
   } | null>(null);
-  const [activeFolder, setActiveFolder] = useState("inbox");
+  const [activeFolder, setActiveFolder] = useState(initialRoute.mailFolder ?? "inbox");
+  const [activeChatChannel, setActiveChatChannel] = useState<string | undefined>(
+    initialRoute.chatChannel,
+  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(
+    initialRoute.settingsTab ?? "security",
+  );
+  const [adminTab, setAdminTab] = useState<AdminTabId>(initialRoute.adminTab ?? "overview");
+  const [mailSetupBanner, setMailSetupBanner] = useState<{
+    missingTransport: boolean;
+    unverifiedDns: boolean;
+    primaryDomain: string;
+  } | null>(null);
+  const [mailSetupBannerDismissed, setMailSetupBannerDismissed] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
   // Hydrated Mail Preferences (from GET /api/v1/mail/settings)
@@ -353,8 +413,16 @@ export default function TowerWorkspace() {
   const signatureAppliedForSessionRef = useRef(false);
   const activeMailboxIdRef = useRef(activeMailboxId);
   activeMailboxIdRef.current = activeMailboxId;
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
   const activeFolderRef = useRef(activeFolder);
   activeFolderRef.current = activeFolder;
+  const activeChatChannelRef = useRef(activeChatChannel);
+  activeChatChannelRef.current = activeChatChannel;
+  const settingsTabRef = useRef(settingsTab);
+  settingsTabRef.current = settingsTab;
+  const adminTabRef = useRef(adminTab);
+  adminTabRef.current = adminTab;
 
   const notify = useCallback((message: string, tone?: ToastTone, description?: string) => {
     const resolvedTone: ToastTone =
@@ -445,9 +513,7 @@ export default function TowerWorkspace() {
     if (wsRes.status === 401) {
       if (typeof window !== "undefined") {
         const currentPath = `${window.location.pathname}${window.location.search}`;
-        const nextParam =
-          currentPath && currentPath !== "/" ? encodeURIComponent(currentPath) : "/";
-        window.location.assign(`/login?next=${nextParam}`);
+        window.location.assign(`/login?next=${encodeURIComponent(currentPath || "/")}`);
       }
       return;
     }
@@ -594,15 +660,72 @@ export default function TowerWorkspace() {
     }
   }, [mailNextCursor, mailLoadingMore]);
 
-  const handleSelectFolder = useCallback(
-    (nextFolder: string) => {
-      setActiveFolder(nextFolder);
-      setMailNextCursor(null);
-      if (nextFolder !== "drafts") {
-        void refreshMailSlice(undefined, nextFolder);
+  const navigateWorkspace = useCallback(
+    (next: Partial<ParsedWorkspaceRoute>, options?: { replace?: boolean }) => {
+      const targetSection = next.section ?? sectionRef.current;
+      const nextFolder = next.mailFolder ?? activeFolderRef.current;
+      const nextChatChannel =
+        next.chatChannel !== undefined ? next.chatChannel : activeChatChannelRef.current;
+      const nextSettingsTab = next.settingsTab ?? settingsTabRef.current;
+      const nextAdminTab = next.adminTab ?? adminTabRef.current;
+
+      setSection(targetSection);
+
+      if (next.mailFolder !== undefined) {
+        const folderChanged = next.mailFolder !== activeFolderRef.current;
+        setActiveFolder(next.mailFolder);
+        if (folderChanged) {
+          setMailNextCursor(null);
+          if (next.mailFolder !== "drafts") {
+            void refreshMailSlice(undefined, next.mailFolder);
+          }
+        }
+      }
+      if (next.chatChannel !== undefined) {
+        setActiveChatChannel(next.chatChannel);
+      }
+      if (next.settingsTab !== undefined) {
+        setSettingsTab(next.settingsTab);
+      }
+      if (next.adminTab !== undefined) {
+        setAdminTab(next.adminTab);
+      }
+
+      const routeForUrl: Partial<ParsedWorkspaceRoute> =
+        targetSection === "mail"
+          ? { section: "mail", mailFolder: nextFolder }
+          : targetSection === "chat"
+            ? {
+                section: "chat",
+                ...(nextChatChannel ? { chatChannel: nextChatChannel } : {}),
+              }
+            : targetSection === "settings"
+              ? { section: "settings", settingsTab: nextSettingsTab }
+              : targetSection === "admin"
+                ? { section: "admin", adminTab: nextAdminTab }
+                : { section: targetSection };
+
+      const targetPath = buildWorkspacePath(routeForUrl);
+
+      if (typeof window !== "undefined") {
+        const currentPath = window.location.pathname.replace(/\/+$/, "") || "/";
+        if (currentPath !== targetPath || window.location.hash) {
+          if (options?.replace) {
+            window.history.replaceState(null, "", targetPath);
+          } else {
+            window.history.pushState(null, "", targetPath);
+          }
+        }
       }
     },
     [refreshMailSlice],
+  );
+
+  const handleSelectFolder = useCallback(
+    (nextFolder: string) => {
+      navigateWorkspace({ section: "mail", mailFolder: nextFolder });
+    },
+    [navigateWorkspace],
   );
 
   const handleSelectMailbox = useCallback(
@@ -798,6 +921,49 @@ export default function TowerWorkspace() {
     void refreshWorkspace();
   }, [refreshWorkspace]);
 
+  // Synchronize URL changes (Browser Back/Forward popstate + legacy hash URLs on mount)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const applyLocationRoute = (replaceLegacyHash: boolean) => {
+      const parsed = parseWorkspaceRoute(window.location.pathname, window.location.hash);
+      setSection(parsed.section);
+      if (parsed.mailFolder) {
+        const folderChanged = parsed.mailFolder !== activeFolderRef.current;
+        setActiveFolder(parsed.mailFolder);
+        if (folderChanged) {
+          setMailNextCursor(null);
+          if (parsed.mailFolder !== "drafts") {
+            void refreshMailSlice(undefined, parsed.mailFolder);
+          }
+        }
+      }
+      setActiveChatChannel(parsed.chatChannel);
+      if (parsed.settingsTab) {
+        setSettingsTab(parsed.settingsTab);
+      }
+      if (parsed.adminTab) {
+        setAdminTab(parsed.adminTab);
+      }
+      if (replaceLegacyHash && window.location.hash && window.location.pathname === "/") {
+        const canonical = buildWorkspacePath(parsed);
+        if (canonical !== "/") {
+          window.history.replaceState(null, "", canonical);
+        }
+      }
+    };
+
+    if (window.location.hash) {
+      applyLocationRoute(true);
+    }
+
+    const handlePopState = () => {
+      applyLocationRoute(false);
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [refreshMailSlice]);
+
   // Silently detect existing browser push subscription on mount
   useEffect(() => {
     if (
@@ -821,6 +987,66 @@ export default function TowerWorkspace() {
 
   // Fetch /api/v1/admin/overview ONLY when viewing the Admin section as an owner/admin role.
   const currentUserRole = workspace?.user.role;
+  const workspacePrimaryDomain = workspace?.primaryDomain ?? "flycockpit.app";
+
+  const refreshMailSetupReadiness = useCallback(
+    async (role: string | undefined, primaryDomain: string, signal?: AbortSignal) => {
+      if (!canInspectMailSetup(role)) {
+        setMailSetupBanner(null);
+        return;
+      }
+      try {
+        const [transportsRes, domainsRes] = await Promise.all([
+          canFetchTransports(role)
+            ? fetch("/api/v1/ops/transports", { signal }).catch(() => null)
+            : Promise.resolve(null),
+          fetch("/api/v1/mail/domains", { signal }).catch(() => null),
+        ]);
+        if (signal?.aborted) return;
+
+        let missingTransport = false;
+        if (transportsRes?.ok) {
+          const data = (await transportsRes.json().catch(() => null)) as {
+            transports?: Array<{ id?: string; enabled?: boolean }>;
+          } | null;
+          if (Array.isArray(data?.transports)) {
+            const enabledCount = data.transports.filter((t) => t.enabled !== false).length;
+            missingTransport = enabledCount === 0;
+          }
+        }
+
+        let unverifiedDns = false;
+        if (domainsRes?.ok) {
+          const data = (await domainsRes.json().catch(() => null)) as {
+            domains?: Array<{ hostname?: string; dnsAuditJson?: string }>;
+          } | null;
+          if (Array.isArray(data?.domains)) {
+            unverifiedDns = !isPrimaryDomainDnsVerified(data.domains, primaryDomain);
+          }
+        }
+
+        if (missingTransport || unverifiedDns) {
+          setMailSetupBanner({ missingTransport, unverifiedDns, primaryDomain });
+        } else {
+          setMailSetupBanner(null);
+        }
+      } catch {
+        // Ignore transient offline errors
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!workspace || !canInspectMailSetup(currentUserRole)) {
+      setMailSetupBanner(null);
+      return;
+    }
+    const controller = new AbortController();
+    void refreshMailSetupReadiness(currentUserRole, workspacePrimaryDomain, controller.signal);
+    return () => controller.abort();
+  }, [workspace, currentUserRole, workspacePrimaryDomain, refreshMailSetupReadiness]);
+
   useEffect(() => {
     if (section !== "admin" || !canFetchAdminOverview(currentUserRole)) {
       return;
@@ -833,7 +1059,16 @@ export default function TowerWorkspace() {
     if (canFetchAdminOverview(currentUserRole)) {
       await refreshAdminOverview();
     }
-  }, [currentUserRole, refreshAdminOverview, refreshWorkspace]);
+    if (canInspectMailSetup(currentUserRole)) {
+      await refreshMailSetupReadiness(currentUserRole, workspacePrimaryDomain);
+    }
+  }, [
+    currentUserRole,
+    refreshAdminOverview,
+    refreshMailSetupReadiness,
+    refreshWorkspace,
+    workspacePrimaryDomain,
+  ]);
 
   const resolvedMailboxId = useMemo(
     () => activeMailboxId || liveMailboxes[0]?.id || "mb_primary",
@@ -1707,7 +1942,7 @@ export default function TowerWorkspace() {
       await refreshMeetingsSlice();
       setActiveCallId(data.meeting.id);
       setCallDocked(false);
-      setSection("meetings");
+      navigateWorkspace({ section: "meetings" });
       notify(`Started Cloudflare Realtime room: ${data.meeting.title}`);
     }
   }
@@ -1890,13 +2125,17 @@ export default function TowerWorkspace() {
               <Moon className="size-4" aria-hidden="true" />
             )}
           </Button>
-          <button
-            type="button"
-            onClick={() => setSection("settings")}
+          <a
+            href={buildWorkspacePath({ section: "settings", settingsTab })}
+            onClick={(e) => {
+              if (isModifiedLinkClick(e)) return;
+              e.preventDefault();
+              navigateWorkspace({ section: "settings", settingsTab });
+            }}
             aria-label="Open settings and account preferences"
             title="Open Settings & Connections"
             className={cn(
-              "hidden min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex",
+              "hidden min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex",
               section === "settings"
                 ? "border-primary/40 bg-accent text-foreground"
                 : "border-border bg-muted/40 text-foreground hover:bg-accent",
@@ -1908,7 +2147,7 @@ export default function TowerWorkspace() {
             <span className="max-w-28 truncate text-xs font-medium text-foreground">
               {workspace?.user.displayName ?? "Chris Kapic"}
             </span>
-          </button>
+          </a>
           <button
             type="button"
             disabled={signingOut}
@@ -2014,15 +2253,33 @@ export default function TowerWorkspace() {
                     .map((item) => {
                       const active = section === item.id;
                       const Icon = item.icon;
+                      const targetRoute: Partial<ParsedWorkspaceRoute> =
+                        item.id === "mail"
+                          ? { section: "mail", mailFolder: activeFolder }
+                          : item.id === "chat"
+                            ? {
+                                section: "chat",
+                                ...(activeChatChannel ? { chatChannel: activeChatChannel } : {}),
+                              }
+                            : item.id === "settings"
+                              ? { section: "settings", settingsTab }
+                              : item.id === "admin"
+                                ? { section: "admin", adminTab }
+                                : { section: item.id };
+                      const href = buildWorkspacePath(targetRoute);
                       return (
-                        <button
+                        <a
                           key={item.id}
-                          type="button"
-                          onClick={() => setSection(item.id)}
+                          href={href}
+                          onClick={(e) => {
+                            if (isModifiedLinkClick(e)) return;
+                            e.preventDefault();
+                            navigateWorkspace(targetRoute);
+                          }}
                           aria-current={active ? "page" : undefined}
                           title={item.label}
                           className={cn(
-                            "relative flex min-h-11 cursor-pointer items-center rounded-lg px-3 text-sm font-medium transition-colors duration-150",
+                            "relative flex min-h-11 cursor-pointer items-center rounded-lg px-3 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                             sidebarCollapsed ? "w-11 justify-center px-0" : "justify-start gap-2.5",
                             active
                               ? "bg-sidebar-accent text-primary"
@@ -2040,7 +2297,7 @@ export default function TowerWorkspace() {
                               ) : null}
                             </>
                           )}
-                        </button>
+                        </a>
                       );
                     })}
                 </div>
@@ -2065,7 +2322,7 @@ export default function TowerWorkspace() {
                       size="touch"
                       onClick={() => {
                         setCallDocked(false);
-                        setSection("meetings");
+                        navigateWorkspace({ section: "meetings" });
                       }}
                     >
                       Return to call
@@ -2113,12 +2370,55 @@ export default function TowerWorkspace() {
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      setSection("mail");
-                      handleSelectFolder("trashed");
+                      navigateWorkspace({ section: "mail", mailFolder: "trashed" });
                     }}
                   >
                     Open Trash
                   </Button>
+                </div>
+              )}
+
+              {/* Admin Mail Setup Readiness Banner */}
+              {workspace && mailSetupBanner && !mailSetupBannerDismissed && (
+                <div
+                  role="status"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-4 py-2.5 text-xs text-foreground"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                    <Info
+                      className="mt-0.5 size-4 shrink-0 text-state-info sm:mt-0"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 break-words leading-relaxed">
+                      <strong>Mail setup incomplete for {mailSetupBanner.primaryDomain}:</strong>{" "}
+                      {mailSetupBanner.missingTransport && mailSetupBanner.unverifiedDns
+                        ? "No outbound mail transport is configured and primary domain DNS (MX/SPF/DMARC) is not yet verified."
+                        : mailSetupBanner.missingTransport
+                          ? "No outbound mail transport is configured yet — outbound email and verification codes cannot be sent."
+                          : "Primary domain DNS records (MX/SPF/DMARC) are not yet verified."}
+                    </span>
+                  </div>
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                    <a
+                      href="/admin/domains"
+                      onClick={(e) => {
+                        if (isModifiedLinkClick(e)) return;
+                        e.preventDefault();
+                        navigateWorkspace({ section: "admin", adminTab: "domains" });
+                      }}
+                      className="inline-flex min-h-9 max-w-full items-center rounded-lg border border-primary/30 bg-card px-2.5 py-1 text-xs font-semibold text-primary no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport →
+                    </a>
+                    <button
+                      type="button"
+                      aria-label="Dismiss mail setup notice"
+                      onClick={() => setMailSetupBannerDismissed(true)}
+                      className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2191,6 +2491,10 @@ export default function TowerWorkspace() {
                         channels={workspace.chat.channels}
                         messagesByChannel={workspace.chat.messagesByChannel}
                         agents={workspace.agents}
+                        activeChannelSlug={activeChatChannel}
+                        onSelectChannelSlug={(slug) =>
+                          navigateWorkspace({ section: "chat", chatChannel: slug })
+                        }
                         onSendMessage={handleSendChat}
                         onInviteAgent={handleInviteAgent}
                         onRemoveAgent={handleRemoveAgent}
@@ -2198,7 +2502,7 @@ export default function TowerWorkspace() {
                         onJoinMeeting={(id) => {
                           setActiveCallId(id);
                           setCallDocked(false);
-                          setSection("meetings");
+                          navigateWorkspace({ section: "meetings" });
                         }}
                         onChannelMessagesLoaded={handleChannelMessagesLoaded}
                         onNotify={notify}
@@ -2224,7 +2528,7 @@ export default function TowerWorkspace() {
                       onJoinCall={(id) => {
                         setActiveCallId(id);
                         setCallDocked(false);
-                        setSection("meetings");
+                        navigateWorkspace({ section: "meetings" });
                       }}
                       onLeaveCall={() => {
                         setActiveCallId(null);
@@ -2241,12 +2545,21 @@ export default function TowerWorkspace() {
                       push={workspace.push}
                       imapGatewayHost={workspace.optionalGateways?.imapHost ?? null}
                       smtpGatewayHost={workspace.optionalGateways?.smtpHost ?? null}
+                      activeTab={settingsTab}
+                      onSelectTab={(tab) =>
+                        navigateWorkspace({ section: "settings", settingsTab: tab })
+                      }
+                      onNavigateToAdminDomains={() =>
+                        navigateWorkspace({ section: "admin", adminTab: "domains" })
+                      }
                       onEnablePush={handleEnablePush}
                       onNotify={notify}
                     />
                   ) : (
                     <AppsAdminView
                       mode={section === "apps" ? "apps" : "admin"}
+                      activeTab={adminTab}
+                      onSelectTab={(tab) => navigateWorkspace({ section: "admin", adminTab: tab })}
                       primaryDomain={workspace.primaryDomain}
                       currentUserId={workspace.user.id}
                       idpApps={workspace.idpApps}
@@ -2284,20 +2597,33 @@ export default function TowerWorkspace() {
         ).map((item) => {
           const active = section === item.id;
           const Icon = item.icon;
+          const targetRoute: Partial<ParsedWorkspaceRoute> =
+            item.id === "mail"
+              ? { section: "mail", mailFolder: activeFolder }
+              : item.id === "chat"
+                ? {
+                    section: "chat",
+                    ...(activeChatChannel ? { chatChannel: activeChatChannel } : {}),
+                  }
+                : { section: item.id };
           return (
-            <button
+            <a
               key={item.id}
-              type="button"
-              onClick={() => setSection(item.id)}
+              href={buildWorkspacePath(targetRoute)}
+              onClick={(e) => {
+                if (isModifiedLinkClick(e)) return;
+                e.preventDefault();
+                navigateWorkspace(targetRoute);
+              }}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "flex min-h-[3.75rem] cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors duration-150",
+                "flex min-h-[3.75rem] cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-medium no-underline transition-colors duration-150",
                 active ? "text-primary" : "text-muted-foreground",
               )}
             >
               <Icon className="size-4" aria-hidden="true" />
               <span>{item.label}</span>
-            </button>
+            </a>
           );
         })}
       </nav>
@@ -2751,19 +3077,37 @@ export default function TowerWorkspace() {
             <div className="divide-y divide-border p-2">
               {navItems.map((item) => {
                 const Icon = item.icon;
+                const targetRoute: Partial<ParsedWorkspaceRoute> =
+                  item.id === "mail"
+                    ? { section: "mail", mailFolder: activeFolder }
+                    : item.id === "chat"
+                      ? {
+                          section: "chat",
+                          ...(activeChatChannel ? { chatChannel: activeChatChannel } : {}),
+                        }
+                      : item.id === "settings"
+                        ? { section: "settings", settingsTab }
+                        : item.id === "admin"
+                          ? { section: "admin", adminTab }
+                          : { section: item.id };
                 return (
-                  <button
+                  <a
                     key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setSection(item.id);
+                    href={buildWorkspacePath(targetRoute)}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) {
+                        setCmdOpen(false);
+                        return;
+                      }
+                      e.preventDefault();
+                      navigateWorkspace(targetRoute);
                       setCmdOpen(false);
                     }}
-                    className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+                    className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
                   >
                     <Icon className="size-4 text-primary" aria-hidden="true" />
                     <span>Go to {item.label}</span>
-                  </button>
+                  </a>
                 );
               })}
               <button

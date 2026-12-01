@@ -521,4 +521,54 @@ describe("@tower/core Cloudflare DNS & Email Routing provisioner", () => {
     expect(partialResult.errors[0]).toContain("Record already exists");
     expect(partialResult.errors[1]).toContain("Simulated network reset");
   });
+
+  it("configures Cloudflare Email Routing catch-all rule to forward inbound mail to the Tower Worker", async () => {
+    let catchAllPayload: unknown = null;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+      if (method === "GET" && url.endsWith("/zones/zone_ca")) {
+        return jsonResponse({
+          success: true,
+          result: { id: "zone_ca", name: "flycockpit.app", account: { id: "acct_1" } },
+        });
+      }
+      if (method === "GET" && url.includes("/zones/zone_ca/dns_records")) {
+        return jsonResponse({ success: true, result: [] });
+      }
+      if (method === "POST" && url.endsWith("/zones/zone_ca/dns_records")) {
+        return jsonResponse({ success: true, result: { id: "rec_1", ...body } });
+      }
+      if (method === "POST" && url.endsWith("/zones/zone_ca/email/routing/enable")) {
+        return jsonResponse({ success: true, result: { enabled: true } });
+      }
+      if (method === "PUT" && url.endsWith("/zones/zone_ca/email/routing/rules/catch_all")) {
+        catchAllPayload = body;
+        return jsonResponse({ success: true, result: { enabled: true, ...body } });
+      }
+      throw new Error(`Unexpected call: ${method} ${url}`);
+    };
+
+    const result = await provisionCloudflareDomainDns({
+      domain: "flycockpit.app",
+      apiToken: "token",
+      accountId: "acct_1",
+      zoneId: "zone_ca",
+      enableInboundRouting: true,
+      catchAllWorkerName: "flycockpit-tower",
+      fetchImpl: mockFetch,
+    });
+
+    expect(result.status).toBe("provisioned");
+    expect(result.catchAllWorkerConfigured).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(catchAllPayload).toEqual({
+      actions: [{ type: "worker", value: ["flycockpit-tower"] }],
+      enabled: true,
+      matchers: [{ type: "all" }],
+      name: "Route inbound email to Cockpit Tower Worker",
+    });
+  });
 });

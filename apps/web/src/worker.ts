@@ -1895,6 +1895,34 @@ async function resolveTransportSpecFromDb(
   };
 }
 
+let cachedCloudflareEmailMessageCtor:
+  | (new (
+      from: string,
+      to: string,
+      raw: string,
+    ) => unknown)
+  | null
+  | undefined;
+
+async function getCloudflareEmailMessageCtor(): Promise<
+  (new (from: string, to: string, raw: string) => unknown) | null
+> {
+  if (cachedCloudflareEmailMessageCtor !== undefined) {
+    return cachedCloudflareEmailMessageCtor;
+  }
+  try {
+    const specifier = "cloudflare:email";
+    const mod = (await import(/* @vite-ignore */ specifier)) as {
+      EmailMessage?: new (from: string, to: string, raw: string) => unknown;
+    };
+    cachedCloudflareEmailMessageCtor =
+      typeof mod?.EmailMessage === "function" ? mod.EmailMessage : null;
+  } catch {
+    cachedCloudflareEmailMessageCtor = null;
+  }
+  return cachedCloudflareEmailMessageCtor;
+}
+
 async function dispatchOutboundMail(
   payload: OutboundSendPayload,
   transport: OutboundMailTransportSpec,
@@ -1918,9 +1946,16 @@ async function dispatchOutboundMail(
           errorMessage: "Cloudflare Edge Email binding is not configured",
         };
       }
+      const EmailMessageCtor = await getCloudflareEmailMessageCtor();
       const edgeConfig: CloudflareEdgeConfig = {
         mode: "binding",
         binding,
+        ...(EmailMessageCtor
+          ? {
+              buildRawEmailMessage: (from: string, to: string, rawMime: string) =>
+                new EmailMessageCtor(from, to, rawMime),
+            }
+          : { preferStructured: Boolean(payload.subject && (payload.text || payload.html)) }),
         ...(cfg?.maxMessageBytes !== undefined ? { maxMessageBytes: cfg.maxMessageBytes } : {}),
       };
       return sendViaCloudflareEdge(payload, edgeConfig);
@@ -2987,9 +3022,9 @@ async function handleOutboundMailJob(
 }
 
 async function resolveOtpSenderDomain(env: TowerRuntimeEnv): Promise<string> {
-  const configured = env.TOWER_PRIMARY_DOMAIN?.trim();
-  if (configured) {
-    return configured;
+  const configuredMailDomain = env.TOWER_MAIL_DOMAIN?.trim();
+  if (configuredMailDomain) {
+    return configuredMailDomain;
   }
   if (env.TOWER_DB) {
     try {
@@ -3000,8 +3035,12 @@ async function resolveOtpSenderDomain(env: TowerRuntimeEnv): Promise<string> {
         return domainRow.hostname.trim();
       }
     } catch {
-      // Fall back to default domain when lookup fails
+      // Fall back to configured primary domain when lookup fails
     }
+  }
+  const configuredPrimary = env.TOWER_PRIMARY_DOMAIN?.trim();
+  if (configuredPrimary) {
+    return configuredPrimary;
   }
   return "tower.local";
 }

@@ -35,6 +35,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 
 const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
@@ -162,10 +163,23 @@ function parseChatWsEnvelope(raw: unknown): Record<string, unknown> | null {
   return rec;
 }
 
+function findChannelByParam(
+  list: ChatChannelExtended[],
+  param: string | undefined,
+): ChatChannelExtended | undefined {
+  if (!param) return undefined;
+  const lower = param.toLowerCase();
+  return list.find(
+    (c) => c.slug.toLowerCase() === lower || c.id === param || c.name.toLowerCase() === lower,
+  );
+}
+
 interface ChatViewProps {
   channels: ChatChannelView[];
   messagesByChannel: Record<string, ChatMessageView[]>;
   agents: AgentIdentityView[];
+  activeChannelSlug?: string;
+  onSelectChannelSlug?: (slug: string) => void;
   onSendMessage: (channelId: string, body: string) => Promise<void>;
   onInviteAgent: (
     channelId: string,
@@ -185,6 +199,8 @@ export function ChatView({
   channels,
   messagesByChannel,
   agents,
+  activeChannelSlug,
+  onSelectChannelSlug,
   onSendMessage,
   onInviteAgent,
   onRemoveAgent,
@@ -213,12 +229,29 @@ export function ChatView({
     return [...byId.values()];
   }, [channels, localChannels, channelOverrides]);
 
-  const [activeChannelId, setActiveChannelId] = useState(channels[0]?.id ?? "ch_general");
+  const [activeChannelId, setActiveChannelId] = useState(() => {
+    const matched = findChannelByParam(channels, activeChannelSlug);
+    return matched?.id ?? channels[0]?.id ?? "ch_general";
+  });
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "");
   const [visibility, setVisibility] = useState<AgentVisibilityMode>("mention-only");
+
+  // Keep activeChannelId synchronized when route activeChannelSlug changes (deep link / popstate)
+  useEffect(() => {
+    if (!activeChannelSlug) return;
+    const matched = findChannelByParam(mergedChannels, activeChannelSlug);
+    if (matched && matched.id !== activeChannelId) {
+      setActiveChannelId(matched.id);
+      setActiveThreadRootId(null);
+      setMembersOpen(false);
+      setMembersError(null);
+      setPickerMessageId(null);
+      setShowPinnedOnly(false);
+    }
+  }, [activeChannelSlug, mergedChannels, activeChannelId]);
 
   // Keep selectedAgentId synchronized when agents list loads or changes
   useEffect(() => {
@@ -861,7 +894,7 @@ export function ChatView({
       if (data?.channel) {
         const created = data.channel;
         setLocalChannels((prev) => [...prev, created]);
-        handleSelectChannel(created.id);
+        handleSelectChannel(created.id, created.slug);
       }
       setCreateChannelOpen(false);
       setNewChannelName("");
@@ -1054,7 +1087,7 @@ export function ChatView({
     return Math.max(msg.replyCount, replies.length);
   }
 
-  function handleSelectChannel(channelId: string) {
+  function handleSelectChannel(channelId: string, explicitSlug?: string) {
     setActiveChannelId(channelId);
     setActiveThreadRootId(null);
     setMembersOpen(false);
@@ -1062,6 +1095,11 @@ export function ChatView({
     setPickerMessageId(null);
     setShowPinnedOnly(false);
     cancelEditMessage();
+    const matched = mergedChannels.find((c) => c.id === channelId);
+    const nextSlug = explicitSlug || matched?.slug || channelId;
+    if (nextSlug) {
+      onSelectChannelSlug?.(nextSlug);
+    }
   }
 
   async function handleAddChannelMember(e: SyntheticEvent) {
@@ -1295,34 +1333,47 @@ export function ChatView({
         <div className="flex gap-1 overflow-x-auto lg:flex-col">
           {mergedChannels
             .filter((c) => c.kind !== "dm")
-            .map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => handleSelectChannel(ch.id)}
-                className={cn(
-                  "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors duration-150",
-                  ch.id === activeChannel?.id
-                    ? "bg-sidebar-accent text-primary"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span className="flex items-center gap-2 truncate">
-                  {ch.kind === "private" ? (
-                    <Lock className="size-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <Hash className="size-3.5 shrink-0" aria-hidden="true" />
+            .map((ch) => {
+              const channelSlug = ch.slug || ch.id;
+              const channelHref = buildWorkspacePath({
+                section: "chat",
+                chatChannel: channelSlug,
+              });
+              const isActive = ch.id === activeChannel?.id;
+              return (
+                <a
+                  key={ch.id}
+                  href={channelHref}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={(e) => {
+                    if (isModifiedLinkClick(e)) return;
+                    e.preventDefault();
+                    handleSelectChannel(ch.id, channelSlug);
+                  }}
+                  className={cn(
+                    "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium no-underline transition-colors duration-150",
+                    isActive
+                      ? "bg-sidebar-accent text-primary"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
                   )}
-                  <span className="truncate">{ch.name}</span>
-                </span>
-                {ch.activeHuddleId && (
-                  <Headphones
-                    className="size-3.5 shrink-0 text-state-success"
-                    aria-label="Active huddle"
-                  />
-                )}
-              </button>
-            ))}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    {ch.kind === "private" ? (
+                      <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Hash className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{ch.name}</span>
+                  </span>
+                  {ch.activeHuddleId && (
+                    <Headphones
+                      className="size-3.5 shrink-0 text-state-success"
+                      aria-label="Active huddle"
+                    />
+                  )}
+                </a>
+              );
+            })}
         </div>
 
         <p className="mt-4 hidden px-2 pb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground lg:block">
@@ -1331,22 +1382,35 @@ export function ChatView({
         <div className="mt-1 hidden flex-col gap-1 lg:flex">
           {mergedChannels
             .filter((c) => c.kind === "dm")
-            .map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => handleSelectChannel(ch.id)}
-                className={cn(
-                  "flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors duration-150",
-                  ch.id === activeChannel?.id
-                    ? "bg-sidebar-accent text-primary"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <Bot className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <span className="truncate">{ch.name}</span>
-              </button>
-            ))}
+            .map((ch) => {
+              const channelSlug = ch.slug || ch.id;
+              const channelHref = buildWorkspacePath({
+                section: "chat",
+                chatChannel: channelSlug,
+              });
+              const isActive = ch.id === activeChannel?.id;
+              return (
+                <a
+                  key={ch.id}
+                  href={channelHref}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={(e) => {
+                    if (isModifiedLinkClick(e)) return;
+                    e.preventDefault();
+                    handleSelectChannel(ch.id, channelSlug);
+                  }}
+                  className={cn(
+                    "flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-sm font-medium no-underline transition-colors duration-150",
+                    isActive
+                      ? "bg-sidebar-accent text-primary"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <Bot className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  <span className="truncate">{ch.name}</span>
+                </a>
+              );
+            })}
         </div>
       </aside>
 

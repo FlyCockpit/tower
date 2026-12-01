@@ -161,7 +161,9 @@ function evaluateMxRecord(
   expectedMxHost?: string,
 ): DnsRecordStatusView {
   const normalizedExpectedHost = expectedMxHost ? normalizeHostname(expectedMxHost) : undefined;
-  const expectedValue = normalizedExpectedHost ? `10 ${normalizedExpectedHost}` : `10 mx.${domain}`;
+  const expectedValue = normalizedExpectedHost
+    ? `10 ${normalizedExpectedHost}`
+    : "Cloudflare Email Routing MX (*.mx.cloudflare.net)";
 
   if (!outcome.ok) {
     return {

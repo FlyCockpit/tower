@@ -16,13 +16,17 @@
  * `CF_D1_DATABASE_ID=<uuid>`, and with `--write-wrangler` updates `apps/web/wrangler.jsonc`.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const WRANGLER_CONFIG_PATH = fileURLToPath(new URL("../apps/web/wrangler.jsonc", import.meta.url));
 const DRY_RUN = process.argv.includes("--dry-run");
 const WRITE_WRANGLER = process.argv.includes("--write-wrangler");
+const MAIL_ONLY = process.argv.includes("--mail-only");
 const PLACEHOLDER_D1_UUID = "00000000-0000-0000-0000-000000000000";
+const CF_API_BASE = "https://api.cloudflare.com/client/v4";
+const CF_SPF_INCLUDE = "include:_spf.mx.cloudflare.net";
 
 const ALREADY_EXISTS_PATTERNS = {
   d1: /\balready exists\b|\bcode[:\s"]*7502\b|\[code:\s*7502\]/i,
@@ -30,24 +34,30 @@ const ALREADY_EXISTS_PATTERNS = {
   queues: /\balready exists\b|\bcode[:\s"]*11009\b|\[code:\s*11009\]/i,
 };
 
-function parseCliPrefix(argv) {
+function parseCliFlag(argv, name) {
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--prefix") {
+    if (arg === name) {
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
-        throw new Error("Missing value after --prefix");
+        throw new Error(`Missing value after ${name}`);
       }
       return next.trim();
     }
-    if (arg.startsWith("--prefix=")) {
-      const val = arg.slice("--prefix=".length).trim();
+    if (arg.startsWith(`${name}=`)) {
+      const val = arg.slice(name.length + 1).trim();
       if (!val) {
-        throw new Error("Empty value for --prefix=");
+        throw new Error(`Empty value for ${name}=`);
       }
       return val;
     }
   }
+  return null;
+}
+
+function parseCliPrefix(argv) {
+  const cli = parseCliFlag(argv, "--prefix");
+  if (cli) return cli;
   const envPrefix = process.env.TOWER_RESOURCE_PREFIX?.trim();
   return envPrefix && envPrefix.length > 0 ? envPrefix : null;
 }
@@ -171,6 +181,10 @@ function loadResourcesFromWranglerConfig() {
 
   return {
     source: WRANGLER_CONFIG_PATH,
+    workerName:
+      typeof config.name === "string" && config.name.trim()
+        ? config.name.trim()
+        : "flycockpit-tower",
     d1: Array.from(new Set(d1Names)),
     r2: Array.from(new Set(r2Names)),
     queueBindings,
@@ -201,6 +215,7 @@ function buildPrefixedResources(prefix) {
   ];
   return {
     source: `prefix:${prefix}`,
+    workerName: `${prefix}-tower`,
     d1: [`${prefix}-db`],
     r2: [`${prefix}-mail`, `${prefix}-archive`, `${prefix}-backups`],
     queueBindings,
@@ -347,52 +362,288 @@ function updateWranglerD1DatabaseId(wranglerPath, dbName, uuid) {
   }
 }
 
+async function cfApi(token, method, path, body) {
+  const res = await fetch(`${CF_API_BASE}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data?.success) {
+    const errText = Array.isArray(data?.errors)
+      ? data.errors.map((e) => e.message || String(e.code || "error")).join("; ")
+      : `HTTP ${res.status}`;
+    throw new Error(`Cloudflare API ${method} ${path} failed: ${errText}`);
+  }
+  return data;
+}
+
+function isCloudflareMxContent(content) {
+  const host = String(content || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  return host === "mx.cloudflare.net" || host.endsWith(".mx.cloudflare.net");
+}
+
+function unquoteTxt(raw) {
+  const trimmed = String(raw || "").trim();
+  return trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2
+    ? trimmed.slice(1, -1)
+    : trimmed;
+}
+
+function computeMxConflictHash(records) {
+  const canonical = records
+    .map(
+      (r) => `${r.id ?? ""}|${r.name.toLowerCase()}|${r.priority ?? ""}|${r.content.toLowerCase()}`,
+    )
+    .sort()
+    .join("\n");
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+async function provisionPrimaryMailDomain({
+  domain,
+  zoneIdOverride,
+  workerName,
+  ackConflictHash,
+  dryRun,
+}) {
+  const normalizedDomain = domain.trim().toLowerCase().replace(/\.+$/, "");
+  console.log(
+    `\nProvisioning primary mail domain DNS & Cloudflare Email Routing for "${normalizedDomain}" (worker="${workerName}", dryRun=${dryRun})...`,
+  );
+
+  if (dryRun) {
+    console.log(
+      `[dry-run] Would resolve Cloudflare zone for "${normalizedDomain}", verify no conflicting non-Cloudflare MX records, upsert SPF ("v=spf1 ${CF_SPF_INCLUDE} ~all") & DMARC ("v=DMARC1; p=quarantine; rua=mailto:dmarc@${normalizedDomain}"), enable Email Routing, and set catch-all rule -> Worker "${workerName}".`,
+    );
+    return;
+  }
+
+  const apiToken = (process.env.CLOUDFLARE_API_TOKEN ?? "").trim();
+  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
+  if (!apiToken || !accountId) {
+    throw new Error(
+      "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables are required for --mail-domain provisioning.",
+    );
+  }
+
+  // 1. Resolve & verify zone ownership
+  let zone = null;
+  if (zoneIdOverride) {
+    const zRes = await cfApi(apiToken, "GET", `/zones/${encodeURIComponent(zoneIdOverride)}`);
+    zone = zRes.result;
+  } else {
+    const q = new URLSearchParams({ name: normalizedDomain, "account.id": accountId });
+    const zRes = await cfApi(apiToken, "GET", `/zones?${q.toString()}`);
+    zone = Array.isArray(zRes.result)
+      ? zRes.result.find((z) => String(z.name || "").toLowerCase() === normalizedDomain)
+      : null;
+  }
+  if (!zone?.id) {
+    throw new Error(`Cloudflare zone "${normalizedDomain}" was not found in account ${accountId}.`);
+  }
+  if (String(zone.name || "").toLowerCase() !== normalizedDomain) {
+    throw new Error(`Zone ${zone.id} belongs to "${zone.name}", not "${normalizedDomain}".`);
+  }
+  if (zone.account?.id && zone.account.id !== accountId) {
+    throw new Error(`Zone ${zone.id} belongs to account ${zone.account.id}, not ${accountId}.`);
+  }
+
+  // 2. Fetch existing DNS records (paginated)
+  const records = [];
+  for (let page = 1; page <= 20; page += 1) {
+    const res = await cfApi(
+      apiToken,
+      "GET",
+      `/zones/${encodeURIComponent(zone.id)}/dns_records?per_page=100&page=${page}`,
+    );
+    if (Array.isArray(res.result)) records.push(...res.result);
+    const totalPages = Number(res.result_info?.total_pages ?? 1);
+    if (page >= totalPages) break;
+  }
+
+  // 3. Check for conflicting pre-existing non-Cloudflare MX records
+  const conflictingMx = records.filter(
+    (r) =>
+      String(r.type || "").toUpperCase() === "MX" &&
+      String(r.name || "").toLowerCase() === normalizedDomain &&
+      !isCloudflareMxContent(r.content),
+  );
+  if (conflictingMx.length > 0) {
+    const expectedHash = computeMxConflictHash(conflictingMx);
+    if (!ackConflictHash || ackConflictHash !== expectedHash) {
+      console.error(
+        `\n[conflict] Refusing to overwrite ${conflictingMx.length} existing non-Cloudflare MX record(s) on ${normalizedDomain}:`,
+      );
+      for (const rec of conflictingMx) {
+        console.error(`  - MX ${rec.priority ?? ""} ${rec.content} (id=${rec.id})`);
+      }
+      console.error(
+        `\nTo confirm replacing these MX records with Cloudflare Email Routing, re-run with:\n  --acknowledge-mx-conflict ${expectedHash}\n`,
+      );
+      process.exit(2);
+    }
+  }
+
+  // 4. Upsert SPF TXT record (merging include:_spf.mx.cloudflare.net if SPF already exists)
+  const spfRecords = records.filter(
+    (r) =>
+      String(r.type || "").toUpperCase() === "TXT" &&
+      String(r.name || "").toLowerCase() === normalizedDomain &&
+      /^v=spf1(?:\s|$)/i.test(unquoteTxt(r.content)),
+  );
+  if (spfRecords.length === 0) {
+    await cfApi(apiToken, "POST", `/zones/${encodeURIComponent(zone.id)}/dns_records`, {
+      type: "TXT",
+      name: normalizedDomain,
+      content: `v=spf1 ${CF_SPF_INCLUDE} ~all`,
+      ttl: 1,
+    });
+    console.log(`[created] TXT ${normalizedDomain} -> v=spf1 ${CF_SPF_INCLUDE} ~all`);
+  } else if (spfRecords.length === 1) {
+    const current = unquoteTxt(spfRecords[0].content);
+    if (!current.toLowerCase().includes(CF_SPF_INCLUDE)) {
+      const merged = /\s[-~?+]all$/i.test(current)
+        ? current.replace(/\s([-~?+]all)$/i, ` ${CF_SPF_INCLUDE} $1`)
+        : `${current} ${CF_SPF_INCLUDE} ~all`;
+      await cfApi(
+        apiToken,
+        "PUT",
+        `/zones/${encodeURIComponent(zone.id)}/dns_records/${encodeURIComponent(spfRecords[0].id)}`,
+        { type: "TXT", name: normalizedDomain, content: merged, ttl: spfRecords[0].ttl ?? 1 },
+      );
+      console.log(`[updated] TXT ${normalizedDomain} -> ${merged}`);
+    } else {
+      console.log(`[ok] SPF TXT on ${normalizedDomain} already includes ${CF_SPF_INCLUDE}`);
+    }
+  } else {
+    console.warn(
+      `[warn] Multiple SPF TXT records found on ${normalizedDomain}; skipping SPF mutation to avoid breaking RFC 7208.`,
+    );
+  }
+
+  // 5. Upsert DMARC TXT record if missing
+  const dmarcName = `_dmarc.${normalizedDomain}`;
+  const hasDmarc = records.some(
+    (r) =>
+      String(r.type || "").toUpperCase() === "TXT" &&
+      String(r.name || "").toLowerCase() === dmarcName &&
+      /^v=dmarc1(?:\s*;|\s|$)/i.test(unquoteTxt(r.content)),
+  );
+  if (!hasDmarc) {
+    const dmarcContent = `v=DMARC1; p=quarantine; rua=mailto:dmarc@${normalizedDomain}`;
+    await cfApi(apiToken, "POST", `/zones/${encodeURIComponent(zone.id)}/dns_records`, {
+      type: "TXT",
+      name: dmarcName,
+      content: dmarcContent,
+      ttl: 1,
+    });
+    console.log(`[created] TXT ${dmarcName} -> ${dmarcContent}`);
+  } else {
+    console.log(`[ok] DMARC TXT on ${dmarcName} already exists`);
+  }
+
+  // 6. Enable Cloudflare Email Routing FIRST, then remove acknowledged conflicting MX, then wire catch-all -> Worker
+  await cfApi(apiToken, "POST", `/zones/${encodeURIComponent(zone.id)}/email/routing/enable`, {});
+  console.log(`[ok] Cloudflare Email Routing enabled on ${normalizedDomain}`);
+
+  for (const conflictRec of conflictingMx) {
+    if (!conflictRec.id) continue;
+    await cfApi(
+      apiToken,
+      "DELETE",
+      `/zones/${encodeURIComponent(zone.id)}/dns_records/${encodeURIComponent(conflictRec.id)}`,
+    );
+    console.log(`[deleted] Conflicting MX ${conflictRec.content} (id=${conflictRec.id})`);
+  }
+
+  await cfApi(
+    apiToken,
+    "PUT",
+    `/zones/${encodeURIComponent(zone.id)}/email/routing/rules/catch_all`,
+    {
+      actions: [{ type: "worker", value: [workerName] }],
+      enabled: true,
+      matchers: [{ type: "all" }],
+      name: "Route inbound email to Cockpit Tower Worker",
+    },
+  );
+  console.log(
+    `[ok] Email Routing catch-all configured: *@${normalizedDomain} -> Worker "${workerName}"`,
+  );
+}
+
 const OVERRIDE_PREFIX = parseCliPrefix(process.argv);
+const MAIL_DOMAIN = parseCliFlag(process.argv, "--mail-domain");
+const MAIL_ZONE_ID = parseCliFlag(process.argv, "--mail-zone-id");
+const ACK_MX_CONFLICT = parseCliFlag(process.argv, "--acknowledge-mx-conflict");
 const RESOURCES = OVERRIDE_PREFIX
   ? buildPrefixedResources(OVERRIDE_PREFIX)
   : loadResourcesFromWranglerConfig();
+const WORKER_NAME = parseCliFlag(process.argv, "--worker-name") || RESOURCES.workerName;
 
-console.log(
-  `Provisioning Cloudflare resources (source="${RESOURCES.source}", dryRun=${DRY_RUN}, writeWrangler=${WRITE_WRANGLER})...`,
-);
+if (!MAIL_ONLY) {
+  console.log(
+    `Provisioning Cloudflare resources (source="${RESOURCES.source}", dryRun=${DRY_RUN}, writeWrangler=${WRITE_WRANGLER})...`,
+  );
 
-for (const dbName of RESOURCES.d1) {
-  runWrangler(["d1", "create", dbName], "d1");
-}
+  for (const dbName of RESOURCES.d1) {
+    runWrangler(["d1", "create", dbName], "d1");
+  }
 
-const resolvedD1Databases = resolveD1Uuids(RESOURCES.d1);
-if (resolvedD1Databases.length > 0) {
-  console.log("\nResolved Cloudflare D1 database UUID(s):");
-  for (const [idx, entry] of resolvedD1Databases.entries()) {
-    if (idx === 0) {
-      console.log(`CF_D1_DATABASE_ID=${entry.uuid}`);
-    } else {
-      console.log(`# ${entry.dbName}: ${entry.uuid}`);
-    }
-    if (WRITE_WRANGLER) {
-      updateWranglerD1DatabaseId(WRANGLER_CONFIG_PATH, entry.dbName, entry.uuid);
+  const resolvedD1Databases = resolveD1Uuids(RESOURCES.d1);
+  if (resolvedD1Databases.length > 0) {
+    console.log("\nResolved Cloudflare D1 database UUID(s):");
+    for (const [idx, entry] of resolvedD1Databases.entries()) {
+      if (idx === 0) {
+        console.log(`CF_D1_DATABASE_ID=${entry.uuid}`);
+      } else {
+        console.log(`# ${entry.dbName}: ${entry.uuid}`);
+      }
+      if (WRITE_WRANGLER) {
+        updateWranglerD1DatabaseId(WRANGLER_CONFIG_PATH, entry.dbName, entry.uuid);
+      }
     }
   }
+
+  for (const bucket of RESOURCES.r2) {
+    runWrangler(["r2", "bucket", "create", bucket], "r2");
+  }
+  for (const queue of RESOURCES.queues) {
+    runWrangler(["queues", "create", queue], "queues");
+  }
+
+  const wranglerQueuesBlock = {
+    queues: {
+      producers: RESOURCES.queueBindings.map(({ binding, queue }) => ({ binding, queue })),
+      consumers: RESOURCES.queueBindings.map(({ queue, deadLetterQueue, maxRetries }) => ({
+        queue,
+        dead_letter_queue: deadLetterQueue,
+        max_retries: maxRetries,
+      })),
+    },
+  };
+
+  console.log("\nCloudflare Queue bindings (synced with apps/web/wrangler.jsonc):");
+  console.log(JSON.stringify(wranglerQueuesBlock, null, 2));
 }
 
-for (const bucket of RESOURCES.r2) {
-  runWrangler(["r2", "bucket", "create", bucket], "r2");
-}
-for (const queue of RESOURCES.queues) {
-  runWrangler(["queues", "create", queue], "queues");
+if (MAIL_DOMAIN) {
+  await provisionPrimaryMailDomain({
+    domain: MAIL_DOMAIN,
+    zoneIdOverride: MAIL_ZONE_ID,
+    workerName: WORKER_NAME,
+    ackConflictHash: ACK_MX_CONFLICT,
+    dryRun: DRY_RUN,
+  });
+} else if (MAIL_ONLY) {
+  throw new Error("--mail-only requires --mail-domain <domain>");
 }
 
-const wranglerQueuesBlock = {
-  queues: {
-    producers: RESOURCES.queueBindings.map(({ binding, queue }) => ({ binding, queue })),
-    consumers: RESOURCES.queueBindings.map(({ queue, deadLetterQueue, maxRetries }) => ({
-      queue,
-      dead_letter_queue: deadLetterQueue,
-      max_retries: maxRetries,
-    })),
-  },
-};
-
-console.log("\nCloudflare Queue bindings (synced with apps/web/wrangler.jsonc):");
-console.log(JSON.stringify(wranglerQueuesBlock, null, 2));
 console.log("\nProvisioning pass complete.");

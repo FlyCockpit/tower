@@ -10,13 +10,13 @@ import {
   Badge,
   Button,
   Card,
+  cn,
   EmptyState,
   Input,
   Modal,
   SectionHeader,
   Select,
   Switch,
-  TabButton,
   Tabs,
   Textarea,
 } from "@tower/ui";
@@ -63,8 +63,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { type ChangeEvent, type SyntheticEvent, useCallback, useEffect, useState } from "react";
+import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 
-type AdminTab = "overview" | "users" | "domains" | "security" | "compliance";
+export type AdminTab = "overview" | "users" | "domains" | "security" | "compliance";
+
+const ADMIN_TAB_LINK_BASE_CLASS =
+  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+const ADMIN_TAB_LINK_ACTIVE_CLASS = "bg-card text-foreground shadow-xs ring-1 ring-border";
+const ADMIN_TAB_LINK_INACTIVE_CLASS =
+  "text-muted-foreground hover:bg-background/60 hover:text-foreground";
 type NotifyTone = "success" | "error" | "info" | "warning";
 type NotifyFn = (msg: string, tone?: NotifyTone) => void;
 
@@ -765,6 +772,8 @@ interface WorkspaceSettingsItem {
 
 interface AppsAdminViewProps {
   mode: "apps" | "admin";
+  activeTab?: AdminTab;
+  onSelectTab?: (tab: AdminTab) => void;
   primaryDomain?: string;
   currentUserId?: string;
   idpApps: IdpAppView[];
@@ -10493,6 +10502,8 @@ function ComplianceOpsAdminTab({
 
 export function AppsAdminView({
   mode,
+  activeTab: activeTabProp,
+  onSelectTab,
   currentUserId = "usr_chris",
   idpApps,
   mfaMethods,
@@ -10505,7 +10516,12 @@ export function AppsAdminView({
   onNotify,
 }: AppsAdminViewProps) {
   const [registeredApps, setRegisteredApps] = useState<IdpAppView[]>(idpApps);
-  const [adminTab, setAdminTab] = useState<AdminTab>("overview");
+  const [internalAdminTab, setInternalAdminTab] = useState<AdminTab>(activeTabProp ?? "overview");
+  const adminTab = activeTabProp ?? internalAdminTab;
+  const selectAdminTab = (nextTab: AdminTab) => {
+    setInternalAdminTab(nextTab);
+    onSelectTab?.(nextTab);
+  };
   const [pendingDlpBadge, setPendingDlpBadge] = useState<number>(0);
 
   useEffect(() => {
@@ -10642,23 +10658,88 @@ export function AppsAdminView({
       />
 
       <Tabs label="Admin console sections">
-        <TabButton active={adminTab === "overview"} onClick={() => setAdminTab("overview")}>
+        <a
+          role="tab"
+          aria-selected={adminTab === "overview"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "overview" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("overview");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "overview" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <Server className="size-4" aria-hidden="true" />
           <span>Apps & Overview</span>
-        </TabButton>
-        <TabButton active={adminTab === "users"} onClick={() => setAdminTab("users")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={adminTab === "users"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "users" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("users");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "users" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <Users className="size-4" aria-hidden="true" />
           <span>Users & Mailboxes</span>
-        </TabButton>
-        <TabButton active={adminTab === "domains"} onClick={() => setAdminTab("domains")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={adminTab === "domains"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "domains" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("domains");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "domains" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <Globe className="size-4" aria-hidden="true" />
           <span>Domains & Deliverability</span>
-        </TabButton>
-        <TabButton active={adminTab === "security"} onClick={() => setAdminTab("security")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={adminTab === "security"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "security" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("security");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "security" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <Shield className="size-4" aria-hidden="true" />
           <span>Identity & Security</span>
-        </TabButton>
-        <TabButton active={adminTab === "compliance"} onClick={() => setAdminTab("compliance")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={adminTab === "compliance"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "compliance" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("compliance");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "compliance" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <ShieldAlert className="size-4" aria-hidden="true" />
           <span>Compliance & DLP</span>
           {pendingDlpBadge > 0 ? (
@@ -10666,7 +10747,7 @@ export function AppsAdminView({
               {pendingDlpBadge}
             </Badge>
           ) : null}
-        </TabButton>
+        </a>
       </Tabs>
 
       {adminTab === "overview" ? (

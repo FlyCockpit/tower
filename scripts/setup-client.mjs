@@ -30,20 +30,24 @@ function parseArgs(argv) {
     org: "",
     repoName: "tower",
     domain: "",
+    mailDomain: "",
     envName: "production",
     skipCfSecrets: false,
     skipBootstrapSecret: false,
+    skipResendKey: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") args.dryRun = true;
     else if (a === "--skip-cf-secrets") args.skipCfSecrets = true;
     else if (a === "--skip-bootstrap-secret") args.skipBootstrapSecret = true;
+    else if (a === "--skip-resend-key") args.skipResendKey = true;
     else if (a === "--mode" && argv[i + 1]) args.mode = argv[++i];
     else if (a === "--visibility" && argv[i + 1]) args.visibility = argv[++i];
     else if (a === "--org" && argv[i + 1]) args.org = argv[++i];
     else if (a === "--repo" && argv[i + 1]) args.repoName = argv[++i];
     else if (a === "--domain" && argv[i + 1]) args.domain = argv[++i];
+    else if (a === "--mail-domain" && argv[i + 1]) args.mailDomain = argv[++i];
     else if (a === "--env" && argv[i + 1]) args.envName = argv[++i];
     else if (a === "--help" || a === "-h") {
       console.log(`Usage: node scripts/setup-client.mjs [options]
@@ -54,9 +58,11 @@ Options:
   --org <github-org-or-user>   Target GitHub organization or username
   --repo <name>                Target repository name (default: tower)
   --domain <hostname>          Primary deployment hostname (e.g. tower.acme.com)
+  --mail-domain <domain>       Primary mail domain for Cloudflare Email Routing & SPF/DMARC (e.g. acme.com)
   --env <name>                 GitHub Actions environment name (default: production)
   --skip-cf-secrets            Skip prompting/uploading CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID (set them manually later)
   --skip-bootstrap-secret      Skip auto-uploading TOWER_BOOTSTRAP_SECRET (set it manually so you retain the value)
+  --skip-resend-key            Skip prompting/uploading optional RESEND_API_KEY
   --dry-run                    Print planned commands without modifying GitHub
 `);
       process.exit(0);
@@ -105,6 +111,18 @@ async function main() {
     const targetOwner = await ask("Target GitHub org or username", opts.org);
     const targetRepo = `${targetOwner}/${opts.repoName}`;
     const domain = await ask("Primary deployment domain (e.g. tower.acme.com)", opts.domain);
+    const suggestedMailDomain =
+      domain.split(".").length > 2 ? domain.split(".").slice(1).join(".") : domain;
+    const mailDomain =
+      opts.mailDomain ||
+      (opts.dryRun
+        ? suggestedMailDomain
+        : (
+            await rl.question(
+              `Primary mail domain for Email Routing & DNS (default: ${suggestedMailDomain}, or 'skip'): `,
+            )
+          ).trim() || suggestedMailDomain);
+    const resolvedMailDomain = mailDomain.toLowerCase() === "skip" ? "" : mailDomain;
     const cfAccountId = opts.dryRun
       ? "<CLOUDFLARE_ACCOUNT_ID>"
       : opts.skipCfSecrets
@@ -116,12 +134,24 @@ async function main() {
         ? ""
         : process.env.CLOUDFLARE_API_TOKEN ||
           (await ask("Cloudflare API Token (Workers/D1/R2/Queues/Email)", ""));
+    const resendApiKey = opts.dryRun
+      ? ""
+      : opts.skipCfSecrets || opts.skipResendKey
+        ? ""
+        : // biome-ignore lint/suspicious/noUndeclaredEnvVars: standalone onboarding CLI reads optional RESEND_API_KEY outside Turbo tasks
+          (process.env.RESEND_API_KEY ?? "").trim() ||
+          (
+            await rl.question(
+              "Optional Resend API Key for instant outbound email (leave blank to configure later in Admin UI): ",
+            )
+          ).trim();
 
     const vapid = await generateVapidPair();
     const encryptionKey = toBase64Url(randomBytes(32));
     const generatedSecrets = {
       ...(cfApiToken ? { CLOUDFLARE_API_TOKEN: cfApiToken } : {}),
       ...(cfAccountId ? { CLOUDFLARE_ACCOUNT_ID: cfAccountId } : {}),
+      ...(resendApiKey ? { RESEND_API_KEY: resendApiKey } : {}),
       TOWER_ENCRYPTION_KEY: encryptionKey,
       TOWER_KEK_PRIMARY: encryptionKey,
       TOWER_AUTH_SECRET: toBase64Url(randomBytes(32)),
@@ -130,6 +160,7 @@ async function main() {
     };
     const vars = {
       TOWER_PRIMARY_DOMAIN: domain,
+      ...(resolvedMailDomain ? { TOWER_MAIL_DOMAIN: resolvedMailDomain } : {}),
       TOWER_APP_NAME: "Cockpit Tower",
       VAPID_PUBLIC_KEY: vapid.publicKey,
       VAPID_SUBJECT: `mailto:ops@${domain}`,
@@ -212,6 +243,13 @@ async function main() {
     console.log(
       `\nDone! Trigger the Deploy workflow in https://github.com/${targetRepo}/actions to provision Cloudflare infra and deploy Cockpit Tower.`,
     );
+    if (resolvedMailDomain) {
+      console.log(
+        `\nOnce the Worker is deployed, configure Cloudflare Email Routing + SPF/DMARC + Catch-All Worker routing for "${resolvedMailDomain}" with:\n` +
+          `  pnpm provision:cf -- --mail-only --mail-domain ${resolvedMailDomain}\n` +
+          `  (Requires CLOUDFLARE_ACCOUNT_ID and a CLOUDFLARE_API_TOKEN with Zone:Read, DNS:Edit, Email Routing Rules:Edit on ${resolvedMailDomain}.)`,
+      );
+    }
   } finally {
     rl?.close();
   }

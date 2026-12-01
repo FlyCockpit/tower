@@ -2,6 +2,9 @@ import {
   computePkceS256Challenge,
   generateTotpCode,
   hashPassword,
+  openAesGcmText,
+  resolveKekRing,
+  type SealedEnvelope,
   sha256Hex,
   toBase64Url,
 } from "@tower/core";
@@ -10,6 +13,7 @@ import {
   CalendarMeetingRepository,
   createId,
   createLocalD1Database,
+  IdpOpsRepository,
   nowIso,
   seedDemoWorkspace,
   type TowerEnvBindings,
@@ -75,6 +79,12 @@ type TestTowerEnv = TowerEnvBindings & {
   TOWER_BOOTSTRAP_SECRET?: string;
   TOWER_KEK_PREVIOUS?: string;
   TOWER_STRICT_AUTH?: string;
+  RESEND_API_KEY?: string;
+  SEND_EMAIL?: { send(message: unknown): Promise<void> };
+  AWS_SES_ACCESS_KEY_ID?: string;
+  AWS_SES_SECRET_ACCESS_KEY?: string;
+  AWS_SES_REGION?: string;
+  OUTBOUND_MAIL_QUEUE?: { send(message: unknown): Promise<void> };
 };
 
 describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Hardening", () => {
@@ -2150,5 +2160,227 @@ describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Harden
         allowedAudience: "dav",
       }),
     ).rejects.toMatchObject({ status: 403, code: "IP_ALLOWLIST_DENIED" });
+  });
+
+  it("auto-wires default resend transport on bootstrap when RESEND_API_KEY is bound and dispatches recovery-email OTP", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const queuedMessages: unknown[] = [];
+    const env: TestTowerEnv = {
+      TOWER_BOOTSTRAP_SECRET: "r2-bootstrap-secret-resend-1234",
+      TOWER_KEK_PRIMARY: "r2-primary-kek-material-0001",
+      TOWER_STRICT_AUTH: "true",
+      RESEND_API_KEY: "re_test_bootstrap_key_123456",
+      OUTBOUND_MAIL_QUEUE: {
+        async send(message: unknown) {
+          queuedMessages.push(message);
+        },
+      },
+    };
+    const api = createTowerApi(() => env, { db, seedDemo: false });
+
+    const bootRes = await api.request("https://tower.example.com/api/v1/auth/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "founder@example.com",
+        displayName: "Founder Admin",
+        password: "FounderPassword!2026",
+        primaryDomain: "example.com",
+        bootstrapSecret: "r2-bootstrap-secret-resend-1234",
+      }),
+    });
+    expect(bootRes.status).toBe(201);
+    const bootCookie = extractCookie(bootRes);
+    const bootJson = (await bootRes.json()) as {
+      mailSetup: { primaryDomain: string; hasReadyOutboundTransport: boolean };
+    };
+    expect(bootJson.mailSetup).toEqual({
+      primaryDomain: "example.com",
+      hasReadyOutboundTransport: true,
+    });
+
+    const opsRepo = new IdpOpsRepository(db);
+    const transports = await opsRepo.listOutboundTransports();
+    expect(transports).toHaveLength(1);
+    const trn = transports[0];
+    expect(trn).toBeDefined();
+    expect(trn?.name).toBe("Resend (Env)");
+    expect(trn?.kind).toBe("resend");
+    expect(trn?.secretRef).toBe("env:RESEND_API_KEY");
+    expect(trn?.isDefault).toBe(true);
+    expect(trn?.enabled).toBe(true);
+    expect(trn?.dataResidencyAccepted).toBe(true);
+    expect(trn?.secretEnvelopeJson).toBeTruthy();
+
+    // Verify Worker-compatible secret envelope unwraps cleanly with `transport:<id>` AAD
+    const kekRing = await resolveKekRing({ TOWER_KEK_PRIMARY: env.TOWER_KEK_PRIMARY });
+    expect(kekRing.primary).toBeTruthy();
+    const unwrapped = JSON.parse(
+      await openAesGcmText(
+        kekRing.primary ?? "",
+        JSON.parse(trn?.secretEnvelopeJson ?? "{}") as SealedEnvelope,
+        `transport:${trn?.id}`,
+      ),
+    ) as { apiKey?: string };
+    expect(unwrapped.apiKey).toBe("re_test_bootstrap_key_123456");
+
+    // Recovery email OTP dispatches via OUTBOUND_MAIL_QUEUE
+    const recRes = await api.request("https://tower.example.com/api/v1/auth/recovery-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: bootCookie },
+      body: JSON.stringify({ recoveryEmail: "backup@personal.org" }),
+    });
+    expect(recRes.status).toBe(200);
+    const recJson = (await recRes.json()) as { ok: boolean; dispatched: boolean };
+    expect(recJson.ok).toBe(true);
+    expect(recJson.dispatched).toBe(true);
+    expect(queuedMessages).toHaveLength(1);
+    expect(queuedMessages[0]).toMatchObject({
+      type: "email_otp",
+      to: "backup@personal.org",
+      purpose: "recovery_verify",
+    });
+  });
+
+  it("leaves hasReadyOutboundTransport=false and recovery-email dispatched=false when bootstrapping without outbound providers", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const queuedMessages: unknown[] = [];
+    const env: TestTowerEnv = {
+      TOWER_BOOTSTRAP_SECRET: "r2-bootstrap-secret-none-1234",
+      TOWER_KEK_PRIMARY: "r2-primary-kek-material-0002",
+      TOWER_STRICT_AUTH: "true",
+      OUTBOUND_MAIL_QUEUE: {
+        async send(message: unknown) {
+          queuedMessages.push(message);
+        },
+      },
+    };
+    const api = createTowerApi(() => env, { db, seedDemo: false });
+
+    const bootRes = await api.request("https://tower.example.com/api/v1/auth/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "founder@example.com",
+        displayName: "Founder Admin",
+        password: "FounderPassword!2026",
+        primaryDomain: "example.com",
+        bootstrapSecret: "r2-bootstrap-secret-none-1234",
+      }),
+    });
+    expect(bootRes.status).toBe(201);
+    const bootCookie = extractCookie(bootRes);
+    const bootJson = (await bootRes.json()) as {
+      mailSetup: { primaryDomain: string; hasReadyOutboundTransport: boolean };
+    };
+    expect(bootJson.mailSetup).toEqual({
+      primaryDomain: "example.com",
+      hasReadyOutboundTransport: false,
+    });
+
+    const opsRepo = new IdpOpsRepository(db);
+    expect(await opsRepo.listOutboundTransports()).toHaveLength(0);
+
+    const recRes = await api.request("https://tower.example.com/api/v1/auth/recovery-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: bootCookie },
+      body: JSON.stringify({ recoveryEmail: "backup@personal.org" }),
+    });
+    expect(recRes.status).toBe(200);
+    const recJson = (await recRes.json()) as { ok: boolean; dispatched: boolean };
+    expect(recJson.ok).toBe(true);
+    expect(recJson.dispatched).toBe(false);
+    expect(queuedMessages).toHaveLength(0);
+  });
+
+  it("auto-wires edge_email (SEND_EMAIL) or aws_ses (AWS_SES_*) default transport on bootstrap", async () => {
+    // 1. SEND_EMAIL binding -> edge_email
+    const edgeDb = createLocalD1Database({ migrate: true });
+    const edgeEnv: TestTowerEnv = {
+      TOWER_BOOTSTRAP_SECRET: "r2-bootstrap-secret-edge-1234",
+      TOWER_KEK_PRIMARY: "r2-primary-kek-material-0003",
+      TOWER_STRICT_AUTH: "true",
+      SEND_EMAIL: {
+        async send() {},
+      },
+    };
+    const edgeApi = createTowerApi(() => edgeEnv, { db: edgeDb, seedDemo: false });
+    const edgeBoot = await edgeApi.request("https://tower.example.com/api/v1/auth/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "ops@edge.example",
+        displayName: "Edge Admin",
+        password: "EdgePassword!2026",
+        primaryDomain: "edge.example",
+        bootstrapSecret: "r2-bootstrap-secret-edge-1234",
+      }),
+    });
+    expect(edgeBoot.status).toBe(201);
+    expect(
+      ((await edgeBoot.json()) as { mailSetup: { hasReadyOutboundTransport: boolean } }).mailSetup
+        .hasReadyOutboundTransport,
+    ).toBe(true);
+    const edgeTransports = await new IdpOpsRepository(edgeDb).listOutboundTransports();
+    expect(edgeTransports).toHaveLength(1);
+    expect(edgeTransports[0]).toMatchObject({
+      name: "Cloudflare Email Service",
+      kind: "edge_email",
+      isDefault: true,
+      enabled: true,
+      dataResidencyAccepted: true,
+    });
+
+    // 2. AWS_SES_* -> aws_ses
+    const sesDb = createLocalD1Database({ migrate: true });
+    const sesEnv: TestTowerEnv = {
+      TOWER_BOOTSTRAP_SECRET: "r2-bootstrap-secret-ses-1234",
+      TOWER_KEK_PRIMARY: "r2-primary-kek-material-0004",
+      TOWER_STRICT_AUTH: "true",
+      AWS_SES_ACCESS_KEY_ID: "AKIA_TEST_BOOTSTRAP",
+      AWS_SES_SECRET_ACCESS_KEY: "ses_secret_test_bootstrap",
+      AWS_SES_REGION: "eu-west-1",
+    };
+    const sesApi = createTowerApi(() => sesEnv, { db: sesDb, seedDemo: false });
+    const sesBoot = await sesApi.request("https://tower.example.com/api/v1/auth/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "ops@ses.example",
+        displayName: "SES Admin",
+        password: "SesPassword!2026",
+        primaryDomain: "ses.example",
+        bootstrapSecret: "r2-bootstrap-secret-ses-1234",
+      }),
+    });
+    expect(sesBoot.status).toBe(201);
+    expect(
+      ((await sesBoot.json()) as { mailSetup: { hasReadyOutboundTransport: boolean } }).mailSetup
+        .hasReadyOutboundTransport,
+    ).toBe(true);
+    const sesTransports = await new IdpOpsRepository(sesDb).listOutboundTransports();
+    expect(sesTransports).toHaveLength(1);
+    const sesTrn = sesTransports[0];
+    expect(sesTrn).toMatchObject({
+      name: "AWS SES (Env)",
+      kind: "aws_ses",
+      config: { region: "eu-west-1" },
+      secretRef: "env:AWS_SES",
+      isDefault: true,
+      enabled: true,
+      dataResidencyAccepted: true,
+    });
+    const sesRing = await resolveKekRing({ TOWER_KEK_PRIMARY: sesEnv.TOWER_KEK_PRIMARY });
+    const sesUnwrapped = JSON.parse(
+      await openAesGcmText(
+        sesRing.primary ?? "",
+        JSON.parse(sesTrn?.secretEnvelopeJson ?? "{}") as SealedEnvelope,
+        `transport:${sesTrn?.id}`,
+      ),
+    ) as { accessKeyId?: string; secretAccessKey?: string };
+    expect(sesUnwrapped).toEqual({
+      accessKeyId: "AKIA_TEST_BOOTSTRAP",
+      secretAccessKey: "ses_secret_test_bootstrap",
+    });
   });
 });

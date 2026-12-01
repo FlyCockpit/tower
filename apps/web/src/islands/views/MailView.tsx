@@ -51,6 +51,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 
 export interface ComposePrefill {
   to?: string;
@@ -2463,11 +2464,15 @@ export function MailView({
                 folder.id === "drafts" ||
                 isTrashFolder(folder.id) ||
                 folder.id === "spam");
+            const folderHref = buildWorkspacePath({ section: "mail", mailFolder: folder.id });
             return (
-              <button
+              <a
                 key={folder.id}
-                type="button"
-                onClick={() => {
+                href={folderHref}
+                aria-current={active ? "page" : undefined}
+                onClick={(e) => {
+                  if (isModifiedLinkClick(e)) return;
+                  e.preventDefault();
                   onSelectFolder(folder.id);
                   setSelectedBulkIds([]);
                   setMobileShowReader(false);
@@ -2476,7 +2481,7 @@ export function MailView({
                   setSenderPopoverMsgId(null);
                 }}
                 className={cn(
-                  "inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors duration-150",
+                  "inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium no-underline transition-colors duration-150",
                   active
                     ? "border-primary/30 bg-accent text-primary"
                     : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -2513,7 +2518,7 @@ export function MailView({
                     {folder.totalCount}
                   </span>
                 ) : null}
-              </button>
+              </a>
             );
           })}
         </div>

@@ -4163,7 +4163,16 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
 
     if (isLive) {
       const settings = await repos.ops.getWorkspaceSettings();
-      const fromDomain = settings.primaryDomain || env.TOWER_PRIMARY_DOMAIN || "tower.local";
+      const mailDomains = await repos.mail.listDomains();
+      const activeOutboundDomain = mailDomains.find(
+        (d) => d.status === "active" && d.outboundEnabled,
+      )?.hostname;
+      const fromDomain =
+        env.TOWER_MAIL_DOMAIN?.trim() ||
+        activeOutboundDomain ||
+        settings.primaryDomain ||
+        env.TOWER_PRIMARY_DOMAIN ||
+        "tower.local";
       const fromAddress = `no-reply@${fromDomain}`;
       const appName = settings.appName || env.TOWER_APP_NAME || "Cockpit Tower";
       const subject = `${appName} transport test`;
@@ -4200,7 +4209,26 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           | CloudflareEmailBinding
           | undefined;
         if (binding) {
-          sendResult = await sendViaCloudflareEdge(testPayload, { mode: "binding", binding });
+          let buildRawEmailMessage:
+            | ((from: string, to: string, rawMime: string) => unknown)
+            | undefined;
+          try {
+            const specifier = "cloudflare:email";
+            const mod = (await import(/* @vite-ignore */ specifier)) as {
+              EmailMessage?: new (from: string, to: string, raw: string) => unknown;
+            };
+            if (typeof mod?.EmailMessage === "function") {
+              const Ctor = mod.EmailMessage;
+              buildRawEmailMessage = (from, to, rawMime) => new Ctor(from, to, rawMime);
+            }
+          } catch {
+            // Node/Vitest environment without cloudflare:email module
+          }
+          sendResult = await sendViaCloudflareEdge(testPayload, {
+            mode: "binding",
+            binding,
+            ...(buildRawEmailMessage ? { buildRawEmailMessage } : { preferStructured: true }),
+          });
         } else {
           sendResult = await sendViaCloudflareEdge(testPayload, {
             mode: "api",

@@ -257,14 +257,29 @@ export interface CloudflareEmailBindingMessage {
   raw: Uint8Array;
 }
 
+export interface CloudflareEmailStructuredMessage {
+  from: string;
+  to: string;
+  subject: string;
+  text?: string;
+  html?: string;
+  headers?: Record<string, string>;
+}
+
 export interface CloudflareEmailBinding {
-  send(message: CloudflareEmailBindingMessage): Promise<unknown>;
+  send(
+    message: CloudflareEmailBindingMessage | CloudflareEmailStructuredMessage | unknown,
+  ): Promise<unknown>;
 }
 
 export type CloudflareEdgeConfig =
   | {
       mode: "binding";
       binding: CloudflareEmailBinding;
+      /** Wraps raw RFC 5322 MIME in Cloudflare's native `EmailMessage` from `cloudflare:email`. */
+      buildRawEmailMessage?: (from: string, to: string, rawMime: string) => unknown;
+      /** When true (and no `buildRawEmailMessage` is provided), sends Cloudflare Email Service structured objects. */
+      preferStructured?: boolean;
       maxMessageBytes?: number;
     }
   | {
@@ -320,14 +335,28 @@ export async function sendViaCloudflareEdge(
   }
 
   if (config.mode === "binding") {
+    const rawText =
+      typeof payload.rawMime === "string" ? payload.rawMime : new TextDecoder().decode(rawBytes);
     const messageIds: string[] = [];
     for (const recipient of recipients) {
       try {
-        const res = await config.binding.send({
-          from: payload.from,
-          to: recipient,
-          raw: rawBytes,
-        });
+        const messageArg = config.buildRawEmailMessage
+          ? config.buildRawEmailMessage(payload.from, recipient, rawText)
+          : config.preferStructured && payload.subject
+            ? {
+                from: payload.from,
+                to: recipient,
+                subject: payload.subject,
+                ...(payload.text ? { text: payload.text } : {}),
+                ...(payload.html ? { html: payload.html } : {}),
+                ...(payload.headers ? { headers: payload.headers } : {}),
+              }
+            : {
+                from: payload.from,
+                to: recipient,
+                raw: rawBytes,
+              };
+        const res = await config.binding.send(messageArg);
         if (
           res &&
           typeof res === "object" &&

@@ -1,0 +1,18 @@
+---
+export const prerender = false;
+
+import TowerWorkspace from "../islands/TowerWorkspace.tsx";
+import Layout from "../layouts/Layout.astro";
+import { isWorkspacePath } from "../lib/workspace-routes.ts";
+
+if (!isWorkspacePath(Astro.url.pathname)) {
+  return new Response("Not Found", {
+    status: 404,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
+---
+
+<Layout title="Cockpit Tower — Mail, Messages, Video & SSO">
+  <TowerWorkspace client:load initialPathname={Astro.url.pathname} />
+</Layout>

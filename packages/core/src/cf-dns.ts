@@ -40,6 +40,8 @@ export interface ProvisionCloudflareDomainDnsOptions {
   acknowledgeConflict?: boolean;
   conflictHash?: string;
   enableInboundRouting?: boolean;
+  /** When `enableInboundRouting` is true, routes Email Routing catch-all mail to this Cloudflare Worker name. */
+  catchAllWorkerName?: string;
   onBeforeMutate?: (snapshot: CloudflarePreMutationSnapshot) => Promise<void> | void;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -54,6 +56,7 @@ export interface ProvisionCloudflareDomainDnsResult {
   createdRecords: CloudflareDnsRecord[];
   conflicts: CloudflareDnsRecord[];
   conflictHash?: string;
+  catchAllWorkerConfigured?: boolean;
   errors: string[];
   message?: string;
 }
@@ -669,7 +672,9 @@ export async function provisionCloudflareDomainDns(
     }
   }
 
-  // 8. Enable Cloudflare Email Routing FIRST, and only delete old conflicting MX records AFTER enabling succeeds.
+  // 8. Enable Cloudflare Email Routing FIRST, only delete old conflicting MX records AFTER enabling succeeds,
+  //    and optionally configure the Email Routing catch-all rule to forward inbound mail to the Tower Worker.
+  let catchAllWorkerConfigured = false;
   if (options.enableInboundRouting) {
     const enableRes = await cfRequest<unknown>(
       fetchImpl,
@@ -681,18 +686,42 @@ export async function provisionCloudflareDomainDns(
     );
     if (!enableRes.ok) {
       errors.push(enableRes.error);
-    } else if (existingMx.length > 0 && options.acknowledgeConflict === true) {
-      for (const conflictRec of existingMx) {
-        if (!conflictRec.id) continue;
-        const delRes = await cfRequest<unknown>(
+    } else {
+      if (existingMx.length > 0 && options.acknowledgeConflict === true) {
+        for (const conflictRec of existingMx) {
+          if (!conflictRec.id) continue;
+          const delRes = await cfRequest<unknown>(
+            fetchImpl,
+            apiToken,
+            "DELETE",
+            `/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(conflictRec.id)}`,
+            timeoutMs,
+          );
+          if (!delRes.ok) {
+            errors.push(delRes.error);
+          }
+        }
+      }
+
+      const workerName = options.catchAllWorkerName?.trim();
+      if (workerName) {
+        const catchAllRes = await cfRequest<unknown>(
           fetchImpl,
           apiToken,
-          "DELETE",
-          `/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(conflictRec.id)}`,
+          "PUT",
+          `/zones/${encodeURIComponent(zoneId)}/email/routing/rules/catch_all`,
           timeoutMs,
+          {
+            actions: [{ type: "worker", value: [workerName] }],
+            enabled: true,
+            matchers: [{ type: "all" }],
+            name: "Route inbound email to Cockpit Tower Worker",
+          },
         );
-        if (!delRes.ok) {
-          errors.push(delRes.error);
+        if (catchAllRes.ok) {
+          catchAllWorkerConfigured = true;
+        } else {
+          errors.push(catchAllRes.error);
         }
       }
     }
@@ -705,6 +734,7 @@ export async function provisionCloudflareDomainDns(
     createdRecords,
     conflicts: [],
     ...(conflictHash ? { conflictHash } : {}),
+    ...(options.catchAllWorkerName?.trim() ? { catchAllWorkerConfigured } : {}),
     errors,
   };
 }

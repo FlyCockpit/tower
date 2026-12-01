@@ -3770,6 +3770,12 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           ? raw.acknowledgedConflictHash.trim()
           : undefined;
     const enableInboundRouting = raw.enableInboundRouting === true;
+    const catchAllWorkerName =
+      typeof raw.catchAllWorkerName === "string"
+        ? raw.catchAllWorkerName.trim() || undefined
+        : enableInboundRouting
+          ? "flycockpit-tower"
+          : undefined;
 
     // Persist pre-mutation snapshot BEFORE any Cloudflare DNS write happens.
     let preMutationSnapshotId: string | null = null;
@@ -3783,6 +3789,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       acknowledgeConflict,
       conflictHash,
       enableInboundRouting,
+      catchAllWorkerName,
       onBeforeMutate: async (snap) => {
         const created = await repos.mail.createCloudflareDnsSnapshot({
           domainId: domain.id,
@@ -3846,6 +3853,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         priorRecords: result.priorRecords,
         conflicts: result.conflicts,
         ...(result.conflictHash ? { conflictHash: result.conflictHash } : {}),
+        ...(typeof result.catchAllWorkerConfigured === "boolean"
+          ? { catchAllWorkerConfigured: result.catchAllWorkerConfigured }
+          : {}),
         errors: result.errors,
         snapshotId: snapshot.id,
         ...(result.message ? { message: result.message } : {}),

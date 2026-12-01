@@ -100,6 +100,7 @@ export interface TowerEnvBindings {
   TOWER_AUTH_SECRET?: string;
   TOWER_APP_NAME?: string;
   TOWER_PRIMARY_DOMAIN?: string;
+  TOWER_MAIL_DOMAIN?: string;
   CF_REALTIME_APP_ID?: string;
   CF_REALTIME_API_TOKEN?: string;
   IMAP_GATEWAY_HOST?: string;

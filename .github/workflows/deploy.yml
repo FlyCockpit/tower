@@ -92,7 +92,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_D1_DATABASE_ID: ${{ vars.CF_D1_DATABASE_ID }}
           TOWER_PRIMARY_DOMAIN: ${{ vars.TOWER_PRIMARY_DOMAIN }}
+          TOWER_MAIL_DOMAIN: ${{ vars.TOWER_MAIL_DOMAIN }}
           TOWER_APP_NAME: ${{ vars.TOWER_APP_NAME }}
+          AWS_SES_REGION: ${{ vars.AWS_SES_REGION }}
         run: |
           node --input-type=module <<'EOF'
           import { execFileSync } from "node:child_process";
@@ -162,7 +164,9 @@ jobs:
           }
 
           const primaryDomain = (process.env.TOWER_PRIMARY_DOMAIN ?? "").trim();
+          const mailDomain = (process.env.TOWER_MAIL_DOMAIN ?? "").trim();
           const appName = (process.env.TOWER_APP_NAME ?? "").trim();
+          const awsSesRegion = (process.env.AWS_SES_REGION ?? "").trim();
           const injections = [];
           if (primaryDomain && !/"routes"\s*:/.test(updated)) {
             injections.push(
@@ -172,7 +176,9 @@ jobs:
           }
           const runtimeVars = {};
           if (primaryDomain) runtimeVars.TOWER_PRIMARY_DOMAIN = primaryDomain;
+          if (mailDomain) runtimeVars.TOWER_MAIL_DOMAIN = mailDomain;
           if (appName) runtimeVars.TOWER_APP_NAME = appName;
+          if (awsSesRegion) runtimeVars.AWS_SES_REGION = awsSesRegion;
           if (Object.keys(runtimeVars).length > 0 && !/"vars"\s*:/.test(updated)) {
             injections.push(`  "vars": ${JSON.stringify(runtimeVars)}`);
           }
@@ -219,6 +225,12 @@ jobs:
           VAPID_PUBLIC_KEY: ${{ vars.VAPID_PUBLIC_KEY || secrets.VAPID_PUBLIC_KEY }}
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           VAPID_SUBJECT: ${{ vars.VAPID_SUBJECT || secrets.VAPID_SUBJECT }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          AWS_SES_ACCESS_KEY_ID: ${{ secrets.AWS_SES_ACCESS_KEY_ID }}
+          AWS_SES_SECRET_ACCESS_KEY: ${{ secrets.AWS_SES_SECRET_ACCESS_KEY }}
+          CF_REALTIME_APP_ID: ${{ secrets.CF_REALTIME_APP_ID || vars.CF_REALTIME_APP_ID }}
+          CF_REALTIME_API_TOKEN: ${{ secrets.CF_REALTIME_API_TOKEN }}
+          TOWER_GATEWAY_HMAC_SECRET: ${{ secrets.TOWER_GATEWAY_HMAC_SECRET }}
         run: |
           node --input-type=module <<'EOF'
           import { execFileSync } from "node:child_process";
@@ -231,6 +243,12 @@ jobs:
             "VAPID_PUBLIC_KEY",
             "VAPID_PRIVATE_KEY",
             "VAPID_SUBJECT",
+            "RESEND_API_KEY",
+            "AWS_SES_ACCESS_KEY_ID",
+            "AWS_SES_SECRET_ACCESS_KEY",
+            "CF_REALTIME_APP_ID",
+            "CF_REALTIME_API_TOKEN",
+            "TOWER_GATEWAY_HMAC_SECRET",
           ];
 
           const payload = {};
@@ -253,3 +271,51 @@ jobs:
             stdio: ["pipe", "inherit", "inherit"],
           });
           EOF
+
+      - name: Configure primary mail domain DNS & Email Routing (optional)
+        if: steps.cf_check.outputs.ready == 'true' && vars.TOWER_MAIL_DOMAIN != ''
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TOWER_MAIL_DOMAIN: ${{ vars.TOWER_MAIL_DOMAIN }}
+          TOWER_MAIL_ZONE_ID: ${{ vars.TOWER_MAIL_ZONE_ID }}
+        run: |
+          args=(--mail-only --mail-domain "$TOWER_MAIL_DOMAIN")
+          if [ -n "$TOWER_MAIL_ZONE_ID" ]; then
+            args+=(--mail-zone-id "$TOWER_MAIL_ZONE_ID")
+          fi
+          set +e
+          pnpm provision:cf -- "${args[@]}"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            {
+              echo "### Mail Domain DNS & Email Routing"
+              echo "Configured Cloudflare Email Routing (catch-all -> Worker), SPF, and DMARC for \`$TOWER_MAIL_DOMAIN\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" -eq 2 ]; then
+            echo "::warning::Pre-existing non-Cloudflare MX records detected on $TOWER_MAIL_DOMAIN; skipping Email Routing overwrite."
+            {
+              echo "### Mail Domain DNS & Email Routing (Action Required: MX Conflict)"
+              echo "Pre-existing non-Cloudflare MX records were detected on \`$TOWER_MAIL_DOMAIN\`. The Worker deployment succeeded, and existing MX records were left untouched."
+              echo ""
+              echo "To confirm replacing them with Cloudflare Email Routing, run locally with the conflict hash printed in the step logs:"
+              echo '```bash'
+              echo "pnpm provision:cf -- --mail-only --mail-domain $TOWER_MAIL_DOMAIN --acknowledge-mx-conflict <hash>"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          else
+            echo "::warning::Mail domain DNS & Email Routing step failed (exit $status); Worker deployment still succeeded."
+            {
+              echo "### Mail Domain DNS & Email Routing (Skipped / Manual Setup Needed)"
+              echo "Automatic Email Routing & DNS setup for \`$TOWER_MAIL_DOMAIN\` exited with code \`$status\`. The Worker deployment still succeeded."
+              echo ""
+              echo "If your deploy token intentionally omits \`Zone:Read\`, \`DNS:Edit\`, or \`Email Routing Rules:Edit\`, run locally with a zone-scoped token:"
+              echo '```bash'
+              echo "pnpm provision:cf -- --mail-only --mail-domain $TOWER_MAIL_DOMAIN"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi

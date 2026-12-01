@@ -49,6 +49,9 @@
     { "binding": "ARCHIVE_BUCKET", "bucket_name": "tower-archive" },
     { "binding": "BACKUP_BUCKET", "bucket_name": "tower-backups" }
   ],
+  "send_email": [
+    { "name": "SEND_EMAIL" }
+  ],
   // Provisioned idempotently by `scripts/provision-cf.mjs` before `wrangler deploy`.
   "queues": {
     "producers": [

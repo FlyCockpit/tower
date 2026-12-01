@@ -124,8 +124,8 @@ function isOutboundTransportReady(
     const hasCreds =
       hasStoredSecret ||
       hasNonEmptyRecordField(transport.config, ["secretAccessKey", "secret_access_key"]) ||
-      (hasNonEmptyRecordField(envRec, ["AWS_ACCESS_KEY_ID"]) &&
-        hasNonEmptyRecordField(envRec, ["AWS_SECRET_ACCESS_KEY"]));
+      (hasNonEmptyRecordField(envRec, ["AWS_ACCESS_KEY_ID", "AWS_SES_ACCESS_KEY_ID"]) &&
+        hasNonEmptyRecordField(envRec, ["AWS_SECRET_ACCESS_KEY", "AWS_SES_SECRET_ACCESS_KEY"]));
     const hasConfig =
       hasNonEmptyRecordField(transport.config, ["region", "accessKeyId", "access_key_id"]) ||
       hasNonEmptyRecordField(envRec, ["AWS_REGION", "AWS_SES_REGION"]);
@@ -895,6 +895,88 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
       createdBy: user.id,
     });
 
+    // Auto-wire a default outbound mail transport from Worker environment bindings/secrets
+    // when no transport has been configured yet. Credentials are also sealed into
+    // `secretEnvelopeJson` using `transport:<id>` AAD so the Worker queue consumer can unwrap
+    // and dispatch outbound mail immediately without manual Admin UI setup.
+    const existingTransports = await repos.ops.listOutboundTransports();
+    if (existingTransports.length === 0) {
+      const resendApiKey =
+        typeof envRec.RESEND_API_KEY === "string" ? envRec.RESEND_API_KEY.trim() : "";
+      const hasEdgeEmailBinding = Boolean(envRec.SEND_EMAIL);
+      const awsSesAccessKeyId =
+        typeof envRec.AWS_SES_ACCESS_KEY_ID === "string" ? envRec.AWS_SES_ACCESS_KEY_ID.trim() : "";
+      const awsSesSecretAccessKey =
+        typeof envRec.AWS_SES_SECRET_ACCESS_KEY === "string"
+          ? envRec.AWS_SES_SECRET_ACCESS_KEY.trim()
+          : "";
+      const awsSesRegion =
+        (typeof envRec.AWS_SES_REGION === "string" ? envRec.AWS_SES_REGION.trim() : "") ||
+        "us-east-1";
+
+      const sealTransportSecrets = async (
+        transportId: string,
+        secrets: Record<string, string>,
+      ): Promise<string | null> => {
+        try {
+          const encKey = await runtime.getEncryptionKey();
+          const sealed = await sealAesGcm(
+            encKey,
+            "kek_v1",
+            JSON.stringify(secrets),
+            `transport:${transportId}`,
+          );
+          return JSON.stringify(sealed);
+        } catch {
+          return null;
+        }
+      };
+
+      if (resendApiKey) {
+        const transportId = createId("trn");
+        const secretEnvelopeJson = await sealTransportSecrets(transportId, {
+          apiKey: resendApiKey,
+        });
+        await repos.ops.createOutboundTransport({
+          id: transportId,
+          name: "Resend (Env)",
+          kind: "resend",
+          secretRef: "env:RESEND_API_KEY",
+          secretEnvelopeJson,
+          isDefault: true,
+          dataResidencyAccepted: true,
+        });
+      } else if (hasEdgeEmailBinding) {
+        await repos.ops.createOutboundTransport({
+          name: "Cloudflare Email Service",
+          kind: "edge_email",
+          isDefault: true,
+          dataResidencyAccepted: true,
+        });
+      } else if (awsSesAccessKeyId && awsSesSecretAccessKey) {
+        const transportId = createId("trn");
+        const secretEnvelopeJson = await sealTransportSecrets(transportId, {
+          accessKeyId: awsSesAccessKeyId,
+          secretAccessKey: awsSesSecretAccessKey,
+        });
+        await repos.ops.createOutboundTransport({
+          id: transportId,
+          name: "AWS SES (Env)",
+          kind: "aws_ses",
+          config: { region: awsSesRegion },
+          secretRef: "env:AWS_SES",
+          secretEnvelopeJson,
+          isDefault: true,
+          dataResidencyAccepted: true,
+        });
+      }
+    }
+
+    const configuredTransports = await repos.ops.listOutboundTransports();
+    const hasReadyOutboundTransport = configuredTransports.some((t) =>
+      isOutboundTransportReady(t, env),
+    );
+
     const rawSessionToken = generateOpaqueToken("ses");
     const tokenHash = await sha256Hex(rawSessionToken);
     const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
@@ -938,6 +1020,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
         },
         session: { id: session.id, expiresAt: session.expiresAt, mfaMethods: session.mfaMethods },
         mailbox: { id: mailbox.id, address: `${mailbox.localPart}@${domain.hostname}` },
+        mailSetup: {
+          primaryDomain: domain.hostname,
+          hasReadyOutboundTransport,
+        },
       },
       201,
     );
@@ -1420,7 +1506,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     const isDemoMode = runtime.isDemoAllowed();
     const otpQueue = getEmailOtpQueue(env);
     const transports = await repos.ops.listOutboundTransports();
-    const hasReadyTransport = transports.some((t) => isOutboundTransportReady(t, env));
+    const hasSendEmailBinding = Boolean((env as Record<string, unknown>).SEND_EMAIL);
+    const hasReadyTransport =
+      transports.some((t) => isOutboundTransportReady(t, env)) ||
+      (transports.length === 0 && hasSendEmailBinding);
 
     let dispatched = false;
     if (otpQueue && hasReadyTransport) {
@@ -2562,7 +2651,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     const isDemoMode = runtime.isDemoAllowed();
     const otpQueue = getEmailOtpQueue(env);
     const transports = await repos.ops.listOutboundTransports();
-    const hasReadyTransport = transports.some((t) => isOutboundTransportReady(t, env));
+    const hasSendEmailBinding = Boolean((env as Record<string, unknown>).SEND_EMAIL);
+    const hasReadyTransport =
+      transports.some((t) => isOutboundTransportReady(t, env)) ||
+      (transports.length === 0 && hasSendEmailBinding);
 
     // SEC-09: Outside explicit dev/demo mode, require BOTH OUTBOUND_MAIL_QUEUE AND at least one
     // ready outbound transport (e.g. SEND_EMAIL bound for edge_email, or configured SES/Resend)
@@ -3791,7 +3883,10 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
     const env = runtime.getEnv();
     const mailQueue = getEmailOtpQueue(env);
     const transports = await repos.ops.listOutboundTransports();
-    const hasReadyTransport = transports.some((t) => isOutboundTransportReady(t, env));
+    const hasSendEmailBinding = Boolean((env as Record<string, unknown>).SEND_EMAIL);
+    const hasReadyTransport =
+      transports.some((t) => isOutboundTransportReady(t, env)) ||
+      (transports.length === 0 && hasSendEmailBinding);
     let dispatched = false;
     if (mailQueue && hasReadyTransport) {
       const appName = env.TOWER_APP_NAME || "Cockpit Tower";

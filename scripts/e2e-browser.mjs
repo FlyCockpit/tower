@@ -288,7 +288,8 @@ async function waitForCondition(predicateExpr, options = {}) {
 async function waitForWorkspaceReady(expectedUserName = ADMIN_DISPLAY_NAME) {
   await waitForCondition(
     `(() => {
-      if (window.location.pathname !== "/") return false;
+      const p = window.location.pathname;
+      if (p.startsWith("/login") || p.startsWith("/oauth-consent")) return false;
       const text = document.body?.innerText ?? "";
       if (text.includes("Loading Cockpit Tower workspace")) return false;
       return text.includes(${JSON.stringify(expectedUserName)}) && Boolean(document.querySelector('aside[aria-label="Primary navigation"]'));
@@ -316,7 +317,10 @@ async function waitForBodyText(needle, label = `body text "${needle}"`) {
 }
 
 async function switchWorkspaceSection(sectionTitle) {
-  ab(["click", `aside[aria-label="Primary navigation"] button[title="${sectionTitle}"]`]);
+  ab([
+    "click",
+    `aside[aria-label="Primary navigation"] a[title="${sectionTitle}"], aside[aria-label="Primary navigation"] button[title="${sectionTitle}"]`,
+  ]);
   await sleep(150);
 }
 
@@ -602,8 +606,9 @@ async function runScenario2() {
     { timeoutMs: 15_000, label: "compose dialog close after send" },
   );
 
-  // Switch to Sent folder pill and verify message appears
-  ab(["find", "role", "button", "click", "--name", "Sent"]);
+  // Switch to Sent folder pill and verify URL + message appear
+  ab(["find", "role", "link", "click", "--name", "Sent"]);
+  await waitForPath("/mail/sent", "URL updated to /mail/sent");
   await waitForCondition(
     `(document.querySelector('section[aria-label="Message list"]')?.innerText ?? "").includes(${JSON.stringify(MAIL_SUBJECT)})`,
     { timeoutMs: 15_000, label: `sent mail "${MAIL_SUBJECT}" in Sent folder` },
@@ -616,11 +621,10 @@ async function runScenario2() {
     { timeoutMs: 15_000, label: "starred message indicator" },
   );
 
-  // Reload page and confirm persistence in D1 + lazy body fetch on click
+  // Reload page and confirm we stay on /mail/sent + persistence in D1 + lazy body fetch on click
   ab(["reload"]);
   await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
-
-  ab(["find", "role", "button", "click", "--name", "Sent"]);
+  await waitForPath("/mail/sent", "persisted /mail/sent URL after reload");
   await waitForCondition(
     `(document.querySelector('section[aria-label="Message list"]')?.innerText ?? "").includes(${JSON.stringify(MAIL_SUBJECT)})`,
     { timeoutMs: 15_000, label: `persisted mail "${MAIL_SUBJECT}" after reload` },
@@ -701,14 +705,19 @@ async function runScenario3() {
     { timeoutMs: 15_000, label: "#general and secondary channel in sidebar" },
   );
 
-  // Switch to secondary channel and back to #general
-  ab(["find", "role", "button", "click", "--name", CHAT_SECONDARY_CHANNEL]);
+  // Switch to secondary channel and back to #general (verifying /chat/:slug URL sync)
+  ab(["find", "role", "link", "click", "--name", CHAT_SECONDARY_CHANNEL]);
+  await waitForPath(
+    `/chat/${CHAT_SECONDARY_CHANNEL}`,
+    `URL updated to /chat/${CHAT_SECONDARY_CHANNEL}`,
+  );
   await waitForCondition(
     `(document.querySelector('section[aria-label="Conversation"] h2')?.textContent ?? "").includes(${JSON.stringify(`#${CHAT_SECONDARY_CHANNEL}`)})`,
     { timeoutMs: 10_000, label: `switch to #${CHAT_SECONDARY_CHANNEL}` },
   );
 
-  ab(["find", "role", "button", "click", "--name", "general"]);
+  ab(["find", "role", "link", "click", "--name", "general"]);
+  await waitForPath("/chat/general", "URL updated to /chat/general");
   await waitForCondition(
     '(document.querySelector(\'section[aria-label="Conversation"] h2\')?.textContent ?? "").includes("#general")',
     { timeoutMs: 10_000, label: "switch back to #general" },
@@ -759,7 +768,7 @@ async function runScenario3() {
     "Boolean(document.querySelector('aside[aria-label=\"Channels and direct messages\"]'))",
     { label: "ChatView sidebar after reload" },
   );
-  ab(["find", "role", "button", "click", "--name", "general"]);
+  ab(["find", "role", "link", "click", "--name", "general"]);
 
   await waitForCondition(
     `(() => {
@@ -805,7 +814,9 @@ async function runScenario4() {
 
   // 2. Settings section: recovery email anti-lockout guard + valid save
   await switchWorkspaceSection("Settings");
+  await waitForPath("/settings/security", "URL updated to /settings/security");
   await waitForBodyText("Email OTP 2FA (Recovery Address)", "Settings Security tab");
+  await sleep(350);
 
   // Attempt setting recovery email to own mailbox -> must show anti-lockout error
   ab(["find", "label", "Verified secondary / recovery email", "fill", ADMIN_EMAIL]);
@@ -854,12 +865,12 @@ async function runScenario4() {
     { timeoutMs: 15_000, label: "mail signature persisted via API" },
   );
 
-  // Reload Settings and verify signature hydrates from D1
+  // Reload directly on /settings/mail and verify URL + signature hydrate from D1
+  await waitForPath("/settings/mail", "URL updated to /settings/mail");
   ab(["reload"]);
   await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
-  await switchWorkspaceSection("Settings");
-  await waitForBodyText("Email OTP 2FA (Recovery Address)", "Settings reloaded");
-  ab(["find", "role", "tab", "click", "--name", "Mail & Notifications"]);
+  await waitForPath("/settings/mail", "persisted /settings/mail URL after reload");
+  await waitForBodyText("Email Signature", "Settings Mail tab hydrated directly on /settings/mail");
 
   await waitForCondition(
     `(() => {
@@ -1029,11 +1040,26 @@ async function runScenario7(baseUrl) {
   await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
 
   await switchWorkspaceSection("Admin");
+  await waitForPath("/admin/overview", "URL updated to /admin/overview");
   await waitForBodyText("Admin, Deliverability & Compliance Console", "Admin console heading");
 
-  // Open Compliance & DLP tab
+  // Open Compliance & DLP tab and verify URL update + reload + Back button
   ab(["find", "role", "tab", "click", "--name", "Compliance & DLP"]);
+  await waitForPath("/admin/compliance", "URL updated to /admin/compliance");
   await waitForBodyText("Append-Only Audit Log (SHA-256 Hash-Chained)", "Audit log section");
+
+  // Reload directly on /admin/compliance
+  ab(["reload"]);
+  await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
+  await waitForPath("/admin/compliance", "persisted /admin/compliance URL after reload");
+  await waitForBodyText("Append-Only Audit Log (SHA-256 Hash-Chained)", "Audit log after reload");
+
+  // Verify browser Back returns to /admin/overview, then Forward returns to /admin/compliance
+  ab(["eval", "window.history.back()"]);
+  await waitForPath("/admin/overview", "history.back() returned to /admin/overview");
+  ab(["eval", "window.history.forward()"]);
+  await waitForPath("/admin/compliance", "history.forward() returned to /admin/compliance");
+  await waitForBodyText("Append-Only Audit Log (SHA-256 Hash-Chained)", "Audit log after forward");
 
   // Click Verify Chain and assert valid chain status badge
   ab(["find", "role", "button", "click", "--name", "Verify Chain"]);
@@ -1078,7 +1104,7 @@ async function runScenario8(baseUrl) {
       path: "/",
       waitFn: () =>
         waitForCondition(
-          'window.location.pathname === "/" && !(document.body?.innerText ?? "").includes("Loading Cockpit Tower workspace") && Boolean(document.querySelector(\'nav[data-bottom-nav=""]\'))',
+          '(!window.location.pathname.startsWith("/login")) && !(document.body?.innerText ?? "").includes("Loading Cockpit Tower workspace") && Boolean(document.querySelector(\'nav[data-bottom-nav=""]\'))',
           { timeoutMs: 20_000, label: "/ mobile workspace hydration" },
         ),
     },

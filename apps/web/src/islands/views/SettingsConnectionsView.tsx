@@ -10,7 +10,6 @@ import {
   SectionHeader,
   Select,
   Switch,
-  TabButton,
   Tabs,
   Textarea,
 } from "@tower/ui";
@@ -53,8 +52,15 @@ import {
   Users,
 } from "lucide-react";
 import { type ChangeEvent, type SyntheticEvent, useEffect, useState } from "react";
+import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 
 export type SettingsTab = "security" | "connections" | "mail";
+
+const SETTINGS_TAB_LINK_BASE_CLASS =
+  "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+const SETTINGS_TAB_LINK_ACTIVE_CLASS = "bg-card text-foreground shadow-xs ring-1 ring-border";
+const SETTINGS_TAB_LINK_INACTIVE_CLASS =
+  "text-muted-foreground hover:bg-background/60 hover:text-foreground";
 
 export interface MailboxOption {
   id: string;
@@ -81,6 +87,9 @@ export interface SettingsConnectionsViewProps {
   imapGatewayHost?: string | null;
   smtpGatewayHost?: string | null;
   initialTab?: SettingsTab;
+  activeTab?: SettingsTab;
+  onSelectTab?: (tab: SettingsTab) => void;
+  onNavigateToAdminDomains?: () => void;
   onEnablePush?: () => Promise<void> | void;
   onNotify?: (message: string, tone?: "success" | "error" | "info" | "warning") => void;
 }
@@ -509,9 +518,17 @@ export function SettingsConnectionsView({
   imapGatewayHost,
   smtpGatewayHost,
   initialTab = "security",
+  activeTab: activeTabProp,
+  onSelectTab,
+  onNavigateToAdminDomains,
   onNotify,
 }: SettingsConnectionsViewProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [internalTab, setInternalTab] = useState<SettingsTab>(activeTabProp ?? initialTab);
+  const activeTab = activeTabProp ?? internalTab;
+  const selectTab = (nextTab: SettingsTab) => {
+    setInternalTab(nextTab);
+    onSelectTab?.(nextTab);
+  };
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const emitNotice = (message: string, tone?: "success" | "error" | "info" | "warning") => {
@@ -590,6 +607,7 @@ export function SettingsConnectionsView({
   const [recoveryVerifyCode, setRecoveryVerifyCode] = useState("");
   const [recoveryVerifyError, setRecoveryVerifyError] = useState<string | null>(null);
   const [recoveryVerifying, setRecoveryVerifying] = useState(false);
+  const [recoveryDispatchBlocked, setRecoveryDispatchBlocked] = useState(false);
 
   const [sessions, setSessions] = useState<SessionRecord[]>([
     {
@@ -1849,15 +1867,26 @@ export function SettingsConnectionsView({
           recoveryEmailVerified?: boolean;
           verificationChallengeId?: string | null;
           challengeId?: string | null;
+          dispatched?: boolean;
         } | null;
         const savedEmail = data?.recoveryEmail ?? cleaned;
         const isVerified = data?.recoveryEmailVerified === true;
         const challengeId = data?.verificationChallengeId ?? data?.challengeId ?? null;
+        const dispatchBlocked = data?.dispatched === false;
 
         setRecoveryEmailError(null);
         setRecoveryEmail(savedEmail);
         setRecoveryEmailEnabled(isVerified);
-        if (!isVerified && challengeId) {
+        setRecoveryDispatchBlocked(dispatchBlocked);
+        if (!isVerified && dispatchBlocked) {
+          setRecoveryVerificationChallengeId(null);
+          setRecoveryVerifyCode("");
+          setRecoveryVerifyError(null);
+          emitNotice(
+            `Recovery email saved (${savedEmail}), but no outbound mail transport is configured yet — no verification code was sent.`,
+            "warning",
+          );
+        } else if (!isVerified && challengeId) {
           setRecoveryVerificationChallengeId(challengeId);
           setRecoveryVerifyCode("");
           setRecoveryVerifyError(null);
@@ -1881,6 +1910,7 @@ export function SettingsConnectionsView({
 
       if (res.status !== 404 && res.status !== 503) {
         const errMsg = await readApiError(res, "Unable to update recovery email.");
+        setRecoveryDispatchBlocked(false);
         setRecoveryEmailError(errMsg);
         emitNotice(errMsg, "error");
         return;
@@ -3672,18 +3702,63 @@ export function SettingsConnectionsView({
       />
 
       <Tabs label="Settings sections">
-        <TabButton active={activeTab === "security"} onClick={() => setActiveTab("security")}>
+        <a
+          role="tab"
+          aria-selected={activeTab === "security"}
+          href={buildWorkspacePath({ section: "settings", settingsTab: "security" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectTab("security");
+          }}
+          className={cn(
+            SETTINGS_TAB_LINK_BASE_CLASS,
+            activeTab === "security"
+              ? SETTINGS_TAB_LINK_ACTIVE_CLASS
+              : SETTINGS_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <ShieldCheck className="size-4" aria-hidden="true" />
           <span>Security &amp; 2FA</span>
-        </TabButton>
-        <TabButton active={activeTab === "connections"} onClick={() => setActiveTab("connections")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={activeTab === "connections"}
+          href={buildWorkspacePath({ section: "settings", settingsTab: "connections" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectTab("connections");
+          }}
+          className={cn(
+            SETTINGS_TAB_LINK_BASE_CLASS,
+            activeTab === "connections"
+              ? SETTINGS_TAB_LINK_ACTIVE_CLASS
+              : SETTINGS_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <KeyRound className="size-4" aria-hidden="true" />
           <span>Connections &amp; Clients</span>
-        </TabButton>
-        <TabButton active={activeTab === "mail"} onClick={() => setActiveTab("mail")}>
+        </a>
+        <a
+          role="tab"
+          aria-selected={activeTab === "mail"}
+          href={buildWorkspacePath({ section: "settings", settingsTab: "mail" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectTab("mail");
+          }}
+          className={cn(
+            SETTINGS_TAB_LINK_BASE_CLASS,
+            activeTab === "mail"
+              ? SETTINGS_TAB_LINK_ACTIVE_CLASS
+              : SETTINGS_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
           <Mail className="size-4" aria-hidden="true" />
           <span>Mail &amp; Notifications</span>
-        </TabButton>
+        </a>
       </Tabs>
 
       {/* One-time secret reveal banner */}
@@ -3957,6 +4032,37 @@ export function SettingsConnectionsView({
                 {recoveryEmailSaving ? "Saving…" : "Verify & Save"}
               </Button>
             </form>
+
+            {recoveryDispatchBlocked && !recoveryEmailEnabled ? (
+              <div
+                role="status"
+                className="mt-4 flex items-start gap-2.5 rounded-xl border border-state-warning/40 bg-state-warning-bg p-3.5 text-xs text-foreground"
+              >
+                <AlertTriangle
+                  className="mt-0.5 size-4 shrink-0 text-state-warning"
+                  aria-hidden="true"
+                />
+                <p className="min-w-0 leading-relaxed">
+                  Recovery email saved, but no outbound mail transport is configured yet — no
+                  verification code was sent. Configure Resend, AWS SES, or Cloudflare Email Service
+                  in{" "}
+                  <a
+                    href="/admin/domains"
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      if (onNavigateToAdminDomains) {
+                        e.preventDefault();
+                        onNavigateToAdminDomains();
+                      }
+                    }}
+                    className="font-semibold text-primary underline underline-offset-2 hover:text-primary/80"
+                  >
+                    Admin → Domains &amp; Deliverability
+                  </a>
+                  , then click <strong>Verify &amp; Save</strong> again.
+                </p>
+              </div>
+            ) : null}
 
             {recoveryVerificationChallengeId && !recoveryEmailEnabled ? (
               <form
