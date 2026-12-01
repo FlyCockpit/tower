@@ -4027,7 +4027,11 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const redacted = await Promise.all(
       transports.map((t) => redactTransportForResponse(runtime, t)),
     );
-    return c.json({ transports: redacted });
+    const envRec = runtime.getEnv() as Record<string, unknown>;
+    return c.json({
+      transports: redacted,
+      hasNativeSendEmailBinding: Boolean(envRec.SEND_EMAIL),
+    });
   };
 
   app.get("/api/v1/ops/transports", handleListTransports);

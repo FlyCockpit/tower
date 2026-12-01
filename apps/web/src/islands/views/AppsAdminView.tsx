@@ -3796,6 +3796,7 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
   const [expandedWebhookId, setExpandedWebhookId] = useState<string | null>(null);
   const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDeliveryItem[]>([]);
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
+  const [hasNativeSendEmailBinding, setHasNativeSendEmailBinding] = useState(false);
 
   const loadTabData = useCallback(async () => {
     setLoading(true);
@@ -3815,7 +3816,9 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
       apiJson<{ domains?: ManagedDomainItem[] }>("/api/v1/mail/domains"),
       apiJson<{ rules?: DomainRuleItem[] }>("/api/v1/mail/domain-rules"),
       apiJson<{ distributionLists?: DistributionListItem[] }>("/api/v1/mail/distribution-lists"),
-      apiJson<{ transports?: OutboundTransportItem[] }>("/api/v1/ops/transports"),
+      apiJson<{ transports?: OutboundTransportItem[]; hasNativeSendEmailBinding?: boolean }>(
+        "/api/v1/ops/transports",
+      ),
       apiJson<{ accounts?: TransactionalAccountItem[] }>("/api/v1/ops/transactional-accounts"),
       apiJson<{ suppressions?: Array<Record<string, unknown>> }>("/api/v1/ops/suppressions"),
       apiJson<{ reports?: DmarcReportItem[] }>("/api/v1/dmarc/reports"),
@@ -3842,7 +3845,10 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
     if (rulesRes.ok && Array.isArray(rulesRes.data?.rules)) setRules(rulesRes.data.rules);
     if (dlRes.ok && Array.isArray(dlRes.data?.distributionLists))
       setDistLists(dlRes.data.distributionLists);
-    if (trRes.ok && Array.isArray(trRes.data?.transports)) setTransports(trRes.data.transports);
+    if (trRes.ok && Array.isArray(trRes.data?.transports)) {
+      setTransports(trRes.data.transports);
+      setHasNativeSendEmailBinding(Boolean(trRes.data.hasNativeSendEmailBinding));
+    }
     if (txRes.ok && Array.isArray(txRes.data?.accounts)) setTxAccounts(txRes.data.accounts);
     if (supRes.ok && Array.isArray(supRes.data?.suppressions)) {
       setSuppressions(
@@ -5544,10 +5550,29 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
         </div>
 
         {transports.length === 0 ? (
-          <EmptyState
-            icon={<Send className="size-5" aria-hidden="true" />}
-            title="No outbound transports configured"
-          />
+          hasNativeSendEmailBinding ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-state-success/35 bg-state-success-bg px-4 py-3 text-xs text-foreground">
+              <div className="flex items-center gap-2.5">
+                <Send className="size-4 shrink-0 text-state-success" aria-hidden="true" />
+                <div>
+                  <div className="font-semibold text-foreground">
+                    Cloudflare Email Service (Native <code className="font-mono">SEND_EMAIL</code>{" "}
+                    Binding)
+                  </div>
+                  <div className="text-muted-foreground">
+                    Active default outbound sender on this Worker. Add a custom transport above only
+                    if you want to override or weight traffic across Resend or AWS SES.
+                  </div>
+                </div>
+              </div>
+              <Badge tone="success">Active Default</Badge>
+            </div>
+          ) : (
+            <EmptyState
+              icon={<Send className="size-5" aria-hidden="true" />}
+              title="No outbound transports configured"
+            />
+          )
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {transports.map((tr) => {

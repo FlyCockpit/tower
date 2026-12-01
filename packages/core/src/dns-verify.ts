@@ -7,6 +7,7 @@ import type {
 
 const CLOUDFLARE_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
 const DEFAULT_DKIM_SELECTOR = "tower";
+const CLOUDFLARE_EMAIL_DKIM_SELECTORS = ["cf2024-1", "cf2025-1", "cf2026-1"] as const;
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 30_000;
 
@@ -274,12 +275,28 @@ export async function verifyDomainDns(
       return spfEntries.length === 1;
     },
   );
-  const dkimRecord = evaluateTxtRecord(
+  let dkimRecord = evaluateTxtRecord(
     dkimHost,
     "v=DKIM1; k=rsa; p=<public-key>",
     dkimOutcome,
     (values) => values.some((v) => /^v=DKIM1(?:\s*;|\s|$)/i.test(v.trim())),
   );
+  if (dkimRecord.state === "missing" && selector === DEFAULT_DKIM_SELECTOR) {
+    for (const cfSelector of CLOUDFLARE_EMAIL_DKIM_SELECTORS) {
+      const cfDkimHost = `${cfSelector}._domainkey.${normalizedDomain}`;
+      const cfOutcome = await queryCloudflareDoh(cfDkimHost, "TXT", fetchImpl, timeoutMs);
+      const candidate = evaluateTxtRecord(
+        cfDkimHost,
+        "v=DKIM1; k=rsa; p=<public-key>",
+        cfOutcome,
+        (values) => values.some((v) => /^v=DKIM1(?:\s*;|\s|$)/i.test(v.trim())),
+      );
+      if (candidate.state === "verified") {
+        dkimRecord = candidate;
+        break;
+      }
+    }
+  }
   const dmarcRecord = evaluateTxtRecord(
     dmarcHost,
     `v=DMARC1; p=quarantine; rua=mailto:dmarc@${normalizedDomain}`,

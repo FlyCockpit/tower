@@ -189,4 +189,48 @@ describe("@tower/core DNS verification via Cloudflare DoH", () => {
     expect(result.status).toBe("pending");
     expect(result.lastCheckedAt).toBeTruthy();
   });
+
+  it("auto-detects Cloudflare Email Service DKIM selector (cf2024-1) when default tower selector is absent", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === "string" ? input : input.toString());
+      const name = parsed.searchParams.get("name");
+      const type = parsed.searchParams.get("type");
+      if (name === "flycockpit.app" && type === "MX") {
+        return jsonResponse({
+          Status: 0,
+          Answer: [{ type: 15, data: "15 route2.mx.cloudflare.net." }],
+        });
+      }
+      if (name === "flycockpit.app" && type === "TXT") {
+        return jsonResponse({
+          Status: 0,
+          Answer: [{ type: 16, data: '"v=spf1 include:_spf.mx.cloudflare.net ~all"' }],
+        });
+      }
+      if (name === "cf2024-1._domainkey.flycockpit.app" && type === "TXT") {
+        return jsonResponse({
+          Status: 0,
+          Answer: [
+            { type: 16, data: '"v=DKIM1; h=sha256; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"' },
+          ],
+        });
+      }
+      if (name === "_dmarc.flycockpit.app" && type === "TXT") {
+        return jsonResponse({
+          Status: 0,
+          Answer: [{ type: 16, data: '"v=DMARC1; p=quarantine; rua=mailto:dmarc@flycockpit.app"' }],
+        });
+      }
+      return jsonResponse({ Status: 3 });
+    };
+
+    const result = await verifyDomainDns("flycockpit.app", { fetchImpl: mockFetch });
+    expect(result.mx).toBe("verified");
+    expect(result.spf).toBe("verified");
+    expect(result.dkim).toBe("verified");
+    expect(result.dmarc).toBe("verified");
+    expect(result.records.find((r) => r.name === "cf2024-1._domainkey.flycockpit.app")?.state).toBe(
+      "verified",
+    );
+  });
 });

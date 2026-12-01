@@ -1008,25 +1008,37 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         if (transportsRes?.ok) {
           const data = (await transportsRes.json().catch(() => null)) as {
             transports?: Array<{ id?: string; enabled?: boolean }>;
+            hasNativeSendEmailBinding?: boolean;
           } | null;
           if (Array.isArray(data?.transports)) {
             const enabledCount = data.transports.filter((t) => t.enabled !== false).length;
-            missingTransport = enabledCount === 0;
+            missingTransport = enabledCount === 0 && !data.hasNativeSendEmailBinding;
           }
         }
 
         let unverifiedDns = false;
+        let resolvedMailDomain = primaryDomain;
         if (domainsRes?.ok) {
           const data = (await domainsRes.json().catch(() => null)) as {
             domains?: Array<{ hostname?: string; dnsAuditJson?: string }>;
           } | null;
           if (Array.isArray(data?.domains)) {
-            unverifiedDns = !isPrimaryDomainDnsVerified(data.domains, primaryDomain);
+            const primaryMailDomainEntry =
+              data.domains.find((d) => d.hostname?.toLowerCase() === primaryDomain.toLowerCase()) ??
+              data.domains[0];
+            if (primaryMailDomainEntry?.hostname) {
+              resolvedMailDomain = primaryMailDomainEntry.hostname;
+            }
+            unverifiedDns = !isPrimaryDomainDnsVerified(data.domains, resolvedMailDomain);
           }
         }
 
         if (missingTransport || unverifiedDns) {
-          setMailSetupBanner({ missingTransport, unverifiedDns, primaryDomain });
+          setMailSetupBanner({
+            missingTransport,
+            unverifiedDns,
+            primaryDomain: resolvedMailDomain,
+          });
         } else {
           setMailSetupBanner(null);
         }
@@ -1045,7 +1057,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     const controller = new AbortController();
     void refreshMailSetupReadiness(currentUserRole, workspacePrimaryDomain, controller.signal);
     return () => controller.abort();
-  }, [workspace, currentUserRole, workspacePrimaryDomain, refreshMailSetupReadiness]);
+  }, [workspace, section, currentUserRole, workspacePrimaryDomain, refreshMailSetupReadiness]);
 
   useEffect(() => {
     if (section !== "admin" || !canFetchAdminOverview(currentUserRole)) {
