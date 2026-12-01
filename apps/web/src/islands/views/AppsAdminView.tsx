@@ -3655,7 +3655,13 @@ function UsersMailboxesAdminTab({
 
 // ==================== TAB 3: DOMAINS & DELIVERABILITY ====================
 
-function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
+function DomainsDeliverabilityAdminTab({
+  onNotify,
+  onRefreshAdmin,
+}: {
+  onNotify: NotifyFn;
+  onRefreshAdmin?: () => Promise<void> | void;
+}) {
   const [loading, setLoading] = useState(true);
   const [domains, setDomains] = useState<ManagedDomainItem[]>([]);
   const [dnsByDomainId, setDnsByDomainId] = useState<Record<string, DomainDnsStatusView>>({});
@@ -3960,6 +3966,7 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
         `DNS verified for ${dom.hostname}: MX=${dnsView.mx}, SPF=${dnsView.spf}, DKIM=${dnsView.dkim}, DMARC=${dnsView.dmarc}.`,
         dnsView.mx === "verified" && dnsView.spf === "verified" ? "success" : "warning",
       );
+      void onRefreshAdmin?.();
     } else {
       onNotify(res.error ?? `DNS verification failed for ${dom.hostname}.`, "error");
     }
@@ -4761,7 +4768,13 @@ function DomainsDeliverabilityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">{domains.length} domains</Badge>
-          <Badge tone="neutral">{transports.length} transports</Badge>
+          <Badge tone={transports.length > 0 || hasNativeSendEmailBinding ? "success" : "neutral"}>
+            {transports.length > 0
+              ? `${transports.length} transports`
+              : hasNativeSendEmailBinding
+                ? "1 transport (Cloudflare Email)"
+                : "0 transports"}
+          </Badge>
           <Badge tone="neutral">{suppressions.length} suppressions</Badge>
           <Badge tone="neutral">{webhooks.length} webhooks</Badge>
         </div>
@@ -10788,7 +10801,7 @@ export function AppsAdminView({
       ) : adminTab === "users" ? (
         <UsersMailboxesAdminTab currentUserId={currentUserId} onNotify={onNotify} />
       ) : adminTab === "domains" ? (
-        <DomainsDeliverabilityAdminTab onNotify={onNotify} />
+        <DomainsDeliverabilityAdminTab onNotify={onNotify} onRefreshAdmin={onRefresh} />
       ) : adminTab === "security" ? (
         <IdentitySecurityAdminTab onNotify={onNotify} />
       ) : (

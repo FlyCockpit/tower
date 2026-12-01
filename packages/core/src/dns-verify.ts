@@ -6,6 +6,7 @@ import type {
 } from "@tower/contracts";
 
 const CLOUDFLARE_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
+const GOOGLE_DOH_ENDPOINT = "https://dns.google/resolve";
 const DEFAULT_DKIM_SELECTOR = "tower";
 const CLOUDFLARE_EMAIL_DKIM_SELECTORS = ["cf2024-1", "cf2025-1", "cf2026-1"] as const;
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -106,13 +107,16 @@ function extractMxExchangeHost(raw: string): string {
   return normalizeHostname(parts[0] ?? "");
 }
 
-async function queryCloudflareDoh(
+async function queryDohEndpoint(
+  endpoint: string,
   name: string,
   recordType: "MX" | "TXT",
   fetchImpl: typeof fetch,
   timeoutMs: number,
 ): Promise<DohQueryOutcome> {
-  const url = `${CLOUDFLARE_DOH_ENDPOINT}?name=${encodeURIComponent(name)}&type=${recordType}`;
+  const url = `${endpoint}?name=${encodeURIComponent(name)}&type=${recordType}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchImpl(url, {
       method: "GET",
@@ -120,7 +124,7 @@ async function queryCloudflareDoh(
         Accept: "application/dns-json",
       },
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: controller.signal,
     });
 
     if (!response.ok) {
@@ -153,7 +157,31 @@ async function queryCloudflareDoh(
     return { ok: true, values };
   } catch {
     return { ok: false };
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function queryCloudflareDoh(
+  name: string,
+  recordType: "MX" | "TXT",
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  allowFallback: boolean,
+): Promise<DohQueryOutcome> {
+  const primary = await queryDohEndpoint(
+    CLOUDFLARE_DOH_ENDPOINT,
+    name,
+    recordType,
+    fetchImpl,
+    timeoutMs,
+  );
+  if (primary.ok || !allowFallback) {
+    return primary;
+  }
+  // Cloudflare Workers can fail on same-network cloudflare-dns.com fetches (Error 1000 / 403);
+  // fall back to Google Public DoH when running with the live runtime fetch.
+  return queryDohEndpoint(GOOGLE_DOH_ENDPOINT, name, recordType, fetchImpl, timeoutMs);
 }
 
 function evaluateMxRecord(
@@ -249,6 +277,7 @@ export async function verifyDomainDns(
   const normalizedDomain = normalizeDomain(domain);
   const selector = (options.dkimSelector ?? DEFAULT_DKIM_SELECTOR).trim() || DEFAULT_DKIM_SELECTOR;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const allowDohFallback = options.fetchImpl === undefined;
   const rawTimeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timeoutMs =
     Number.isFinite(rawTimeout) && rawTimeout > 0
@@ -259,10 +288,10 @@ export async function verifyDomainDns(
   const dmarcHost = `_dmarc.${normalizedDomain}`;
 
   const [mxOutcome, spfOutcome, dkimOutcome, dmarcOutcome] = await Promise.all([
-    queryCloudflareDoh(normalizedDomain, "MX", fetchImpl, timeoutMs),
-    queryCloudflareDoh(normalizedDomain, "TXT", fetchImpl, timeoutMs),
-    queryCloudflareDoh(dkimHost, "TXT", fetchImpl, timeoutMs),
-    queryCloudflareDoh(dmarcHost, "TXT", fetchImpl, timeoutMs),
+    queryCloudflareDoh(normalizedDomain, "MX", fetchImpl, timeoutMs, allowDohFallback),
+    queryCloudflareDoh(normalizedDomain, "TXT", fetchImpl, timeoutMs, allowDohFallback),
+    queryCloudflareDoh(dkimHost, "TXT", fetchImpl, timeoutMs, allowDohFallback),
+    queryCloudflareDoh(dmarcHost, "TXT", fetchImpl, timeoutMs, allowDohFallback),
   ]);
 
   const mxRecord = evaluateMxRecord(normalizedDomain, mxOutcome, options.expectedMxHost);
@@ -284,7 +313,13 @@ export async function verifyDomainDns(
   if (dkimRecord.state === "missing" && selector === DEFAULT_DKIM_SELECTOR) {
     for (const cfSelector of CLOUDFLARE_EMAIL_DKIM_SELECTORS) {
       const cfDkimHost = `${cfSelector}._domainkey.${normalizedDomain}`;
-      const cfOutcome = await queryCloudflareDoh(cfDkimHost, "TXT", fetchImpl, timeoutMs);
+      const cfOutcome = await queryCloudflareDoh(
+        cfDkimHost,
+        "TXT",
+        fetchImpl,
+        timeoutMs,
+        allowDohFallback,
+      );
       const candidate = evaluateTxtRecord(
         cfDkimHost,
         "v=DKIM1; k=rsa; p=<public-key>",
