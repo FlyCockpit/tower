@@ -123,11 +123,13 @@ async function queryDohEndpoint(
       headers: {
         Accept: "application/dns-json",
       },
-      redirect: "error",
+      // Cloudflare Workers rejects `redirect: "error"` with a TypeError; use `"manual"`
+      // and treat any non-2xx (including 3xx redirects) as failed.
+      redirect: "manual",
       signal: controller.signal,
     });
 
-    if (!response.ok) {
+    if (response.redirected || (response.status >= 300 && response.status < 400) || !response.ok) {
       return { ok: false };
     }
 

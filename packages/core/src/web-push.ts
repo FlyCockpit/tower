@@ -211,9 +211,16 @@ export async function sendWebPush(
       Urgency: "high",
     },
     body,
-    redirect: "error",
+    // Cloudflare Workers rejects `redirect: "error"` with a TypeError; `"manual"` prevents
+    // following redirects and `response.ok` treats 3xx as failed.
+    redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   });
+
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, status: response.status, stale: false };
+  }
 
   return {
     ok: response.ok,

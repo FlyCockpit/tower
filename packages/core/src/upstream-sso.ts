@@ -210,7 +210,9 @@ export async function discoverOidcProvider(
     response = await fetchImpl(discoveryUrl, {
       method: "GET",
       headers: { Accept: "application/json" },
-      redirect: "error",
+      // Cloudflare Workers rejects `redirect: "error"` with a TypeError; `"manual"` +
+      // the explicit 3xx guard below blocks redirects identically.
+      redirect: "manual",
       signal: AbortSignal.timeout(OIDC_DISCOVERY_TIMEOUT_MS),
     });
   } catch (err) {

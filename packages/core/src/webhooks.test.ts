@@ -610,7 +610,7 @@ describe("@tower/core webhooks & provider feedback", () => {
       });
       expect(first.valid).toBe(true);
       expect(fetchCalls).toBe(1);
-      expect(seenRedirect).toBe("error");
+      expect(seenRedirect).toBe("manual");
       expect(seenSignal).toBeInstanceOf(AbortSignal);
 
       // Second verification within 1h TTL reuses cached PEM with zero extra fetches

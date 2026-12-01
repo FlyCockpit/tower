@@ -175,7 +175,9 @@ async function cfRequest<T>(
     const init: RequestInit = {
       method,
       headers,
-      redirect: "error",
+      // Cloudflare Workers rejects `redirect: "error"` with a TypeError; use `"manual"`
+      // and reject any 3xx redirect below via `!response.ok`.
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     };
     if (body !== undefined) {

@@ -430,7 +430,7 @@ export async function sendViaCloudflareEdge(
         to: recipients,
         raw: toBase64(rawBytes),
       }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -739,7 +739,7 @@ export async function sendViaAwsSesV2(
       method: "POST",
       headers: signed.headers,
       body: requestBody,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -906,7 +906,7 @@ export async function sendViaResend(
         ...(payload.idempotencyKey ? { "Idempotency-Key": payload.idempotencyKey } : {}),
       },
       body: requestBody,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {

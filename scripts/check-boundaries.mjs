@@ -128,6 +128,30 @@ if (existsSync(cargoLockPath)) {
   }
 }
 
+// 4. Cloudflare Workers (workerd) runtime compatibility: fetch() rejects `redirect: "error"` with a TypeError.
+// Worker runtime code must use `redirect: "manual"` and explicitly reject 3xx responses.
+const workerRuntimeDirs = [
+  join(ROOT, "packages/core/src"),
+  join(ROOT, "packages/api/src"),
+  join(ROOT, "apps/web/src"),
+];
+const forbiddenRedirectError = /\bredirect\s*:\s*["']error["']/;
+for (const dir of workerRuntimeDirs) {
+  if (!existsSync(dir)) continue;
+  for (const file of walk(dir)) {
+    if (!/\.(ts|tsx|mjs|js)$/.test(file) || /\.test\.(ts|tsx)$/.test(file)) continue;
+    const text = readFileSync(file, "utf8");
+    const hasRuntimeRedirectError = text
+      .split(/\r?\n/)
+      .some((line) => !/^\s*(\/\/|\*)/.test(line) && forbiddenRedirectError.test(line));
+    if (hasRuntimeRedirectError) {
+      errors.push(
+        `Cloudflare Workers incompatibility in ${file}: fetch() rejects redirect: "error"; use redirect: "manual" and reject 3xx responses`,
+      );
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error(`Boundary checks failed:\n${errors.map((e) => `  - ${e}`).join("\n")}`);
   process.exit(1);

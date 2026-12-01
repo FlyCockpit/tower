@@ -233,7 +233,7 @@ function normalizeIceServers(raw: unknown): RealtimeIceServer[] {
 
 /**
  * Generates short-lived ICE/TURN credentials from the Cloudflare Calls Managed Anycast TURN API.
- * Strictly enforces `ttlSeconds` within [60, 86400], fixed HTTPS endpoint, `redirect: "error"`, and 10s timeout.
+ * Strictly enforces `ttlSeconds` within [60, 86400], fixed HTTPS endpoint, `redirect: "manual"` (rejecting 3xx), and 10s timeout.
  */
 export async function fetchCloudflareTurnCredentials(
   config: CloudflareTurnConfig,
@@ -266,7 +266,7 @@ export async function fetchCloudflareTurnCredentials(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ ttl: ttlSeconds }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
 
@@ -310,7 +310,7 @@ export function createRealtimeKitProvider(config: RealtimeKitProviderConfig): Re
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -441,7 +441,7 @@ export async function kickRealtimeParticipant(
         body: JSON.stringify({
           custom_participant_ids: [participantId],
         }),
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
       },
     );

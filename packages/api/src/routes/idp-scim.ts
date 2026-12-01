@@ -4301,7 +4301,7 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
           Accept: "application/json",
         },
         body: tokenForm.toString(),
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
     } catch {
@@ -4345,7 +4345,7 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
       jwksResponse = await fetchImpl(jwksUrl, {
         method: "GET",
         headers: { Accept: "application/json" },
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
     } catch {

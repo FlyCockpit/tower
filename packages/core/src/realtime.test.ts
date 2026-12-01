@@ -13,7 +13,7 @@ describe("@tower/core realtime (Cloudflare RealtimeKit & TURN)", () => {
     const orgId = "org-123";
 
     const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      expect(init?.redirect).toBe("error");
+      expect(init?.redirect).toBe("manual");
       expect(init?.signal).toBeDefined();
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toBe(`Basic ${btoa(`${orgId}:${secretApiKey}`)}`);
@@ -143,7 +143,7 @@ describe("@tower/core realtime (Cloudflare RealtimeKit & TURN)", () => {
       expect(url).toBe(
         "https://rtc.live.cloudflare.com/v1/turn/keys/turn-key-1/credentials/generate-ice-servers",
       );
-      expect(init?.redirect).toBe("error");
+      expect(init?.redirect).toBe("manual");
       expect(JSON.parse(String(init?.body))).toEqual({ ttl: 1800 });
       return new Response(
         JSON.stringify({
@@ -214,7 +214,7 @@ describe("@tower/core realtime (Cloudflare RealtimeKit & TURN)", () => {
         "https://api.realtime.cloudflare.com/v2/meetings/mtg_live_42/active-session/kick-participants",
       );
       expect(init?.method).toBe("POST");
-      expect(init?.redirect).toBe("error");
+      expect(init?.redirect).toBe("manual");
       expect(init?.signal).toBeDefined();
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toBe("Bearer rtk-kick-secret");

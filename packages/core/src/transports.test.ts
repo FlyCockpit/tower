@@ -131,9 +131,9 @@ describe("@tower/core transports", () => {
       expect(result.outcome).toBe("unknown");
     });
 
-    it("enforces fixed HTTPS endpoint, redirect:error, and classifies 5xx as unknown in API mode", async () => {
+    it("enforces fixed HTTPS endpoint, redirect:manual, and classifies 5xx as unknown in API mode", async () => {
       const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         expect(init?.signal).toBeDefined();
         return new Response(JSON.stringify({ errors: [{ code: 500, message: "backend error" }] }), {
           status: 503,
@@ -158,7 +158,7 @@ describe("@tower/core transports", () => {
       expect(result.httpStatus).toBe(503);
       expect(fetchMock).toHaveBeenCalledWith(
         "https://api.cloudflare.com/client/v4/accounts/acct_1234567890abcdef/email/send",
-        expect.objectContaining({ method: "POST", redirect: "error" }),
+        expect.objectContaining({ method: "POST", redirect: "manual" }),
       );
     });
   });
@@ -167,7 +167,7 @@ describe("@tower/core transports", () => {
     it("signs and sends raw MIME to fixed SES v2 endpoint", async () => {
       const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
         expect(url).toBe("https://email.us-east-1.amazonaws.com/v2/email/outbound-emails");
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         expect(init?.signal).toBeDefined();
         const headers = init?.headers as Record<string, string>;
         expect(headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIA123\//);
@@ -374,7 +374,7 @@ describe("@tower/core transports", () => {
     it("sends structured JSON payload to fixed https://api.resend.com/emails", async () => {
       const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
         expect(url).toBe("https://api.resend.com/emails");
-        expect(init?.redirect).toBe("error");
+        expect(init?.redirect).toBe("manual");
         const headers = init?.headers as Record<string, string>;
         expect(headers.Authorization).toBe("Bearer re_live_secret");
         expect(headers["Idempotency-Key"]).toBe("idem-123");

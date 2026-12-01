@@ -5760,7 +5760,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           "x-tower-delivery": delivery.id,
         },
         body: payloadBytes,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
       httpStatus = res.status;
@@ -5934,7 +5934,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           "x-tower-delivery": delivery.id,
         },
         body: payloadBytes,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
       httpStatus = res.status;
@@ -9600,7 +9600,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           "x-tower-timestamp": signed.timestamp,
         },
         body: ndjson,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
       httpStatus = res.status;

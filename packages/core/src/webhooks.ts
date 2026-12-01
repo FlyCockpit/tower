@@ -638,7 +638,9 @@ async function defaultFetchSnsCertificatePem(
 
   const response = await fetchImpl(certUrl, {
     method: "GET",
-    redirect: "error",
+    // Cloudflare Workers rejects `redirect: "error"` with a TypeError; `"manual"` +
+    // the explicit 3xx guard below blocks redirects identically.
+    redirect: "manual",
     signal: AbortSignal.timeout(SNS_CERT_FETCH_TIMEOUT_MS),
     headers: { Accept: "application/x-pem-file, text/plain" },
   });

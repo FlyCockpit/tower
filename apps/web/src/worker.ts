@@ -1423,7 +1423,7 @@ async function handleOutboundWebhookJob(
       method: "POST",
       headers,
       body: payloadBytes,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
     });
 
@@ -6639,7 +6639,7 @@ export default {
                 "x-tower-timestamp": signed.timestamp,
               },
               body: ndjsonBody,
-              redirect: "error",
+              redirect: "manual",
               signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
             });
             await idpOpsRepo.recordSiemDelivery({
@@ -6967,7 +6967,7 @@ export default {
                       "x-tower-delivery": delivery.id,
                     },
                     body: bodyBytes,
-                    redirect: "error",
+                    redirect: "manual",
                     signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
                   });
                   await idpOpsRepo.recordWebhookDeliveryAttempt({
