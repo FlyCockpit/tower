@@ -54,18 +54,21 @@ Fork `FlyCockpit/tower` to your GitHub account or organization (recommended: pri
 
 In the Cloudflare Dashboard (**My Profile → API Tokens → Create Custom Token**), create a token with the exact permissions required for one-click deployment, Email Routing, Email Sending, and optional RealtimeKit video calls:
 
-| Scope       | Permission                  | Access | Required for                                                           |
-| :---------- | :-------------------------- | :----- | :--------------------------------------------------------------------- |
-| **Account** | Workers Scripts             | Edit   | Deploy the Worker, Durable Objects, and Worker secrets                 |
-| **Account** | D1                          | Edit   | Provision and migrate D1 databases                                     |
-| **Account** | R2 Storage                  | Edit   | Provision mail, attachment, and backup buckets                         |
-| **Account** | Queues                      | Edit   | Provision outbound mail and dead-letter queues                         |
-| **Account** | Account Settings            | Read   | Resolve account metadata during provisioning                           |
-| **Account** | Realtime Admin _(optional)_ | Edit   | Automatic Cloudflare RealtimeKit video & screen-share app provisioning |
-| **Zone**    | Zone                        | Read   | Look up your zone for custom domain and mail DNS                       |
-| **Zone**    | Zone Settings               | Edit   | Enable Cloudflare Email Routing on your zone                           |
-| **Zone**    | DNS                         | Edit   | Create and verify MX, SPF, and DMARC records                           |
-| **Zone**    | Email Routing Rules         | Edit   | Configure inbound catch-all Email Routing to the Tower Worker          |
+| Scope       | Permission            | Access | Required for                                                           |
+| :---------- | :-------------------- | :----- | :--------------------------------------------------------------------- |
+| **Account** | Workers Scripts       | Edit   | Deploy the Worker, Durable Objects, and Worker secrets                 |
+| **Account** | Workers R2 Storage    | Edit   | Provision mail, attachment, and backup buckets                         |
+| **Account** | D1                    | Edit   | Provision and migrate D1 databases                                     |
+| **Account** | Queues                | Edit   | Provision outbound mail and dead-letter queues                         |
+| **Account** | Account Settings      | Read   | Resolve account metadata during provisioning                           |
+| **Account** | Realtime _(optional)_ | Edit   | Automatic Cloudflare RealtimeKit video & screen-share app provisioning |
+| **Zone**    | Zone                  | Read   | Look up your zone for custom domain and mail DNS                       |
+| **Zone**    | Zone Settings         | Edit   | Enable Cloudflare Email Routing on your zone                           |
+| **Zone**    | DNS                   | Edit   | Create and verify MX, SPF, and DMARC records                           |
+| **Zone**    | Workers Routes        | Edit   | Attach custom domain routes (`tower.your-org.com`) to the Worker       |
+| **Zone**    | Email Routing Rules   | Edit   | Configure inbound catch-all Email Routing to the Tower Worker          |
+
+_(In Cloudflare's token UI, scope Account permissions to your account and Zone permissions to your domain zone. `Edit` implies `Read`; you do not need account-level `email_routing_account_rule`.)_
 
 #### 3. Enable Email Sending for your mail domain
 
