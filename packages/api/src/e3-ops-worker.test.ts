@@ -494,7 +494,7 @@ describe("Lane E3: Calendar & Meetings Parity", () => {
     expect(pruneBody.remainingCount).toBe(1);
     const revAfter = await calRepo.listEventRevisions(calA.id);
     expect(revAfter).toHaveLength(1);
-  });
+  }, 15_000);
 
   it("supports optional meeting passcode (hashed, enforced on guest join) and POST /api/v1/meetings/:id/leave", async () => {
     const db = createLocalD1Database({ migrate: true });

@@ -121,6 +121,7 @@ import {
   exportMessageAsEml,
   exportMessagesAsMboxrd,
   generateStorageDek,
+  type IdpApplicationRecord,
   type MeetingRecordingRecord,
   type MeetingRoomRecord,
   type MeetingRoomWithParticipants,
@@ -147,7 +148,6 @@ import {
   mapChannelToView,
   mapChatMessageToView,
   mapEventToView,
-  mapIdpAppToView,
   mapMailMessageToView,
   mapMeetingToView,
   readRequestTextWithLimit,
@@ -160,6 +160,7 @@ import {
   unauthorizedResponse,
 } from "../context.ts";
 import { buildMemoryFallbackWorkspace } from "../fallback-preview.ts";
+import { enforceAppPolicyForActor, serializeIdpAppView } from "./idp-scim.ts";
 
 const createDlpPolicyBodySchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -2303,7 +2304,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     }
     const events = await repos.cal.listEvents(actor.user.id, { limit: 30 });
     const meetings = await listVisibleMeetingRooms(repos, actor, 25);
-    const idpApps = (await repos.ops.listIdpApps()).slice(0, WORKSPACE_DIRECTORY_LIMIT);
+    const allIdpApps = await repos.ops.listIdpApps();
     const pushSubs = await repos.ops.listPushSubscriptions(actor.user.id);
     const sessions = (await repos.auth.listActiveSessions(actor.user.id)).slice(
       0,
@@ -2316,6 +2317,25 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
 
     // SEC-05: Only expose admin compliance/audit/DLP/legal-hold collections to admin/owner sessions
     const adminView = isAdminOrOwner(actor);
+    let idpApps: IdpApplicationRecord[];
+    if (adminView) {
+      idpApps = allIdpApps.slice(0, WORKSPACE_DIRECTORY_LIMIT);
+    } else {
+      idpApps = [];
+      for (const a of allIdpApps) {
+        if (idpApps.length >= WORKSPACE_DIRECTORY_LIMIT) break;
+        if (a.disabled) continue;
+        if (a.accessPolicy !== "restricted" && a.assignedGroups.length === 0) {
+          idpApps.push(a);
+          continue;
+        }
+        const policy = await enforceAppPolicyForActor(repos, actor, {
+          ...a,
+          mfaPolicy: "optional",
+        });
+        if (policy.ok) idpApps.push(a);
+      }
+    }
     const retentionPolicies = adminView
       ? (await repos.ops.listRetentionPolicies()).slice(0, WORKSPACE_DIRECTORY_LIMIT)
       : [];
@@ -2368,7 +2388,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       ),
       calendarEvents: events.map(mapEventToView),
       meetings: meetings.map(mapMeetingToView),
-      idpApps: idpApps.map(mapIdpAppToView),
+      idpApps: idpApps.map(serializeIdpAppView),
       push: {
         configured: Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY && env.VAPID_SUBJECT),
         vapidPublicKey: env.VAPID_PUBLIC_KEY ?? null,

@@ -56,6 +56,7 @@ import {
   type MeetingRoomWithParticipants,
   nowIso,
   type TowerEnvBindings,
+  type WorkspaceGroupRecord,
 } from "@tower/db";
 import type { Context } from "hono";
 import { authorizeChannelAccess, enforceAgentPostingPolicy } from "../chat-policy.ts";
@@ -150,6 +151,70 @@ async function requireAuth(
 
 function isMailAdmin(actor: ActorContext): boolean {
   return isAdminOrOwner(actor) || actor.user.role === "mail_admin";
+}
+
+function mapWorkspaceGroup(group: WorkspaceGroupRecord) {
+  return {
+    id: group.id,
+    displayName: group.displayName,
+    description: group.description,
+    externalId: group.externalId,
+    memberUserIds: group.memberUserIds,
+    memberCount: group.memberCount,
+    linkedDistributionListId: group.linkedDistributionListId,
+    linkedChatChannelId: group.linkedChatChannelId,
+    createdAt: group.createdAt,
+    updatedAt: group.updatedAt,
+  };
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return err instanceof Error && /unique constraint/i.test(err.message);
+}
+
+async function requireGroupAdmin(
+  runtime: TowerRuntime,
+  context: TowerOrpcContext,
+  errors: TowerOrpcErrorMap,
+): Promise<{ repos: TowerRepositories; actor: ActorContext }> {
+  const { repos, actor } = await requireAuth(runtime, context, errors, {
+    requiredScope: "idp:admin",
+  });
+  if (!isAdminOrOwner(actor)) {
+    throw errors.FORBIDDEN({ message: "Admin role and idp:admin scope required" });
+  }
+  return { repos, actor };
+}
+
+async function validateGroupLinkedResources(
+  repos: TowerRepositories,
+  input: {
+    linkedDistributionListId?: string | null;
+    linkedChatChannelId?: string | null;
+  },
+  errors: TowerOrpcErrorMap,
+): Promise<void> {
+  const dlId = input.linkedDistributionListId?.trim();
+  if (dlId) {
+    const dlRow = await repos.db
+      .prepare("SELECT id FROM distribution_lists WHERE id = ? LIMIT 1")
+      .bind(dlId)
+      .first<{ id: string }>();
+    if (!dlRow) {
+      throw errors.NOT_FOUND({ message: "Linked distribution list not found" });
+    }
+  }
+
+  const chId = input.linkedChatChannelId?.trim();
+  if (chId) {
+    const chRow = await repos.db
+      .prepare("SELECT id FROM chat_channels WHERE id = ? LIMIT 1")
+      .bind(chId)
+      .first<{ id: string }>();
+    if (!chRow) {
+      throw errors.NOT_FOUND({ message: "Linked chat channel not found" });
+    }
+  }
 }
 
 function mapDomainSummary(domain: DomainRecord): Record<string, unknown> & {
@@ -3433,6 +3498,153 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
           };
         }),
       },
+    },
+
+    groups: {
+      list: os.groups.list.handler(async ({ context, errors }) => {
+        const { repos } = await requireAuth(runtime, context, errors, {
+          requiredScope: "contacts:read",
+        });
+        const groups = await repos.ops.listWorkspaceGroups();
+        return {
+          groups: groups.map(mapWorkspaceGroup),
+        };
+      }),
+
+      create: os.groups.create.handler(async ({ context, input, errors }) => {
+        const { repos, actor } = await requireGroupAdmin(runtime, context, errors);
+        const normalizedName = input.displayName.trim();
+
+        const duplicate = await repos.db
+          .prepare("SELECT id FROM scim_groups WHERE lower(display_name) = lower(?) LIMIT 1")
+          .bind(normalizedName)
+          .first<{ id: string }>();
+        if (duplicate) {
+          throw errors.CONFLICT({ message: `Group "${normalizedName}" already exists` });
+        }
+
+        await validateGroupLinkedResources(repos, input, errors);
+
+        let created: WorkspaceGroupRecord;
+        try {
+          created = await repos.ops.createWorkspaceGroup({
+            displayName: normalizedName,
+            description: input.description,
+            memberUserIds: input.memberUserIds,
+            linkedDistributionListId: input.linkedDistributionListId,
+            linkedChatChannelId: input.linkedChatChannelId,
+          });
+        } catch (err) {
+          if (isUniqueConstraintError(err)) {
+            throw errors.CONFLICT({ message: `Group "${normalizedName}" already exists` });
+          }
+          throw err;
+        }
+
+        await runtime.appendAudit(repos, actor, "groups.create", `group:${created.id}`, "ok", {
+          displayName: created.displayName,
+          memberCount: created.memberCount,
+          linkedDistributionListId: created.linkedDistributionListId,
+          linkedChatChannelId: created.linkedChatChannelId,
+        });
+
+        return {
+          group: mapWorkspaceGroup(created),
+        };
+      }),
+
+      update: os.groups.update.handler(async ({ context, input, errors }) => {
+        const { repos, actor } = await requireGroupAdmin(runtime, context, errors);
+        const existing = await repos.ops.getWorkspaceGroupById(input.id);
+        if (!existing) {
+          throw errors.NOT_FOUND({ message: "Workspace group not found" });
+        }
+
+        const nextDisplayName = input.displayName?.trim();
+        if (nextDisplayName !== undefined) {
+          const duplicate = await repos.db
+            .prepare(
+              "SELECT id FROM scim_groups WHERE lower(display_name) = lower(?) AND id != ? LIMIT 1",
+            )
+            .bind(nextDisplayName, input.id)
+            .first<{ id: string }>();
+          if (duplicate) {
+            throw errors.CONFLICT({ message: `Group "${nextDisplayName}" already exists` });
+          }
+        }
+
+        await validateGroupLinkedResources(repos, input, errors);
+
+        let updated: WorkspaceGroupRecord | null;
+        try {
+          updated = await repos.ops.updateWorkspaceGroup(input.id, {
+            displayName: nextDisplayName,
+            description: input.description,
+            linkedDistributionListId: input.linkedDistributionListId,
+            linkedChatChannelId: input.linkedChatChannelId,
+          });
+        } catch (err) {
+          if (isUniqueConstraintError(err)) {
+            throw errors.CONFLICT({
+              message: `Group "${nextDisplayName ?? existing.displayName}" already exists`,
+            });
+          }
+          throw err;
+        }
+        if (!updated) {
+          throw errors.NOT_FOUND({ message: "Workspace group not found" });
+        }
+
+        await runtime.appendAudit(repos, actor, "groups.update", `group:${updated.id}`, "ok", {
+          displayName: updated.displayName,
+          linkedDistributionListId: updated.linkedDistributionListId,
+          linkedChatChannelId: updated.linkedChatChannelId,
+        });
+
+        return {
+          group: mapWorkspaceGroup(updated),
+        };
+      }),
+
+      members: {
+        set: os.groups.members.set.handler(async ({ context, input, errors }) => {
+          const { repos, actor } = await requireGroupAdmin(runtime, context, errors);
+          const updated = await repos.ops.setWorkspaceGroupMembers(input.id, input.memberUserIds);
+          if (!updated) {
+            throw errors.NOT_FOUND({ message: "Workspace group not found" });
+          }
+
+          await runtime.appendAudit(
+            repos,
+            actor,
+            "groups.members.set",
+            `group:${updated.id}`,
+            "ok",
+            {
+              memberCount: updated.memberCount,
+            },
+          );
+
+          return {
+            group: mapWorkspaceGroup(updated),
+          };
+        }),
+      },
+
+      delete: os.groups.delete.handler(async ({ context, input, errors }) => {
+        const { repos, actor } = await requireGroupAdmin(runtime, context, errors);
+        const deleted = await repos.ops.deleteWorkspaceGroup(input.id);
+        if (!deleted) {
+          throw errors.NOT_FOUND({ message: "Workspace group not found" });
+        }
+
+        await runtime.appendAudit(repos, actor, "groups.delete", `group:${input.id}`, "ok");
+
+        return {
+          deleted: true,
+          id: input.id,
+        };
+      }),
     },
   });
 }

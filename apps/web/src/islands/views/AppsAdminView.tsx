@@ -5,6 +5,7 @@ import {
   type MfaPolicy,
   PRESET_ROLES,
   type PresetRole,
+  type WorkspaceGroup,
 } from "@tower/contracts";
 import {
   Badge,
@@ -36,6 +37,7 @@ import {
   FileCode2,
   Fingerprint,
   Globe,
+  Hash,
   KeyRound,
   Lock,
   Mail,
@@ -60,6 +62,7 @@ import {
   Upload,
   Users,
   Webhook,
+  X,
   XCircle,
 } from "lucide-react";
 import { type ChangeEvent, type SyntheticEvent, useCallback, useEffect, useState } from "react";
@@ -1411,18 +1414,345 @@ function StepUpVerificationModal({
 
 // ==================== SHARED IDP APPS LAUNCHER & MODAL ====================
 
+interface LinkableChatChannelItem {
+  id: string;
+  slug: string;
+  name: string;
+  kind: string;
+}
+
+function normalizeChatChannelList(raw: unknown): LinkableChatChannelItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: LinkableChatChannelItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id : "";
+    const name = typeof rec.name === "string" ? rec.name : "";
+    const slug = typeof rec.slug === "string" ? rec.slug : "";
+    const kind = typeof rec.kind === "string" ? rec.kind : "public";
+    if (!id || (!name && !slug)) continue;
+    items.push({ id, slug, name: name || slug, kind });
+  }
+  return items;
+}
+
+const APP_ACCESS_ROLE_OPTIONS = [
+  { selector: "role:admin", label: "Admins" },
+  { selector: "role:member", label: "Members" },
+] as const;
+
+function resolveEffectiveAppAccessPolicy(
+  app: Pick<IdpAppView, "accessPolicy" | "assignedGroups">,
+): "all_users" | "restricted" {
+  if (app.accessPolicy === "all_users" || app.accessPolicy === "restricted") {
+    return app.accessPolicy;
+  }
+  return app.assignedGroups.length > 0 ? "restricted" : "all_users";
+}
+
+function formatAppAccessSelector(
+  selector: string,
+  groups: WorkspaceGroup[],
+  users: AdminUserItem[],
+): { kind: "group" | "role" | "user" | "custom"; label: string } {
+  const trimmed = selector.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("group:")) {
+    const target = trimmed.slice(6).trim();
+    const targetLower = target.toLowerCase();
+    const matched = groups.find(
+      (g) => g.id.toLowerCase() === targetLower || g.displayName.toLowerCase() === targetLower,
+    );
+    return { kind: "group", label: matched ? matched.displayName : target };
+  }
+  if (lower.startsWith("role:")) {
+    const roleName = trimmed.slice(5).trim();
+    const roleLower = roleName.toLowerCase();
+    return {
+      kind: "role",
+      label: roleLower === "admin" ? "Admins" : roleLower === "member" ? "Members" : roleName,
+    };
+  }
+  if (lower.startsWith("user:")) {
+    const userId = trimmed.slice(5).trim();
+    const userIdLower = userId.toLowerCase();
+    const matched = users.find((u) => u.id.toLowerCase() === userIdLower);
+    return {
+      kind: "user",
+      label: matched ? `${matched.displayName} (${matched.email})` : userId,
+    };
+  }
+  const matchedGroup = groups.find(
+    (g) => g.id.toLowerCase() === lower || g.displayName.toLowerCase() === lower,
+  );
+  if (matchedGroup) {
+    return { kind: "group", label: matchedGroup.displayName };
+  }
+  return { kind: "custom", label: trimmed };
+}
+
+interface AppAccessPolicyPickerProps {
+  accessPolicy: "all_users" | "restricted";
+  onAccessPolicyChange: (next: "all_users" | "restricted") => void;
+  selectedSelectors: string[];
+  onSelectedSelectorsChange: (next: string[]) => void;
+  workspaceGroups: WorkspaceGroup[];
+  workspaceUsers: AdminUserItem[];
+}
+
+function AppAccessPolicyPicker({
+  accessPolicy,
+  onAccessPolicyChange,
+  selectedSelectors,
+  onSelectedSelectorsChange,
+  workspaceGroups,
+  workspaceUsers,
+}: AppAccessPolicyPickerProps) {
+  const normalizedSet = new Set(selectedSelectors.map((s) => s.trim().toLowerCase()));
+
+  function toggleSelector(canonicalSelector: string) {
+    const key = canonicalSelector.trim().toLowerCase();
+    if (normalizedSet.has(key)) {
+      onSelectedSelectorsChange(
+        selectedSelectors.filter((item) => item.trim().toLowerCase() !== key),
+      );
+    } else {
+      onSelectedSelectorsChange([...selectedSelectors, canonicalSelector]);
+    }
+  }
+
+  function removeSelector(target: string) {
+    const key = target.trim().toLowerCase();
+    onSelectedSelectorsChange(
+      selectedSelectors.filter((item) => item.trim().toLowerCase() !== key),
+    );
+  }
+
+  const availableUsers = workspaceUsers.filter(
+    (u) => !normalizedSet.has(`user:${u.id}`.toLowerCase()),
+  );
+
+  return (
+    <div className="space-y-3 rounded-lg border border-border bg-muted/25 p-3">
+      <fieldset className="space-y-1.5 border-0 p-0">
+        <legend className="text-xs font-semibold text-foreground">Access Policy</legend>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <button
+            type="button"
+            aria-pressed={accessPolicy === "restricted"}
+            onClick={() => onAccessPolicyChange("restricted")}
+            className={cn(
+              "flex min-h-11 flex-col items-start gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors duration-150",
+              accessPolicy === "restricted"
+                ? "border-primary bg-primary/10 text-foreground"
+                : "border-border bg-background text-muted-foreground hover:bg-accent",
+            )}
+          >
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <Lock className="size-3.5 text-primary" aria-hidden="true" />
+              <span>Restricted (selected groups, roles &amp; users)</span>
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              Deny by default until matching groups, roles, or users are assigned.
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={accessPolicy === "all_users"}
+            onClick={() => onAccessPolicyChange("all_users")}
+            className={cn(
+              "flex min-h-11 flex-col items-start gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors duration-150",
+              accessPolicy === "all_users"
+                ? "border-primary bg-primary/10 text-foreground"
+                : "border-border bg-background text-muted-foreground hover:bg-accent",
+            )}
+          >
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <Globe className="size-3.5 text-primary" aria-hidden="true" />
+              <span>All workspace users</span>
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              Any active member in this workspace can sign in to this app.
+            </span>
+          </button>
+        </div>
+      </fieldset>
+
+      {accessPolicy === "restricted" ? (
+        <div className="space-y-3 border-t border-border pt-3">
+          {selectedSelectors.length === 0 ? (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+              <span>
+                No groups, roles, or users assigned yet — sign-in will stay blocked until you assign
+                access.
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Assigned Access ({selectedSelectors.length})
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {selectedSelectors.map((sel) => {
+                  const formatted = formatAppAccessSelector(sel, workspaceGroups, workspaceUsers);
+                  const prefix =
+                    formatted.kind === "group"
+                      ? "Group"
+                      : formatted.kind === "role"
+                        ? "Role"
+                        : formatted.kind === "user"
+                          ? "User"
+                          : "Selector";
+                  return (
+                    <span
+                      key={sel}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-foreground"
+                    >
+                      <span className="text-[10px] font-semibold uppercase text-primary">
+                        {prefix}
+                      </span>
+                      <span>{formatted.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${prefix} ${formatted.label}`}
+                        onClick={() => removeSelector(sel)}
+                        className="rounded p-0.5 text-muted-foreground transition-colors duration-150 hover:bg-primary/20 hover:text-foreground"
+                      >
+                        <X className="size-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Workspace Groups */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              Workspace Groups
+            </p>
+            {workspaceGroups.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No workspace groups yet — create groups in Admin → Users &amp; Mailboxes.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {workspaceGroups.map((group) => {
+                  const selector = `group:${group.id}`;
+                  const active = normalizedSet.has(selector.toLowerCase());
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => toggleSelector(selector)}
+                      className={cn(
+                        "inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150",
+                        active
+                          ? "border-primary bg-primary/15 text-primary"
+                          : "border-border bg-background text-foreground hover:bg-accent",
+                      )}
+                    >
+                      {active ? <Check className="size-3" aria-hidden="true" /> : null}
+                      <span>{group.displayName}</span>
+                      <span className="text-[10px] text-muted-foreground">
+                        ({group.memberCount})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Workspace Roles */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              Workspace Roles
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {APP_ACCESS_ROLE_OPTIONS.map((roleOpt) => {
+                const active = normalizedSet.has(roleOpt.selector.toLowerCase());
+                return (
+                  <button
+                    key={roleOpt.selector}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleSelector(roleOpt.selector)}
+                    className={cn(
+                      "inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150",
+                      active
+                        ? "border-primary bg-primary/15 text-primary"
+                        : "border-border bg-background text-foreground hover:bg-accent",
+                    )}
+                  >
+                    {active ? <Check className="size-3" aria-hidden="true" /> : null}
+                    <span>{roleOpt.label}</span>
+                    <span className="font-mono text-[10px] text-muted-foreground">
+                      {roleOpt.selector}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Individual Users */}
+          <div className="space-y-1.5">
+            <Select
+              label="Add individual user"
+              value=""
+              disabled={availableUsers.length === 0}
+              onChange={(e) => {
+                if (e.target.value) {
+                  toggleSelector(`user:${e.target.value}`);
+                }
+              }}
+            >
+              <option value="">
+                {workspaceUsers.length === 0
+                  ? "No workspace users loaded…"
+                  : availableUsers.length === 0
+                    ? "All workspace users already assigned"
+                    : "Choose a user to grant access…"}
+              </option>
+              {availableUsers.map((user) => (
+                <option key={user.id} value={user.id}>
+                  {user.displayName} ({user.email})
+                </option>
+              ))}
+            </Select>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 interface IdpAppsManagerProps {
   apps: IdpAppView[];
+  workspaceGroups: WorkspaceGroup[];
+  workspaceUsers: AdminUserItem[];
   onAppsChange: (updater: (prev: IdpAppView[]) => IdpAppView[]) => void;
   onRefresh?: () => Promise<void> | void;
+  onRefreshDirectory?: () => Promise<void> | void;
   onNotify: NotifyFn;
   compact?: boolean;
 }
 
 function IdpAppsManager({
   apps,
+  workspaceGroups,
+  workspaceUsers,
   onAppsChange,
   onRefresh,
+  onRefreshDirectory,
   onNotify,
   compact = false,
 }: IdpAppsManagerProps) {
@@ -1437,7 +1767,8 @@ function IdpAppsManager({
   );
   const [appDescription, setAppDescription] = useState("");
   const [appMfaPolicy, setAppMfaPolicy] = useState<MfaPolicy>("mfa-required");
-  const [appGroupsInput, setAppGroupsInput] = useState("engineering");
+  const [appAccessPolicy, setAppAccessPolicy] = useState<"all_users" | "restricted">("restricted");
+  const [appAssignedSelectors, setAppAssignedSelectors] = useState<string[]>([]);
   const [registerSubmitting, setRegisterSubmitting] = useState(false);
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
   const [createdCreds, setCreatedCreds] = useState<{
@@ -1453,7 +1784,10 @@ function IdpAppsManager({
   const [editLaunchUrl, setEditLaunchUrl] = useState("");
   const [editClientType, setEditClientType] = useState<"confidential" | "public">("confidential");
   const [editMfaPolicy, setEditMfaPolicy] = useState<MfaPolicy>("mfa-required");
-  const [editGroupsInput, setEditGroupsInput] = useState("");
+  const [editAccessPolicy, setEditAccessPolicy] = useState<"all_users" | "restricted">(
+    "restricted",
+  );
+  const [editAssignedSelectors, setEditAssignedSelectors] = useState<string[]>([]);
   const [editAllowedScopes, setEditAllowedScopes] = useState(
     "openid, profile, email, offline_access",
   );
@@ -1496,6 +1830,13 @@ function IdpAppsManager({
     return Array.from(set).join(", ");
   }
 
+  function openRegisterModal() {
+    setAppAccessPolicy("restricted");
+    setAppAssignedSelectors([]);
+    setRegisterModalOpen(true);
+    void onRefreshDirectory?.();
+  }
+
   function openEditModal(app: IdpAppView) {
     const cached = appMetaById[app.id];
     setEditingApp(app);
@@ -1504,7 +1845,8 @@ function IdpAppsManager({
     setEditLaunchUrl(app.launchUrl);
     setEditClientType(app.clientType ?? "confidential");
     setEditMfaPolicy(app.mfaPolicy);
-    setEditGroupsInput(app.assignedGroups.join(", "));
+    setEditAccessPolicy(resolveEffectiveAppAccessPolicy(app));
+    setEditAssignedSelectors([...app.assignedGroups]);
     setEditAllowedScopes(
       cached?.allowedScopes?.length
         ? cached.allowedScopes.join(", ")
@@ -1513,6 +1855,7 @@ function IdpAppsManager({
     setEditRedirectUrisInput(cached?.redirectUris?.join(", ") ?? "");
     setEditSamlAcsUrl(cached?.samlAcsUrl ?? "");
     setEditSamlEntityId(cached?.samlEntityId ?? "");
+    void onRefreshDirectory?.();
   }
 
   async function handleRegisterApp(event: SyntheticEvent<HTMLFormElement>) {
@@ -1520,10 +1863,7 @@ function IdpAppsManager({
     if (!appName.trim() || !appLaunchUrl.trim() || registerSubmitting) return;
     setRegisterSubmitting(true);
 
-    const assignedGroups = appGroupsInput
-      .split(",")
-      .map((g) => g.trim())
-      .filter(Boolean);
+    const assignedGroups = appAccessPolicy === "all_users" ? [] : appAssignedSelectors;
     const allowedScopes = parseScopesCsv(appAllowedScopes);
 
     const payload = {
@@ -1535,6 +1875,7 @@ function IdpAppsManager({
         appDescription.trim() ||
         `${appProtocol.toUpperCase()} SSO application registered in Cockpit Tower.`,
       mfaPolicy: appMfaPolicy,
+      accessPolicy: appAccessPolicy,
       assignedGroups,
       ...(allowedScopes.length > 0 ? { allowedScopes } : {}),
       ...(appProtocol === "oidc"
@@ -1595,7 +1936,8 @@ function IdpAppsManager({
       setAppAllowedScopes("openid, profile, email, offline_access");
       setAppClientType("confidential");
       setAppDescription("");
-      setAppGroupsInput("engineering");
+      setAppAccessPolicy("restricted");
+      setAppAssignedSelectors([]);
       setRegisterModalOpen(false);
     } else {
       onNotify(res.error ?? "Failed to register IdP application.", "error");
@@ -1608,10 +1950,7 @@ function IdpAppsManager({
     if (!editingApp || !editName.trim() || !editLaunchUrl.trim() || editSubmitting) return;
     setEditSubmitting(true);
 
-    const assignedGroups = editGroupsInput
-      .split(",")
-      .map((g) => g.trim())
-      .filter(Boolean);
+    const assignedGroups = editAccessPolicy === "all_users" ? [] : editAssignedSelectors;
     const allowedScopes = parseScopesCsv(editAllowedScopes);
     const redirectUris = editRedirectUrisInput
       .split(",")
@@ -1623,6 +1962,7 @@ function IdpAppsManager({
       description: editDescription.trim(),
       launchUrl: editLaunchUrl.trim(),
       mfaPolicy: editMfaPolicy,
+      accessPolicy: editAccessPolicy,
       assignedGroups,
       ...(allowedScopes.length > 0 ? { allowedScopes } : {}),
     };
@@ -1747,14 +2087,14 @@ function IdpAppsManager({
               applications.
             </p>
           </div>
-          <Button variant="primary" size="touch" onClick={() => setRegisterModalOpen(true)}>
+          <Button variant="primary" size="touch" onClick={openRegisterModal}>
             <Plus className="size-4" aria-hidden="true" />
             <span>Register OIDC / SAML App</span>
           </Button>
         </div>
       ) : (
         <div className="flex justify-end">
-          <Button variant="primary" size="touch" onClick={() => setRegisterModalOpen(true)}>
+          <Button variant="primary" size="touch" onClick={openRegisterModal}>
             <Plus className="size-4" aria-hidden="true" />
             <span>Register OIDC / SAML App</span>
           </Button>
@@ -1785,6 +2125,8 @@ function IdpAppsManager({
             const isBusy = busyAppId === app.id;
             const canLaunch = !isDisabled && isSafeExternalHttpUrl(app.launchUrl);
             const isConfidentialOidc = app.protocol === "oidc" && app.clientType !== "public";
+            const accessPolicy = resolveEffectiveAppAccessPolicy(app);
+            const isAllUsers = accessPolicy === "all_users" && app.assignedGroups.length === 0;
             return (
               <Card key={app.id} className="flex flex-col justify-between gap-3 p-4">
                 <div>
@@ -1799,19 +2141,48 @@ function IdpAppsManager({
                       <Badge tone={app.mfaPolicy === "passkey-required" ? "info" : "neutral"}>
                         {app.mfaPolicy}
                       </Badge>
+                      {isAllUsers ? (
+                        <Badge tone="info">All users</Badge>
+                      ) : (
+                        <Badge tone={app.assignedGroups.length === 0 ? "warning" : "neutral"}>
+                          Restricted ({app.assignedGroups.length} assigned)
+                        </Badge>
+                      )}
                     </div>
                   </div>
                   <p className="mt-1.5 text-xs text-muted-foreground">
                     {app.description || "Registered SSO application."}
                   </p>
-                  {app.assignedGroups.length > 0 ? (
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {app.assignedGroups.map((g) => (
-                        <Badge key={g} tone="neutral">
-                          group:{g}
-                        </Badge>
-                      ))}
-                    </div>
+                  {!isAllUsers ? (
+                    app.assignedGroups.length > 0 ? (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {app.assignedGroups.map((selector) => {
+                          const formatted = formatAppAccessSelector(
+                            selector,
+                            workspaceGroups,
+                            workspaceUsers,
+                          );
+                          const badgePrefix =
+                            formatted.kind === "group"
+                              ? "Group"
+                              : formatted.kind === "role"
+                                ? "Role"
+                                : formatted.kind === "user"
+                                  ? "User"
+                                  : null;
+                          return (
+                            <Badge key={selector} tone="neutral">
+                              {badgePrefix ? `${badgePrefix}: ${formatted.label}` : formatted.label}
+                            </Badge>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="mt-2 flex items-center gap-1 text-[11px] text-warning">
+                        <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>No access assigned yet — sign-in is blocked until configured.</span>
+                      </p>
+                    )
                   ) : null}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
@@ -1895,7 +2266,7 @@ function IdpAppsManager({
         open={registerModalOpen}
         onClose={() => setRegisterModalOpen(false)}
         title="Register OIDC / SAML 2.0 Application"
-        description="Add a downstream app to Cockpit Tower's Identity Provider with per-app client type, allowed scopes, MFA policy, and group assignment."
+        description="Add a downstream app to Cockpit Tower's Identity Provider with per-app client type, allowed scopes, MFA policy, and explicit access policy."
         size="md"
       >
         <form onSubmit={handleRegisterApp} className="space-y-3.5">
@@ -1984,11 +2355,13 @@ function IdpAppsManager({
               })}
             </div>
           </div>
-          <Input
-            label="Assigned groups (comma-separated, leave blank for all users)"
-            placeholder="engineering, admins"
-            value={appGroupsInput}
-            onChange={(e) => setAppGroupsInput(e.target.value)}
+          <AppAccessPolicyPicker
+            accessPolicy={appAccessPolicy}
+            onAccessPolicyChange={setAppAccessPolicy}
+            selectedSelectors={appAssignedSelectors}
+            onSelectedSelectorsChange={setAppAssignedSelectors}
+            workspaceGroups={workspaceGroups}
+            workspaceUsers={workspaceUsers}
           />
           <Textarea
             label="Description"
@@ -2018,7 +2391,7 @@ function IdpAppsManager({
         open={Boolean(editingApp)}
         onClose={() => setEditingApp(null)}
         title={editingApp ? `Edit ${editingApp.name}` : "Edit IdP Application"}
-        description="Update application settings, client type, allowed scopes, redirect URIs, and MFA policy."
+        description="Update application settings, client type, allowed scopes, access policy, redirect URIs, and MFA policy."
         size="md"
       >
         {editingApp ? (
@@ -2107,11 +2480,13 @@ function IdpAppsManager({
                 })}
               </div>
             </div>
-            <Input
-              label="Assigned groups (comma-separated)"
-              placeholder="engineering, admins"
-              value={editGroupsInput}
-              onChange={(e) => setEditGroupsInput(e.target.value)}
+            <AppAccessPolicyPicker
+              accessPolicy={editAccessPolicy}
+              onAccessPolicyChange={setEditAccessPolicy}
+              selectedSelectors={editAssignedSelectors}
+              onSelectedSelectorsChange={setEditAssignedSelectors}
+              workspaceGroups={workspaceGroups}
+              workspaceUsers={workspaceUsers}
             />
             <Textarea
               label="Description"
@@ -2145,20 +2520,26 @@ function IdpAppsManager({
 interface OverviewAdminTabProps {
   initialChecks: AdminCheckItem[];
   apps: IdpAppView[];
+  workspaceGroups: WorkspaceGroup[];
+  workspaceUsers: AdminUserItem[];
   onAppsChange: (updater: (prev: IdpAppView[]) => IdpAppView[]) => void;
   push?: AppsAdminViewProps["push"];
   optionalGateways?: AppsAdminViewProps["optionalGateways"];
   onRefresh?: () => Promise<void> | void;
+  onRefreshDirectory?: () => Promise<void> | void;
   onNotify: NotifyFn;
 }
 
 function OverviewAdminTab({
   initialChecks,
   apps,
+  workspaceGroups,
+  workspaceUsers,
   onAppsChange,
   push,
   optionalGateways,
   onRefresh,
+  onRefreshDirectory,
   onNotify,
 }: OverviewAdminTabProps) {
   const [checks, setChecks] = useState<AdminCheckItem[]>(initialChecks);
@@ -2310,8 +2691,11 @@ function OverviewAdminTab({
       <Card className="p-4">
         <IdpAppsManager
           apps={apps}
+          workspaceGroups={workspaceGroups}
+          workspaceUsers={workspaceUsers}
           onAppsChange={onAppsChange}
           onRefresh={onRefresh}
+          onRefreshDirectory={onRefreshDirectory}
           onNotify={onNotify}
           compact
         />
@@ -2554,9 +2938,17 @@ function OverviewAdminTab({
 
 function UsersMailboxesAdminTab({
   currentUserId,
+  workspaceGroups,
+  onWorkspaceGroupsChange,
+  onRefreshGroups,
+  onUsersSynced,
   onNotify,
 }: {
   currentUserId: string;
+  workspaceGroups: WorkspaceGroup[];
+  onWorkspaceGroupsChange: (updater: (prev: WorkspaceGroup[]) => WorkspaceGroup[]) => void;
+  onRefreshGroups: () => Promise<void>;
+  onUsersSynced?: (users: AdminUserItem[]) => void;
   onNotify: NotifyFn;
 }) {
   const [loading, setLoading] = useState(true);
@@ -2564,6 +2956,21 @@ function UsersMailboxesAdminTab({
   const [invites, setInvites] = useState<AdminInviteItem[]>([]);
   const [mailboxes, setMailboxes] = useState<AdminMailboxItem[]>([]);
   const [domains, setDomains] = useState<ManagedDomainItem[]>([]);
+  const [distributionLists, setDistributionLists] = useState<DistributionListItem[]>([]);
+  const [chatChannels, setChatChannels] = useState<LinkableChatChannelItem[]>([]);
+
+  // Groups & Teams create / edit modal state
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<WorkspaceGroup | null>(null);
+  const [groupDisplayName, setGroupDisplayName] = useState("");
+  const [groupDescription, setGroupDescription] = useState("");
+  const [groupMemberUserIds, setGroupMemberUserIds] = useState<string[]>([]);
+  const [groupMemberSearch, setGroupMemberSearch] = useState("");
+  const [groupLinkedDistributionListId, setGroupLinkedDistributionListId] = useState("");
+  const [groupLinkedChatChannelId, setGroupLinkedChatChannelId] = useState("");
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
+  const [groupModalError, setGroupModalError] = useState<string | null>(null);
+  const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
 
   // Invite form
   const [inviteEmail, setInviteEmail] = useState("");
@@ -2611,13 +3018,19 @@ function UsersMailboxesAdminTab({
 
   const loadTabData = useCallback(async () => {
     setLoading(true);
-    const [usersRes, invitesRes, mailboxesRes, domainsRes] = await Promise.all([
+    const [usersRes, invitesRes, mailboxesRes, domainsRes, dlRes, channelsRes] = await Promise.all([
       apiJson<{ users?: AdminUserItem[] }>("/api/v1/admin/users"),
       apiJson<{ invites?: AdminInviteItem[] }>("/api/v1/admin/invites"),
       apiJson<{ mailboxes?: AdminMailboxItem[] }>("/api/v1/mail/mailboxes"),
       apiJson<{ domains?: ManagedDomainItem[] }>("/api/v1/mail/domains"),
+      apiJson<{ distributionLists?: DistributionListItem[] }>("/api/v1/mail/distribution-lists"),
+      towerRpc.chat.channels.list().catch(() => null),
+      onRefreshGroups(),
     ]);
-    if (usersRes.ok && Array.isArray(usersRes.data?.users)) setUsers(usersRes.data.users);
+    if (usersRes.ok && Array.isArray(usersRes.data?.users)) {
+      setUsers(usersRes.data.users);
+      onUsersSynced?.(usersRes.data.users);
+    }
     if (invitesRes.ok && Array.isArray(invitesRes.data?.invites))
       setInvites(invitesRes.data.invites);
     if (mailboxesRes.ok && Array.isArray(mailboxesRes.data?.mailboxes))
@@ -2630,8 +3043,14 @@ function UsersMailboxesAdminTab({
         setAliasDomainId((prev) => prev || list[0].id);
       }
     }
+    if (dlRes.ok && Array.isArray(dlRes.data?.distributionLists)) {
+      setDistributionLists(dlRes.data.distributionLists);
+    }
+    if (channelsRes && Array.isArray(channelsRes.channels)) {
+      setChatChannels(normalizeChatChannelList(channelsRes.channels));
+    }
     setLoading(false);
-  }, []);
+  }, [onRefreshGroups, onUsersSynced]);
 
   useEffect(() => {
     void loadTabData();
@@ -2922,6 +3341,105 @@ function UsersMailboxesAdminTab({
     }
   }
 
+  function openCreateGroupModal() {
+    setEditingGroup(null);
+    setGroupDisplayName("");
+    setGroupDescription("");
+    setGroupMemberUserIds([]);
+    setGroupMemberSearch("");
+    setGroupLinkedDistributionListId("");
+    setGroupLinkedChatChannelId("");
+    setGroupModalError(null);
+    setGroupModalOpen(true);
+  }
+
+  function openEditGroupModal(group: WorkspaceGroup) {
+    setEditingGroup(group);
+    setGroupDisplayName(group.displayName);
+    setGroupDescription(group.description ?? "");
+    setGroupMemberUserIds([...group.memberUserIds]);
+    setGroupMemberSearch("");
+    setGroupLinkedDistributionListId(group.linkedDistributionListId ?? "");
+    setGroupLinkedChatChannelId(group.linkedChatChannelId ?? "");
+    setGroupModalError(null);
+    setGroupModalOpen(true);
+  }
+
+  function toggleGroupMember(userId: string) {
+    setGroupMemberUserIds((prev) =>
+      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId],
+    );
+  }
+
+  async function handleSaveGroup(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const displayName = groupDisplayName.trim();
+    if (!displayName || groupSubmitting) return;
+
+    setGroupSubmitting(true);
+    setGroupModalError(null);
+    const description = groupDescription.trim();
+    const linkedDistributionListId = groupLinkedDistributionListId.trim() || null;
+    const linkedChatChannelId = groupLinkedChatChannelId.trim() || null;
+
+    try {
+      if (editingGroup) {
+        await towerRpc.groups.update({
+          id: editingGroup.id,
+          displayName,
+          description,
+          linkedDistributionListId,
+          linkedChatChannelId,
+        });
+        const memberRes = await towerRpc.groups.members.set({
+          id: editingGroup.id,
+          memberUserIds: groupMemberUserIds,
+        });
+        const saved = memberRes.group;
+        onWorkspaceGroupsChange((prev) =>
+          prev.map((item) => (item.id === saved.id ? saved : item)),
+        );
+        onNotify(`Updated group "${saved.displayName}".`, "success");
+      } else {
+        const createdRes = await towerRpc.groups.create({
+          displayName,
+          description,
+          memberUserIds: groupMemberUserIds,
+          linkedDistributionListId,
+          linkedChatChannelId,
+        });
+        const created = createdRes.group;
+        onWorkspaceGroupsChange((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
+        onNotify(`Created group "${created.displayName}".`, "success");
+      }
+      setGroupModalOpen(false);
+      setEditingGroup(null);
+    } catch (err) {
+      const message = getOrpcErrorMessage(
+        err,
+        editingGroup ? "Failed to update workspace group." : "Failed to create workspace group.",
+      );
+      setGroupModalError(message);
+      onNotify(message, "error");
+    } finally {
+      setGroupSubmitting(false);
+    }
+  }
+
+  async function handleDeleteGroup(group: WorkspaceGroup) {
+    if (deletingGroupId) return;
+    setDeletingGroupId(group.id);
+    try {
+      await towerRpc.groups.delete({ id: group.id });
+      onWorkspaceGroupsChange((prev) => prev.filter((item) => item.id !== group.id));
+      onNotify(`Deleted group "${group.displayName}".`, "success");
+    } catch (err) {
+      onNotify(getOrpcErrorMessage(err, `Failed to delete group "${group.displayName}".`), "error");
+    } finally {
+      setDeletingGroupId(null);
+    }
+  }
+
   const selectedMailbox = mailboxes.find((m) => m.id === selectedMailboxId) ?? null;
 
   // Determine primary mailboxes (earliest personal mailbox per user or matching owner email)
@@ -2940,11 +3458,28 @@ function UsersMailboxesAdminTab({
     return Boolean(ownerEmail && mbx.primaryAddress.trim().toLowerCase() === ownerEmail);
   }
 
+  const distributionListById = new Map(distributionLists.map((dl) => [dl.id, dl]));
+  const chatChannelById = new Map(chatChannels.map((ch) => [ch.id, ch]));
+  const userById = new Map(users.map((u) => [u.id, u]));
+  const filteredGroupUsers = users.filter((u) => {
+    const q = groupMemberSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      u.displayName.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      u.role.toLowerCase().includes(q)
+    );
+  });
+  const linkableChatChannels = chatChannels.filter(
+    (ch) => ch.kind !== "dm" || ch.id === groupLinkedChatChannelId,
+  );
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">{users.length} users</Badge>
+          <Badge tone="neutral">{workspaceGroups.length} groups</Badge>
           <Badge tone="neutral">{invites.length} invites</Badge>
           <Badge tone="neutral">{mailboxes.length} mailboxes</Badge>
         </div>
@@ -3073,6 +3608,119 @@ function UsersMailboxesAdminTab({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+      </Card>
+
+      {/* Groups & Teams */}
+      <Card className="space-y-4 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Users className="size-4 text-primary" aria-hidden="true" />
+              Groups &amp; Teams
+            </h3>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              Unified directory backed by SCIM 2.0 — powers OIDC{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+                groups
+              </code>{" "}
+              claims, SSO app assignment, shared mailboxes, calendars, and address books.
+            </p>
+          </div>
+          <Button variant="primary" size="touch" onClick={openCreateGroupModal}>
+            <Plus className="size-4" aria-hidden="true" />
+            <span>New Group / Team</span>
+          </Button>
+        </div>
+
+        {workspaceGroups.length === 0 ? (
+          <EmptyState
+            icon={<Users className="size-5" aria-hidden="true" />}
+            title={loading ? "Loading groups…" : "No workspace groups yet"}
+            description="Create teams like Engineering, Support, or Finance to manage SSO apps, shared mailboxes, calendars, address books, distribution lists, and chat channels from one place."
+          />
+        ) : (
+          <div className="space-y-2.5">
+            {workspaceGroups.map((group) => {
+              const linkedDl = group.linkedDistributionListId
+                ? distributionListById.get(group.linkedDistributionListId)
+                : undefined;
+              const linkedCh = group.linkedChatChannelId
+                ? chatChannelById.get(group.linkedChatChannelId)
+                : undefined;
+              const resolvedMembers = group.memberUserIds.map((uid) => {
+                const matched = userById.get(uid);
+                return matched ? matched.displayName : uid;
+              });
+              const previewMembers = resolvedMembers.slice(0, 5);
+              const overflowCount = Math.max(0, resolvedMembers.length - previewMembers.length);
+              const isDeleting = deletingGroupId === group.id;
+
+              return (
+                <div
+                  key={group.id}
+                  className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-semibold text-foreground">
+                        {group.displayName}
+                      </span>
+                      <Badge tone="info">
+                        {group.memberCount} {group.memberCount === 1 ? "member" : "members"}
+                      </Badge>
+                      {group.linkedDistributionListId ? (
+                        <Badge tone="primary">
+                          <Mail className="me-1 inline size-3" aria-hidden="true" />
+                          <span>
+                            {linkedDl ? linkedDl.address : group.linkedDistributionListId}
+                          </span>
+                        </Badge>
+                      ) : null}
+                      {group.linkedChatChannelId ? (
+                        <Badge tone="success">
+                          <Hash className="me-1 inline size-3" aria-hidden="true" />
+                          <span>{linkedCh ? linkedCh.name : group.linkedChatChannelId}</span>
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {group.description ? (
+                      <p className="text-xs text-muted-foreground">{group.description}</p>
+                    ) : null}
+                    {previewMembers.length > 0 ? (
+                      <p className="text-[11px] text-muted-foreground">
+                        Members: {previewMembers.join(", ")}
+                        {overflowCount > 0 ? ` +${overflowCount} more` : ""}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground">No members assigned yet.</p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      disabled={isDeleting}
+                      onClick={() => openEditGroupModal(group)}
+                    >
+                      <Pencil className="size-3.5" aria-hidden="true" />
+                      <span>Edit Members / Details</span>
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="touch"
+                      disabled={isDeleting}
+                      aria-label={`Delete group ${group.displayName}`}
+                      onClick={() => void handleDeleteGroup(group)}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>{isDeleting ? "Deleting…" : "Delete"}</span>
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </Card>
@@ -3492,21 +4140,45 @@ function UsersMailboxesAdminTab({
                 <Select
                   aria-label="Grantee type"
                   value={grantGranteeType}
-                  onChange={(e) =>
-                    setGrantGranteeType(e.target.value as "user" | "group" | "agent")
-                  }
+                  onChange={(e) => {
+                    setGrantGranteeType(e.target.value as "user" | "group" | "agent");
+                    setGrantGranteeId("");
+                  }}
                 >
                   <option value="user">user</option>
                   <option value="group">group</option>
                   <option value="agent">agent</option>
                 </Select>
-                <Input
-                  aria-label="Grantee ID"
-                  placeholder={users[0]?.id ?? "usr_..."}
-                  required
-                  value={grantGranteeId}
-                  onChange={(e) => setGrantGranteeId(e.target.value)}
-                />
+                {grantGranteeType === "group" && workspaceGroups.length > 0 ? (
+                  <Select
+                    aria-label="Workspace group"
+                    required
+                    value={grantGranteeId}
+                    onChange={(e) => setGrantGranteeId(e.target.value)}
+                  >
+                    <option value="">Select group…</option>
+                    {workspaceGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.displayName} ({g.memberCount}{" "}
+                        {g.memberCount === 1 ? "member" : "members"})
+                      </option>
+                    ))}
+                  </Select>
+                ) : (
+                  <Input
+                    aria-label="Grantee ID"
+                    placeholder={
+                      grantGranteeType === "group"
+                        ? "grp_..."
+                        : grantGranteeType === "agent"
+                          ? "agt_..."
+                          : (users[0]?.id ?? "usr_...")
+                    }
+                    required
+                    value={grantGranteeId}
+                    onChange={(e) => setGrantGranteeId(e.target.value)}
+                  />
+                )}
                 <Select
                   aria-label="Delegation permission"
                   value={grantPermission}
@@ -3527,32 +4199,253 @@ function UsersMailboxesAdminTab({
                 <p className="text-xs text-muted-foreground">No active delegation grants.</p>
               ) : (
                 <div className="space-y-1.5">
-                  {grants.map((g) => (
-                    <div
-                      key={g.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="neutral">{g.granteeType}</Badge>
-                        <span className="font-mono text-foreground">{g.granteeId}</span>
-                        <Badge tone="primary">{g.permission}</Badge>
-                      </div>
-                      <Button
-                        variant="destructive"
-                        size="touch"
-                        onClick={() => void handleDeleteGrant(g)}
+                  {grants.map((g) => {
+                    const matchedGroup =
+                      g.granteeType === "group"
+                        ? workspaceGroups.find((grp) => grp.id === g.granteeId)
+                        : undefined;
+                    const matchedUser =
+                      g.granteeType === "user" ? userById.get(g.granteeId) : undefined;
+                    const granteeLabel = matchedGroup
+                      ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
+                      : matchedUser
+                        ? `${matchedUser.displayName} (${matchedUser.email})`
+                        : g.granteeId;
+                    return (
+                      <div
+                        key={g.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
                       >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                        <span>Revoke</span>
-                      </Button>
-                    </div>
-                  ))}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="neutral">{g.granteeType}</Badge>
+                          <span
+                            className={
+                              matchedGroup || matchedUser
+                                ? "font-medium text-foreground"
+                                : "font-mono text-foreground"
+                            }
+                          >
+                            {granteeLabel}
+                          </span>
+                          <Badge tone="primary">{g.permission}</Badge>
+                        </div>
+                        <Button
+                          variant="destructive"
+                          size="touch"
+                          onClick={() => void handleDeleteGrant(g)}
+                        >
+                          <Trash2 className="size-3.5" aria-hidden="true" />
+                          <span>Revoke</span>
+                        </Button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
           </div>
         ) : null}
       </Card>
+
+      {/* Create / Edit Group Modal */}
+      <Modal
+        open={groupModalOpen}
+        onClose={() => {
+          setGroupModalOpen(false);
+          setEditingGroup(null);
+        }}
+        title={editingGroup ? `Edit Group — ${editingGroup.displayName}` : "Create Group / Team"}
+        description="Manage group details, member roster, and optional synced distribution lists or team chat channels."
+        size="lg"
+      >
+        <form onSubmit={handleSaveGroup} className="space-y-4">
+          {groupModalError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {groupModalError}
+            </div>
+          ) : null}
+
+          <Input
+            label="Group / Team name"
+            required
+            placeholder="e.g. Engineering"
+            value={groupDisplayName}
+            onChange={(e) => setGroupDisplayName(e.target.value)}
+          />
+
+          <Textarea
+            label="Description (optional)"
+            rows={2}
+            placeholder="e.g. Core platform engineering team"
+            value={groupDescription}
+            onChange={(e) => setGroupDescription(e.target.value)}
+          />
+
+          {/* Member Multi-Select Checklist */}
+          <div className="space-y-2 rounded-lg border border-border bg-muted/25 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <p className="text-xs font-semibold text-foreground">Members</p>
+                <Badge tone="info">{groupMemberUserIds.length} selected</Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {filteredGroupUsers.length > 0 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      const visibleIds = filteredGroupUsers.map((u) => u.id);
+                      setGroupMemberUserIds((prev) =>
+                        Array.from(new Set([...prev, ...visibleIds])),
+                      );
+                    }}
+                  >
+                    Select visible
+                  </Button>
+                ) : null}
+                {groupMemberUserIds.length > 0 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setGroupMemberUserIds([])}
+                  >
+                    Clear
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                aria-label="Filter workspace users"
+                placeholder="Search members by name, email, or role…"
+                value={groupMemberSearch}
+                onChange={(e) => setGroupMemberSearch(e.target.value)}
+                className="min-h-10 w-full rounded-lg border border-input bg-background pe-3 ps-9 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              />
+            </div>
+
+            {users.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No workspace users loaded.</p>
+            ) : filteredGroupUsers.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No users match "{groupMemberSearch}".</p>
+            ) : (
+              <div className="max-h-56 space-y-1 overflow-y-auto pe-1">
+                {filteredGroupUsers.map((u) => {
+                  const checked = groupMemberUserIds.includes(u.id);
+                  return (
+                    <label
+                      key={u.id}
+                      className={cn(
+                        "flex min-h-11 cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                        checked
+                          ? "border-primary/40 bg-primary/10"
+                          : "border-border bg-background hover:bg-accent/50",
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleGroupMember(u.id)}
+                          className="size-4 shrink-0 rounded border-input accent-primary"
+                        />
+                        <span className="min-w-0">
+                          <span className="block truncate font-semibold text-foreground">
+                            {u.displayName}
+                          </span>
+                          <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                            {u.email}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        <Badge tone="neutral">{u.role}</Badge>
+                        {u.disabled ? <Badge tone="destructive">disabled</Badge> : null}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Linked Distribution List & Team Chat Channel */}
+          <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3">
+            <div>
+              <p className="text-xs font-semibold text-foreground">
+                Synced Distribution List &amp; Chat Channel (optional)
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                Members are automatically synced to linked distribution lists and team chat channels
+                whenever this group&apos;s membership changes.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Select
+                label="Linked distribution list"
+                value={groupLinkedDistributionListId}
+                onChange={(e) => setGroupLinkedDistributionListId(e.target.value)}
+              >
+                <option value="">None (not linked)</option>
+                {distributionLists.map((dl) => (
+                  <option key={dl.id} value={dl.id}>
+                    {dl.displayName} ({dl.address})
+                  </option>
+                ))}
+              </Select>
+              <Select
+                label="Linked team chat channel"
+                value={groupLinkedChatChannelId}
+                onChange={(e) => setGroupLinkedChatChannelId(e.target.value)}
+              >
+                <option value="">None (not linked)</option>
+                {linkableChatChannels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    #{ch.name} ({ch.kind})
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              onClick={() => {
+                setGroupModalOpen(false);
+                setEditingGroup(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="touch" disabled={groupSubmitting}>
+              <Check className="size-4" aria-hidden="true" />
+              <span>
+                {groupSubmitting
+                  ? editingGroup
+                    ? "Saving…"
+                    : "Creating…"
+                  : editingGroup
+                    ? "Save Group & Members"
+                    : "Create Group"}
+              </span>
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Effective Capabilities Inspector Modal */}
       <Modal
@@ -10600,6 +11493,8 @@ export function AppsAdminView({
   onNotify,
 }: AppsAdminViewProps) {
   const [registeredApps, setRegisteredApps] = useState<IdpAppView[]>(idpApps);
+  const [workspaceGroups, setWorkspaceGroups] = useState<WorkspaceGroup[]>([]);
+  const [workspaceUsers, setWorkspaceUsers] = useState<AdminUserItem[]>([]);
   const [internalAdminTab, setInternalAdminTab] = useState<AdminTab>(activeTabProp ?? "overview");
   const adminTab = activeTabProp ?? internalAdminTab;
   const selectAdminTab = (nextTab: AdminTab) => {
@@ -10611,6 +11506,37 @@ export function AppsAdminView({
   useEffect(() => {
     setRegisteredApps(idpApps);
   }, [idpApps]);
+
+  const loadWorkspaceGroups = useCallback(async () => {
+    try {
+      const data = await towerRpc.groups.list();
+      setWorkspaceGroups(Array.isArray(data.groups) ? data.groups : []);
+    } catch {
+      // Non-fatal if session lacks contacts:read or network hiccups
+    }
+  }, []);
+
+  const loadWorkspaceUsers = useCallback(async () => {
+    const res = await apiJson<{ users?: AdminUserItem[] }>("/api/v1/admin/users");
+    if (res.ok && Array.isArray(res.data?.users)) {
+      setWorkspaceUsers(res.data.users);
+    }
+  }, []);
+
+  const refreshDirectory = useCallback(async () => {
+    await Promise.all([loadWorkspaceGroups(), loadWorkspaceUsers()]);
+  }, [loadWorkspaceGroups, loadWorkspaceUsers]);
+
+  useEffect(() => {
+    if (
+      mode === "apps" ||
+      adminTab === "overview" ||
+      adminTab === "users" ||
+      adminTab === "security"
+    ) {
+      void refreshDirectory();
+    }
+  }, [mode, adminTab, refreshDirectory]);
 
   if (mode === "apps") {
     return (
@@ -10681,8 +11607,11 @@ export function AppsAdminView({
         {/* Live Application Launcher with Register / Disable / Delete */}
         <IdpAppsManager
           apps={registeredApps}
+          workspaceGroups={workspaceGroups}
+          workspaceUsers={workspaceUsers}
           onAppsChange={setRegisteredApps}
           onRefresh={onRefresh}
+          onRefreshDirectory={refreshDirectory}
           onNotify={onNotify}
         />
 
@@ -10838,14 +11767,24 @@ export function AppsAdminView({
         <OverviewAdminTab
           initialChecks={adminChecks}
           apps={registeredApps}
+          workspaceGroups={workspaceGroups}
+          workspaceUsers={workspaceUsers}
           onAppsChange={setRegisteredApps}
           push={push}
           optionalGateways={optionalGateways}
           onRefresh={onRefresh}
+          onRefreshDirectory={refreshDirectory}
           onNotify={onNotify}
         />
       ) : adminTab === "users" ? (
-        <UsersMailboxesAdminTab currentUserId={currentUserId} onNotify={onNotify} />
+        <UsersMailboxesAdminTab
+          currentUserId={currentUserId}
+          workspaceGroups={workspaceGroups}
+          onWorkspaceGroupsChange={setWorkspaceGroups}
+          onRefreshGroups={loadWorkspaceGroups}
+          onUsersSynced={setWorkspaceUsers}
+          onNotify={onNotify}
+        />
       ) : adminTab === "domains" ? (
         <DomainsDeliverabilityAdminTab onNotify={onNotify} onRefreshAdmin={onRefresh} />
       ) : adminTab === "security" ? (

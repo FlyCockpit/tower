@@ -1,3 +1,4 @@
+import type { WorkspaceGroup } from "@tower/contracts";
 import {
   Badge,
   Button,
@@ -215,6 +216,8 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
   const [shareBook, setShareBook] = useState<AddressBookItem | null>(null);
   const [bookGrants, setBookGrants] = useState<AddressBookGrantItem[]>([]);
   const [grantsLoading, setGrantsLoading] = useState(false);
+  const [workspaceGroups, setWorkspaceGroups] = useState<WorkspaceGroup[]>([]);
+  const [workspaceGroupsLoading, setWorkspaceGroupsLoading] = useState(false);
   const [grantType, setGrantType] = useState<"user" | "group">("user");
   const [grantTarget, setGrantTarget] = useState("");
   const [grantPermission, setGrantPermission] = useState<"read" | "write">("read");
@@ -523,6 +526,18 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     }
   }, []);
 
+  const loadWorkspaceGroups = useCallback(async () => {
+    setWorkspaceGroupsLoading(true);
+    try {
+      const data = await towerRpc.groups.list();
+      setWorkspaceGroups(Array.isArray(data.groups) ? data.groups : []);
+    } catch {
+      // Non-fatal: falls back to manual group ID input if unavailable
+    } finally {
+      setWorkspaceGroupsLoading(false);
+    }
+  }, []);
+
   function openShareBookModal(book: AddressBookItem) {
     setShareBook(book);
     setGrantType("user");
@@ -530,6 +545,7 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     setGrantPermission("read");
     setGrantError(null);
     void loadBookGrants(book.id);
+    void loadWorkspaceGroups();
     if (directoryUsers.length === 0) {
       void loadDirectory("");
     }
@@ -1839,29 +1855,54 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
                 </Select>
               </div>
 
-              {grantType === "user" && directoryUsers.length > 0 && (
+              {grantType === "user" ? (
+                <>
+                  {directoryUsers.length > 0 && (
+                    <Select
+                      label="Select workspace user"
+                      value={directoryUsers.some((u) => u.id === grantTarget) ? grantTarget : ""}
+                      onChange={(e) => {
+                        if (e.target.value) setGrantTarget(e.target.value);
+                      }}
+                    >
+                      <option value="">Choose a user or enter ID below…</option>
+                      {directoryUsers.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.displayName} ({u.email})
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+
+                  <Input
+                    label="User ID"
+                    placeholder="usr_..."
+                    value={grantTarget}
+                    onChange={(e) => setGrantTarget(e.target.value)}
+                  />
+                </>
+              ) : workspaceGroups.length > 0 ? (
                 <Select
-                  label="Select workspace user"
-                  value={directoryUsers.some((u) => u.id === grantTarget) ? grantTarget : ""}
-                  onChange={(e) => {
-                    if (e.target.value) setGrantTarget(e.target.value);
-                  }}
+                  label="Select workspace group"
+                  value={grantTarget}
+                  onChange={(e) => setGrantTarget(e.target.value)}
                 >
-                  <option value="">Choose a user or enter ID below…</option>
-                  {directoryUsers.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.displayName} ({u.email})
+                  <option value="">Choose a group or team…</option>
+                  {workspaceGroups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.displayName} ({group.memberCount}{" "}
+                      {group.memberCount === 1 ? "member" : "members"})
                     </option>
                   ))}
                 </Select>
+              ) : (
+                <Input
+                  label="Group ID"
+                  placeholder={workspaceGroupsLoading ? "Loading groups…" : "grp_..."}
+                  value={grantTarget}
+                  onChange={(e) => setGrantTarget(e.target.value)}
+                />
               )}
-
-              <Input
-                label={grantType === "user" ? "User ID" : "Group ID"}
-                placeholder={grantType === "user" ? "usr_..." : "grp_..."}
-                value={grantTarget}
-                onChange={(e) => setGrantTarget(e.target.value)}
-              />
 
               <div className="flex justify-end">
                 <Button type="submit" variant="primary" size="touch" disabled={grantSaving}>
@@ -1888,6 +1929,10 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
                       grant.granteeType === "user"
                         ? directoryUsers.find((u) => u.id === grant.granteeId)
                         : undefined;
+                    const matchedGroup =
+                      grant.granteeType === "group"
+                        ? workspaceGroups.find((g) => g.id === grant.granteeId)
+                        : undefined;
                     return (
                       <div
                         key={grant.id}
@@ -1898,7 +1943,9 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
                           <span className="truncate font-medium text-foreground">
                             {matchedUser
                               ? `${matchedUser.displayName} (${matchedUser.email})`
-                              : grant.granteeId}
+                              : matchedGroup
+                                ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
+                                : grant.granteeId}
                           </span>
                           <Badge tone={grant.permission === "write" ? "primary" : "info"}>
                             {grant.permission}

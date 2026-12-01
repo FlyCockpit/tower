@@ -1202,8 +1202,33 @@ async function runScenario9(baseUrl) {
       meetingsAudit.capStatus === 200 &&
       meetingsAudit.transcriptionGloballyEnabled === false &&
       meetingsAudit.openapiVersion === "3.1.1" &&
-      meetingsAudit.openapiPathCount >= 30,
+      meetingsAudit.openapiPathCount >= 35,
     `Meetings / oRPC E2E audit failed: ${JSON.stringify(meetingsAudit)}`,
+  );
+
+  // 4. Groups & Teams Admin UI (/admin/users) -> create "Platform Team" -> verify persistence & SSO App Picker (/apps)
+  const E2E_GROUP_NAME = "Platform Team";
+  ab(["open", `${baseUrl}/admin/users`]);
+  await waitForBodyText("Groups & Teams", "Groups & Teams card on /admin/users");
+  ab(["find", "role", "button", "click", "--name", "New Group / Team"]);
+  await waitForBodyText("Create Group / Team", "Create Group / Team modal");
+  ab(["find", "label", "Group / Team name", "fill", E2E_GROUP_NAME]);
+  ab(["find", "role", "button", "click", "--name", "Create Group"]);
+  await waitForBodyText(E2E_GROUP_NAME, "created Platform Team group rendered");
+
+  ab(["reload"]);
+  await waitForBodyText(E2E_GROUP_NAME, "Platform Team persisted after reload");
+
+  ab(["open", `${baseUrl}/apps`]);
+  await waitForBodyText("Register OIDC / SAML App", "Apps view with Register button");
+  ab(["find", "role", "button", "click", "--name", "Register OIDC / SAML App"]);
+  await waitForBodyText(
+    "Restricted (selected groups, roles & users)",
+    "Explicit Restricted access policy toggle in Register App modal",
+  );
+  await waitForBodyText(
+    E2E_GROUP_NAME,
+    "Platform Team appears in OIDC/SAML Group/Role/User picker",
   );
 }
 

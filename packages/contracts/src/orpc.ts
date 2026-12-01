@@ -114,6 +114,21 @@ const meetingsCapabilitiesOutputSchema = z.object({
   idleTimeoutMinutes: z.number(),
 });
 
+export const workspaceGroupSchema = z.object({
+  id: z.string(),
+  displayName: z.string(),
+  description: z.string(),
+  externalId: z.string().nullable(),
+  memberUserIds: z.array(z.string()),
+  memberCount: z.number().int().nonnegative(),
+  linkedDistributionListId: z.string().nullable(),
+  linkedChatChannelId: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type WorkspaceGroup = z.infer<typeof workspaceGroupSchema>;
+
 export const towerContract = {
   system: {
     health: baseContract
@@ -1115,6 +1130,105 @@ export const towerContract = {
           }),
         ),
     },
+  },
+
+  groups: {
+    list: baseContract
+      .route({
+        method: "GET",
+        path: "/groups",
+        summary: "List workspace groups and teams",
+        tags: ["Groups"],
+      })
+      .output(
+        z.object({
+          groups: z.array(workspaceGroupSchema),
+        }),
+      ),
+
+    create: baseContract
+      .route({
+        method: "POST",
+        path: "/groups",
+        summary: "Create a workspace group or team",
+        tags: ["Groups"],
+      })
+      .input(
+        z.object({
+          displayName: z.string().trim().min(1).max(120),
+          description: z.string().max(400).optional(),
+          memberUserIds: z.array(z.string().min(1)).max(500).optional(),
+          linkedDistributionListId: z.string().nullable().optional(),
+          linkedChatChannelId: z.string().nullable().optional(),
+        }),
+      )
+      .output(
+        z.object({
+          group: workspaceGroupSchema,
+        }),
+      ),
+
+    update: baseContract
+      .route({
+        method: "PATCH",
+        path: "/groups/{id}",
+        summary: "Update workspace group metadata and linked resources",
+        tags: ["Groups"],
+      })
+      .input(
+        z.object({
+          id: z.string().min(1),
+          displayName: z.string().trim().min(1).max(120).optional(),
+          description: z.string().max(400).optional(),
+          linkedDistributionListId: z.string().nullable().optional(),
+          linkedChatChannelId: z.string().nullable().optional(),
+        }),
+      )
+      .output(
+        z.object({
+          group: workspaceGroupSchema,
+        }),
+      ),
+
+    members: {
+      set: baseContract
+        .route({
+          method: "PUT",
+          path: "/groups/{id}/members",
+          summary: "Replace members of a workspace group or team",
+          tags: ["Groups"],
+        })
+        .input(
+          z.object({
+            id: z.string().min(1),
+            memberUserIds: z.array(z.string().min(1)).max(500),
+          }),
+        )
+        .output(
+          z.object({
+            group: workspaceGroupSchema,
+          }),
+        ),
+    },
+
+    delete: baseContract
+      .route({
+        method: "DELETE",
+        path: "/groups/{id}",
+        summary: "Delete a workspace group or team",
+        tags: ["Groups"],
+      })
+      .input(
+        z.object({
+          id: z.string().min(1),
+        }),
+      )
+      .output(
+        z.object({
+          deleted: z.boolean(),
+          id: z.string(),
+        }),
+      ),
   },
 };
 

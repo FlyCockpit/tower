@@ -1918,6 +1918,46 @@ export const ROUTE_POLICY_MANIFEST: readonly RoutePolicyMeta[] = [
     scopes: ["agents:manage"],
     summary: "List credentials and API keys for an AI agent identity (v2)",
   },
+  {
+    method: "GET",
+    path: "/api/v2/groups",
+    auth: "bearer_or_session",
+    action: "orpc.groups.list",
+    scopes: ["contacts:read"],
+    summary: "List workspace groups and teams (v2)",
+  },
+  {
+    method: "POST",
+    path: "/api/v2/groups",
+    auth: "bearer_or_session",
+    action: "orpc.groups.create",
+    scopes: ["idp:admin"],
+    summary: "Create a workspace group or team (v2)",
+  },
+  {
+    method: "PATCH",
+    path: "/api/v2/groups/:id",
+    auth: "bearer_or_session",
+    action: "orpc.groups.update",
+    scopes: ["idp:admin"],
+    summary: "Update workspace group metadata and linked resources (v2)",
+  },
+  {
+    method: "PUT",
+    path: "/api/v2/groups/:id/members",
+    auth: "bearer_or_session",
+    action: "orpc.groups.members.set",
+    scopes: ["idp:admin"],
+    summary: "Replace members of a workspace group or team (v2)",
+  },
+  {
+    method: "DELETE",
+    path: "/api/v2/groups/:id",
+    auth: "bearer_or_session",
+    action: "orpc.groups.delete",
+    scopes: ["idp:admin"],
+    summary: "Delete a workspace group or team (v2)",
+  },
 ];
 
 export const RESERVED_BACKEND_PREFIXES = [

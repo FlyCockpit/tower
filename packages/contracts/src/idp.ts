@@ -23,6 +23,7 @@ export interface IdpAppView {
   launchUrl: string;
   description: string;
   mfaPolicy: MfaPolicy;
+  accessPolicy?: "all_users" | "restricted";
   assignedGroups: string[];
   status: "active" | "disabled";
 }

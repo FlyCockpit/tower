@@ -66,6 +66,7 @@ export {
   applyInitialMigration,
   CORE_MIGRATIONS,
   DAV_SYNC_AND_RAW_ICS_MIGRATION_SQL,
+  GROUPS_TEAMS_AND_APP_ACCESS_MIGRATION_SQL,
   INITIAL_MIGRATION_SQL,
   INITIAL_SCHEMA_SQL,
   RECORDINGS_TRANSCRIPTS_VTODO_MIGRATION_SQL,
@@ -101,6 +102,13 @@ export const TOWER_MIGRATIONS = [
     filename: "0004_recordings_transcripts_vtodo.sql",
     description:
       "Additive meeting recordings, opt-in encrypted Whisper transcripts, idle meeting activity/schedule tracking, and CalDAV VTODO tasks",
+  },
+  {
+    id: "core:0005_groups_teams_and_app_access.sql",
+    track: "core",
+    filename: "0005_groups_teams_and_app_access.sql",
+    description:
+      "Additive first-class workspace groups/teams metadata & linked distribution-list/chat-channel columns on scim_groups, plus explicit OIDC/SAML access_policy on idp_applications",
   },
 ] as const;
 

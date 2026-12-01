@@ -328,6 +328,7 @@ const createIdpAppSchema = z.object({
   samlAcsUrl: z.string().url().max(2048).optional(),
   samlEntityId: z.string().trim().min(3).max(512).optional(),
   mfaPolicy: z.enum(["optional", "mfa-required", "passkey-required"]).default("mfa-required"),
+  accessPolicy: z.enum(["all_users", "restricted"]).optional(),
   assignedGroups: z.array(z.string().min(1).max(64)).max(50).default([]),
   serviceUserId: z.string().trim().min(1).max(64).optional(),
 });
@@ -346,6 +347,7 @@ const updateIdpAppSchema = z.object({
   samlAcsUrl: z.string().url().max(2048).nullable().optional(),
   samlEntityId: z.string().trim().min(3).max(512).nullable().optional(),
   mfaPolicy: z.enum(["optional", "mfa-required", "passkey-required"]).optional(),
+  accessPolicy: z.enum(["all_users", "restricted"]).optional(),
   assignedGroups: z.array(z.string().min(1).max(64)).max(50).optional(),
   serviceUserId: z.string().trim().min(1).max(64).nullable().optional(),
   disabled: z.boolean().optional(),
@@ -400,12 +402,40 @@ async function verifyStoredClientSecret(
   }
 }
 
-async function enforceAppPolicyForActor(
+export function resolveAppAccessPolicy(
+  appRecord: Pick<IdpApplicationRecord, "accessPolicy" | "assignedGroups">,
+): "all_users" | "restricted" {
+  if (appRecord.accessPolicy === "restricted" || appRecord.accessPolicy === "all_users") {
+    return appRecord.accessPolicy;
+  }
+  return appRecord.assignedGroups.length > 0 ? "restricted" : "all_users";
+}
+
+export function serializeIdpAppView(
+  app: IdpApplicationRecord & { clientType?: "confidential" | "public" },
+) {
+  return {
+    ...mapIdpAppToView(app),
+    accessPolicy: resolveAppAccessPolicy(app),
+  };
+}
+
+export async function enforceAppPolicyForActor(
   repos: TowerRepositories,
   actor: ActorContext,
   appRecord: IdpApplicationRecord,
 ): Promise<{ ok: true } | { ok: false; status: 403; error: string; description: string }> {
-  if (appRecord.assignedGroups.length > 0) {
+  const isRestricted = appRecord.accessPolicy === "restricted";
+  if (isRestricted && appRecord.assignedGroups.length === 0) {
+    return {
+      ok: false,
+      status: 403,
+      error: "access_denied",
+      description: "This application is restricted and has no assigned groups, roles, or users",
+    };
+  }
+
+  if (isRestricted || appRecord.assignedGroups.length > 0) {
     const { results: groupRows } = await repos.db
       .prepare(
         `SELECT g.id, g.display_name
@@ -2819,19 +2849,19 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
       isAdminOrOwner(actor) &&
       (requireInteractiveSession(actor) || hasScope(actor, "idp:admin"))
     ) {
-      return c.json({ apps: apps.map(mapIdpAppToView) });
+      return c.json({ apps: apps.map(serializeIdpAppView) });
     }
     const visible: IdpApplicationRecord[] = [];
     for (const a of apps) {
       if (a.disabled) continue;
-      if (a.assignedGroups.length === 0) {
+      if (a.accessPolicy !== "restricted" && a.assignedGroups.length === 0) {
         visible.push(a);
         continue;
       }
       const policy = await enforceAppPolicyForActor(repos, actor, { ...a, mfaPolicy: "optional" });
       if (policy.ok) visible.push(a);
     }
-    return c.json({ apps: visible.map(mapIdpAppToView) });
+    return c.json({ apps: visible.map(serializeIdpAppView) });
   });
 
   app.post("/api/v1/idp/apps", async (c) => {
@@ -2939,6 +2969,10 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
       });
     }
 
+    const resolvedAccessPolicy: "all_users" | "restricted" =
+      parsed.data.accessPolicy ??
+      (parsed.data.assignedGroups.length > 0 ? "restricted" : "all_users");
+
     const created = await repos.ops.createIdpApp({
       name: parsed.data.name,
       slug,
@@ -2953,6 +2987,7 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
       samlAcsUrl: parsed.data.samlAcsUrl ?? null,
       samlEntityId: parsed.data.samlEntityId ?? null,
       mfaPolicy: parsed.data.mfaPolicy,
+      accessPolicy: resolvedAccessPolicy,
       assignedGroups: parsed.data.assignedGroups,
     });
 
@@ -2965,10 +3000,12 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
         .run();
     }
 
-    await runtime.appendAudit(repos, actor, "idp.apps.create", `app:${created.id}`);
+    await runtime.appendAudit(repos, actor, "idp.apps.create", `app:${created.id}`, "ok", {
+      accessPolicy: resolvedAccessPolicy,
+    });
     return c.json(
       {
-        app: mapIdpAppToView({ ...created, clientType: effectiveClientType }),
+        app: serializeIdpAppView({ ...created, clientType: effectiveClientType }),
         clientId: created.clientId,
         clientType: effectiveClientType,
         ...(rawClientSecret ? { clientSecret: rawClientSecret } : {}),
@@ -3129,6 +3166,18 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
         : parsed.data.enabled !== undefined
           ? !parsed.data.enabled
           : existing.disabled;
+    const nextAssignedGroups =
+      parsed.data.assignedGroups !== undefined
+        ? parsed.data.assignedGroups
+        : parsed.data.accessPolicy === "all_users"
+          ? []
+          : existing.assignedGroups;
+    const nextAccessPolicy: "all_users" | "restricted" =
+      parsed.data.accessPolicy !== undefined
+        ? parsed.data.accessPolicy
+        : parsed.data.assignedGroups !== undefined && parsed.data.assignedGroups.length > 0
+          ? "restricted"
+          : resolveAppAccessPolicy(existing);
 
     const now = nowIso();
     const updateAppStmt = repos.db
@@ -3145,6 +3194,7 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
            saml_acs_url = ?,
            saml_entity_id = ?,
            mfa_policy = ?,
+           access_policy = ?,
            assigned_groups_json = ?,
            disabled = ?,
            updated_at = ?
@@ -3162,7 +3212,8 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
         parsed.data.samlAcsUrl !== undefined ? parsed.data.samlAcsUrl : existing.samlAcsUrl,
         parsed.data.samlEntityId !== undefined ? parsed.data.samlEntityId : existing.samlEntityId,
         parsed.data.mfaPolicy ?? existing.mfaPolicy,
-        JSON.stringify(parsed.data.assignedGroups ?? existing.assignedGroups),
+        nextAccessPolicy,
+        JSON.stringify(nextAssignedGroups),
         nextDisabled ? 1 : 0,
         now,
         appId,
@@ -3214,12 +3265,13 @@ export function registerIdpScimRoutes(app: Hono, runtime: TowerRuntime): void {
     const updated = (await repos.ops.getIdpAppById(appId)) ?? existing;
     await runtime.appendAudit(repos, actor, "idp.apps.update", `app:${appId}`, "ok", {
       disabled: updated.disabled,
+      accessPolicy: updated.accessPolicy,
       revokedTokens,
       revokedAuthCodes,
       provisionedClientSecret: Boolean(provisionedClientSecret),
     });
     return c.json({
-      app: mapIdpAppToView({ ...updated, clientType: nextClientType }),
+      app: serializeIdpAppView({ ...updated, clientType: nextClientType }),
       raw: { ...updated, clientType: nextClientType },
       ...(provisionedClientSecret ? { clientSecret: provisionedClientSecret } : {}),
       ...(nextDisabled ? { revokedTokens, revokedAuthCodes } : {}),

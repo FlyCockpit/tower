@@ -1847,6 +1847,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_tasks_cal_href
   WHERE dav_href IS NOT NULL;
 `;
 
+/**
+ * Additive core migration 0005 for first-class workspace groups/teams on scim_groups
+ * and explicit OIDC/SAML access_policy on idp_applications.
+ * Kept byte-for-byte identical to `packages/db/migrations/core/0005_groups_teams_and_app_access.sql`.
+ */
+export const GROUPS_TEAMS_AND_APP_ACCESS_MIGRATION_SQL = `-- FlyCockpit/tower additive core migration 0005 (core/0005_groups_teams_and_app_access.sql)
+-- Adds first-class workspace groups/teams metadata and distribution-list / chat-channel links
+-- on scim_groups, and explicit OIDC/SAML access_policy on idp_applications.
+
+PRAGMA foreign_keys = ON;
+
+ALTER TABLE scim_groups ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE scim_groups ADD COLUMN linked_distribution_list_id TEXT REFERENCES distribution_lists(id) ON DELETE SET NULL;
+ALTER TABLE scim_groups ADD COLUMN linked_chat_channel_id TEXT REFERENCES chat_channels(id) ON DELETE SET NULL;
+ALTER TABLE idp_applications ADD COLUMN access_policy TEXT NOT NULL DEFAULT 'all_users' CHECK (access_policy IN ('all_users', 'restricted'));
+`;
+
 /** Backward-compatible alias for `INITIAL_SCHEMA_SQL`. */
 export const INITIAL_MIGRATION_SQL = INITIAL_SCHEMA_SQL;
 
@@ -1870,6 +1887,11 @@ export const CORE_MIGRATIONS: readonly MigrationEntry[] = [
     track: "core",
     filename: "0004_recordings_transcripts_vtodo.sql",
     sql: RECORDINGS_TRANSCRIPTS_VTODO_MIGRATION_SQL,
+  },
+  {
+    track: "core",
+    filename: "0005_groups_teams_and_app_access.sql",
+    sql: GROUPS_TEAMS_AND_APP_ACCESS_MIGRATION_SQL,
   },
 ];
 

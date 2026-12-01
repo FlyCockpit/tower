@@ -145,8 +145,23 @@ export interface IdpApplicationRecord {
   samlAcsUrl: string | null;
   samlEntityId: string | null;
   mfaPolicy: "optional" | "mfa-required" | "passkey-required";
+  accessPolicy?: "all_users" | "restricted";
   assignedGroups: string[];
   disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceGroupRecord {
+  id: string;
+  displayName: string;
+  description: string;
+  externalId: string | null;
+  etag: string;
+  memberUserIds: string[];
+  memberCount: number;
+  linkedDistributionListId: string | null;
+  linkedChatChannelId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -778,8 +793,21 @@ interface RawIdpAppRow {
   saml_acs_url: string | null;
   saml_entity_id: string | null;
   mfa_policy: IdpApplicationRecord["mfaPolicy"];
+  access_policy?: "all_users" | "restricted" | null;
   assigned_groups_json: string;
   disabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawWorkspaceGroupRow {
+  id: string;
+  external_id: string | null;
+  display_name: string;
+  description?: string | null;
+  etag: string;
+  linked_distribution_list_id?: string | null;
+  linked_chat_channel_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1407,8 +1435,28 @@ function mapIdpApp(row: RawIdpAppRow): IdpApplicationRecord {
     samlAcsUrl: row.saml_acs_url,
     samlEntityId: row.saml_entity_id,
     mfaPolicy: row.mfa_policy,
+    accessPolicy: row.access_policy === "restricted" ? "restricted" : "all_users",
     assignedGroups: parseJson<string[]>(row.assigned_groups_json, []),
     disabled: toBool(row.disabled),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapWorkspaceGroup(
+  row: RawWorkspaceGroupRow,
+  memberUserIds: string[],
+): WorkspaceGroupRecord {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    description: row.description ?? "",
+    externalId: row.external_id ?? null,
+    etag: row.etag,
+    memberUserIds,
+    memberCount: memberUserIds.length,
+    linkedDistributionListId: row.linked_distribution_list_id ?? null,
+    linkedChatChannelId: row.linked_chat_channel_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -2156,19 +2204,21 @@ export class IdpOpsRepository {
     samlAcsUrl?: string | null;
     samlEntityId?: string | null;
     mfaPolicy?: IdpApplicationRecord["mfaPolicy"];
+    accessPolicy?: "all_users" | "restricted";
     assignedGroups?: string[];
   }): Promise<IdpApplicationRecord> {
     const id = input.id ?? createId("app");
     const now = nowIso();
     const resolvedClientType =
       input.clientType ?? (input.clientSecretEnvelopeJson ? "confidential" : "public");
+    const resolvedAccessPolicy = input.accessPolicy ?? "all_users";
     await this.#db
       .prepare(
         `INSERT INTO idp_applications (
           id, name, slug, description, protocol, client_type, launch_url, client_id, client_secret_envelope_json,
           redirect_uris_json, allowed_grants_json, allowed_scopes_json, saml_acs_url, saml_entity_id,
-          mfa_policy, assigned_groups_json, disabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          mfa_policy, access_policy, assigned_groups_json, disabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .bind(
         id,
@@ -2186,6 +2236,7 @@ export class IdpOpsRepository {
         input.samlAcsUrl ?? null,
         input.samlEntityId ?? null,
         input.mfaPolicy ?? "mfa-required",
+        resolvedAccessPolicy,
         JSON.stringify(input.assignedGroups ?? []),
         now,
         now,
@@ -2217,6 +2268,393 @@ export class IdpOpsRepository {
       .prepare("SELECT * FROM idp_applications ORDER BY name ASC")
       .all<RawIdpAppRow>();
     return results.map(mapIdpApp);
+  }
+
+  async updateIdpApp(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      clientType?: "confidential" | "public";
+      clientSecretEnvelopeJson?: string | null;
+      launchUrl?: string;
+      redirectUris?: string[];
+      allowedGrants?: string[];
+      allowedScopes?: string[];
+      samlAcsUrl?: string | null;
+      samlEntityId?: string | null;
+      mfaPolicy?: IdpApplicationRecord["mfaPolicy"];
+      accessPolicy?: "all_users" | "restricted";
+      assignedGroups?: string[];
+      disabled?: boolean;
+    },
+  ): Promise<IdpApplicationRecord | null> {
+    const existing = await this.getIdpAppById(id);
+    if (!existing) return null;
+
+    const sets: string[] = [];
+    const params: unknown[] = [];
+
+    if (patch.name !== undefined) {
+      sets.push("name = ?");
+      params.push(patch.name.trim());
+    }
+    if (patch.description !== undefined) {
+      sets.push("description = ?");
+      params.push(patch.description);
+    }
+    if (patch.clientType !== undefined) {
+      sets.push("client_type = ?");
+      params.push(patch.clientType);
+    }
+    if (patch.clientSecretEnvelopeJson !== undefined) {
+      sets.push("client_secret_envelope_json = ?");
+      params.push(patch.clientSecretEnvelopeJson);
+    }
+    if (patch.launchUrl !== undefined) {
+      sets.push("launch_url = ?");
+      params.push(patch.launchUrl);
+    }
+    if (patch.redirectUris !== undefined) {
+      sets.push("redirect_uris_json = ?");
+      params.push(JSON.stringify(patch.redirectUris));
+    }
+    if (patch.allowedGrants !== undefined) {
+      sets.push("allowed_grants_json = ?");
+      params.push(JSON.stringify(patch.allowedGrants));
+    }
+    if (patch.allowedScopes !== undefined) {
+      sets.push("allowed_scopes_json = ?");
+      params.push(JSON.stringify(patch.allowedScopes));
+    }
+    if (patch.samlAcsUrl !== undefined) {
+      sets.push("saml_acs_url = ?");
+      params.push(patch.samlAcsUrl);
+    }
+    if (patch.samlEntityId !== undefined) {
+      sets.push("saml_entity_id = ?");
+      params.push(patch.samlEntityId);
+    }
+    if (patch.mfaPolicy !== undefined) {
+      sets.push("mfa_policy = ?");
+      params.push(patch.mfaPolicy);
+    }
+    if (patch.accessPolicy !== undefined) {
+      sets.push("access_policy = ?");
+      params.push(patch.accessPolicy);
+    }
+    if (patch.assignedGroups !== undefined) {
+      sets.push("assigned_groups_json = ?");
+      params.push(JSON.stringify(patch.assignedGroups));
+    }
+    if (patch.disabled !== undefined) {
+      sets.push("disabled = ?");
+      params.push(fromBool(patch.disabled));
+    }
+
+    sets.push("updated_at = ?");
+    params.push(nowIso());
+    params.push(id);
+
+    await this.#db
+      .prepare(`UPDATE idp_applications SET ${sets.join(", ")} WHERE id = ?`)
+      .bind(...params)
+      .run();
+
+    return this.getIdpAppById(id);
+  }
+
+  // ---- First-Class Workspace Groups / Teams (backed by scim_groups) ----
+
+  async #resolveValidActiveUserIds(userIds: string[]): Promise<string[]> {
+    const unique = Array.from(new Set(userIds.map((u) => u.trim()).filter((u) => u.length > 0)));
+    if (unique.length === 0) return [];
+    const validSet = new Set<string>();
+    const chunkSize = 50;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const { results } = await this.#db
+        .prepare(`SELECT id FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
+        .bind(...chunk)
+        .all<{ id: string }>();
+      for (const row of results) {
+        validSet.add(row.id);
+      }
+    }
+    return unique.filter((id) => validSet.has(id)).sort();
+  }
+
+  async syncWorkspaceGroupLinks(groupId: string): Promise<void> {
+    const group = await this.#db
+      .prepare(
+        `SELECT id, linked_distribution_list_id, linked_chat_channel_id
+         FROM scim_groups
+         WHERE id = ?`,
+      )
+      .bind(groupId)
+      .first<{
+        id: string;
+        linked_distribution_list_id: string | null;
+        linked_chat_channel_id: string | null;
+      }>();
+    if (!group) return;
+    if (!group.linked_distribution_list_id && !group.linked_chat_channel_id) return;
+
+    const { results: members } = await this.#db
+      .prepare(
+        `SELECT u.id, u.email
+         FROM scim_group_members gm
+         INNER JOIN users u ON u.id = gm.user_id
+         WHERE gm.group_id = ? AND u.disabled = 0
+         ORDER BY u.id ASC`,
+      )
+      .bind(groupId)
+      .all<{ id: string; email: string }>();
+    if (members.length === 0) return;
+
+    const now = nowIso();
+    const statements: D1PreparedStatement[] = [];
+
+    if (group.linked_distribution_list_id) {
+      for (const member of members) {
+        const email = member.email.trim().toLowerCase();
+        if (!email) continue;
+        statements.push(
+          this.#db
+            .prepare(
+              `INSERT OR IGNORE INTO distribution_list_members (
+                list_id, member_type, member_value, can_send, added_at
+              ) VALUES (?, 'email', ?, 1, ?)`,
+            )
+            .bind(group.linked_distribution_list_id, email, now),
+        );
+      }
+    }
+
+    if (group.linked_chat_channel_id) {
+      for (const member of members) {
+        statements.push(
+          this.#db
+            .prepare(
+              `INSERT OR IGNORE INTO chat_channel_members (
+                channel_id, user_id, role, muted, joined_at
+              ) VALUES (?, ?, 'member', 0, ?)`,
+            )
+            .bind(group.linked_chat_channel_id, member.id, now),
+        );
+      }
+    }
+
+    const chunkSize = 50;
+    for (let i = 0; i < statements.length; i += chunkSize) {
+      await this.#db.batch(statements.slice(i, i + chunkSize));
+    }
+  }
+
+  async listWorkspaceGroups(): Promise<WorkspaceGroupRecord[]> {
+    const { results: rows } = await this.#db
+      .prepare("SELECT * FROM scim_groups ORDER BY display_name ASC")
+      .all<RawWorkspaceGroupRow>();
+    if (rows.length === 0) return [];
+
+    const { results: memberRows } = await this.#db
+      .prepare("SELECT group_id, user_id FROM scim_group_members ORDER BY user_id ASC")
+      .all<{ group_id: string; user_id: string }>();
+
+    const membersByGroup = new Map<string, string[]>();
+    for (const m of memberRows) {
+      const list = membersByGroup.get(m.group_id);
+      if (list) {
+        list.push(m.user_id);
+      } else {
+        membersByGroup.set(m.group_id, [m.user_id]);
+      }
+    }
+
+    return rows.map((row) => mapWorkspaceGroup(row, membersByGroup.get(row.id) ?? []));
+  }
+
+  async getWorkspaceGroupById(id: string): Promise<WorkspaceGroupRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM scim_groups WHERE id = ?")
+      .bind(id)
+      .first<RawWorkspaceGroupRow>();
+    if (!row) return null;
+
+    const { results: memberRows } = await this.#db
+      .prepare("SELECT user_id FROM scim_group_members WHERE group_id = ? ORDER BY user_id ASC")
+      .bind(id)
+      .all<{ user_id: string }>();
+
+    return mapWorkspaceGroup(
+      row,
+      memberRows.map((m) => m.user_id),
+    );
+  }
+
+  async createWorkspaceGroup(input: {
+    displayName: string;
+    description?: string;
+    memberUserIds?: string[];
+    linkedDistributionListId?: string | null;
+    linkedChatChannelId?: string | null;
+  }): Promise<WorkspaceGroupRecord> {
+    const id = createId("grp");
+    const now = nowIso();
+    const etag = `W/"${createId("etag")}"`;
+    const validMemberIds = await this.#resolveValidActiveUserIds(input.memberUserIds ?? []);
+    const linkedDistributionListId = input.linkedDistributionListId?.trim() || null;
+    const linkedChatChannelId = input.linkedChatChannelId?.trim() || null;
+
+    const statements: D1PreparedStatement[] = [
+      this.#db
+        .prepare(
+          `INSERT INTO scim_groups (
+            id, external_id, display_name, description, etag,
+            linked_distribution_list_id, linked_chat_channel_id,
+            created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id,
+          input.displayName.trim(),
+          (input.description ?? "").trim(),
+          etag,
+          linkedDistributionListId,
+          linkedChatChannelId,
+          now,
+          now,
+        ),
+    ];
+
+    for (const userId of validMemberIds) {
+      statements.push(
+        this.#db
+          .prepare(
+            "INSERT OR IGNORE INTO scim_group_members (group_id, user_id, added_at) VALUES (?, ?, ?)",
+          )
+          .bind(id, userId, now),
+      );
+    }
+
+    const chunkSize = 50;
+    for (let i = 0; i < statements.length; i += chunkSize) {
+      await this.#db.batch(statements.slice(i, i + chunkSize));
+    }
+
+    await this.syncWorkspaceGroupLinks(id);
+
+    const created = await this.getWorkspaceGroupById(id);
+    if (!created) throw new Error("Failed to load created workspace group.");
+    return created;
+  }
+
+  async updateWorkspaceGroup(
+    id: string,
+    patch: {
+      displayName?: string;
+      description?: string;
+      linkedDistributionListId?: string | null;
+      linkedChatChannelId?: string | null;
+    },
+  ): Promise<WorkspaceGroupRecord | null> {
+    const existing = await this.getWorkspaceGroupById(id);
+    if (!existing) return null;
+
+    const now = nowIso();
+    const etag = `W/"${createId("etag")}"`;
+    const nextDisplayName =
+      patch.displayName !== undefined ? patch.displayName.trim() : existing.displayName;
+    const nextDescription =
+      patch.description !== undefined ? patch.description.trim() : existing.description;
+    const nextLinkedDlId =
+      patch.linkedDistributionListId !== undefined
+        ? patch.linkedDistributionListId?.trim() || null
+        : existing.linkedDistributionListId;
+    const nextLinkedChannelId =
+      patch.linkedChatChannelId !== undefined
+        ? patch.linkedChatChannelId?.trim() || null
+        : existing.linkedChatChannelId;
+
+    await this.#db
+      .prepare(
+        `UPDATE scim_groups
+         SET display_name = ?,
+             description = ?,
+             linked_distribution_list_id = ?,
+             linked_chat_channel_id = ?,
+             etag = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(nextDisplayName, nextDescription, nextLinkedDlId, nextLinkedChannelId, etag, now, id)
+      .run();
+
+    await this.syncWorkspaceGroupLinks(id);
+
+    return this.getWorkspaceGroupById(id);
+  }
+
+  async setWorkspaceGroupMembers(
+    id: string,
+    memberUserIds: string[],
+  ): Promise<WorkspaceGroupRecord | null> {
+    const existing = await this.getWorkspaceGroupById(id);
+    if (!existing) return null;
+
+    const validMemberIds = await this.#resolveValidActiveUserIds(memberUserIds);
+    const now = nowIso();
+    const etag = `W/"${createId("etag")}"`;
+
+    const statements: D1PreparedStatement[] = [
+      this.#db.prepare("DELETE FROM scim_group_members WHERE group_id = ?").bind(id),
+      this.#db
+        .prepare("UPDATE scim_groups SET etag = ?, updated_at = ? WHERE id = ?")
+        .bind(etag, now, id),
+    ];
+
+    for (const userId of validMemberIds) {
+      statements.push(
+        this.#db
+          .prepare(
+            "INSERT OR IGNORE INTO scim_group_members (group_id, user_id, added_at) VALUES (?, ?, ?)",
+          )
+          .bind(id, userId, now),
+      );
+    }
+
+    const chunkSize = 50;
+    for (let i = 0; i < statements.length; i += chunkSize) {
+      await this.#db.batch(statements.slice(i, i + chunkSize));
+    }
+
+    await this.syncWorkspaceGroupLinks(id);
+
+    return this.getWorkspaceGroupById(id);
+  }
+
+  async deleteWorkspaceGroup(id: string): Promise<boolean> {
+    const existing = await this.#db
+      .prepare("SELECT id FROM scim_groups WHERE id = ?")
+      .bind(id)
+      .first<{ id: string }>();
+    if (!existing) return false;
+
+    const batchResults = await this.#db.batch([
+      this.#db
+        .prepare("DELETE FROM mailbox_grants WHERE grantee_type = 'group' AND grantee_id = ?")
+        .bind(id),
+      this.#db
+        .prepare("DELETE FROM calendar_grants WHERE grantee_type = 'group' AND grantee_id = ?")
+        .bind(id),
+      this.#db
+        .prepare("DELETE FROM address_book_grants WHERE grantee_type = 'group' AND grantee_id = ?")
+        .bind(id),
+      this.#db.prepare("DELETE FROM scim_groups WHERE id = ?").bind(id),
+    ]);
+    const deleteRes = batchResults[batchResults.length - 1];
+    return (deleteRes?.meta.changes ?? 0) > 0;
   }
 
   async recordIdpConsent(input: {

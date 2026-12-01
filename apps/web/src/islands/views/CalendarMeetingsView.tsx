@@ -1,4 +1,9 @@
-import type { CalendarEventView, CalendarPrivacy, MeetingRoomView } from "@tower/contracts";
+import type {
+  CalendarEventView,
+  CalendarPrivacy,
+  MeetingRoomView,
+  WorkspaceGroup,
+} from "@tower/contracts";
 import {
   Badge,
   Button,
@@ -530,6 +535,8 @@ export function CalendarMeetingsView({
   const [shareCalendarId, setShareCalendarId] = useState("");
   const [grants, setGrants] = useState<CalendarGrantItem[]>([]);
   const [grantsLoading, setGrantsLoading] = useState(false);
+  const [workspaceGroups, setWorkspaceGroups] = useState<WorkspaceGroup[]>([]);
+  const [workspaceGroupsLoading, setWorkspaceGroupsLoading] = useState(false);
   const [grantType, setGrantType] = useState<"user" | "group">("user");
   const [grantTarget, setGrantTarget] = useState("");
   const [grantPermission, setGrantPermission] = useState<"freebusy" | "read" | "write">("read");
@@ -2424,6 +2431,24 @@ export function CalendarMeetingsView({
       setGrantsLoading(false);
     }
   }, []);
+
+  const loadWorkspaceGroups = useCallback(async () => {
+    setWorkspaceGroupsLoading(true);
+    try {
+      const data = await towerRpc.groups.list();
+      setWorkspaceGroups(Array.isArray(data.groups) ? data.groups : []);
+    } catch {
+      // Non-fatal: falls back to manual group ID input if unavailable
+    } finally {
+      setWorkspaceGroupsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (shareModalOpen) {
+      void loadWorkspaceGroups();
+    }
+  }, [shareModalOpen, loadWorkspaceGroups]);
 
   useEffect(() => {
     if (shareModalOpen && shareTab === "grants" && shareCalendarId) {
@@ -5149,17 +5174,42 @@ export function CalendarMeetingsView({
                       <Select
                         label="Grantee type"
                         value={grantType}
-                        onChange={(e) => setGrantType(e.target.value as "user" | "group")}
+                        onChange={(e) => {
+                          setGrantType(e.target.value as "user" | "group");
+                          setGrantTarget("");
+                        }}
                       >
                         <option value="user">User</option>
                         <option value="group">Group</option>
                       </Select>
-                      <Input
-                        label="User or group ID"
-                        placeholder="usr_..."
-                        value={grantTarget}
-                        onChange={(e) => setGrantTarget(e.target.value)}
-                      />
+                      {grantType === "group" && workspaceGroups.length > 0 ? (
+                        <Select
+                          label="Workspace group"
+                          value={grantTarget}
+                          onChange={(e) => setGrantTarget(e.target.value)}
+                        >
+                          <option value="">Choose a group…</option>
+                          {workspaceGroups.map((group) => (
+                            <option key={group.id} value={group.id}>
+                              {group.displayName} ({group.memberCount}{" "}
+                              {group.memberCount === 1 ? "member" : "members"})
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <Input
+                          label={grantType === "group" ? "Group ID" : "User ID"}
+                          placeholder={
+                            grantType === "group"
+                              ? workspaceGroupsLoading
+                                ? "Loading groups…"
+                                : "grp_..."
+                              : "usr_..."
+                          }
+                          value={grantTarget}
+                          onChange={(e) => setGrantTarget(e.target.value)}
+                        />
+                      )}
                       <Select
                         label="Permission"
                         value={grantPermission}
@@ -5191,29 +5241,43 @@ export function CalendarMeetingsView({
                         No active grants on this calendar.
                       </p>
                     ) : (
-                      grants.map((g) => (
-                        <div
-                          key={g.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2"
-                        >
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <Badge tone="neutral">{g.granteeType}</Badge>
-                            <span className="font-mono font-medium text-foreground">
-                              {g.granteeId}
-                            </span>
-                            <Badge tone="primary">{g.permission}</Badge>
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="min-h-11 text-destructive"
-                            onClick={() => void handleRevokeGrant(g.id)}
+                      grants.map((g) => {
+                        const matchedGroup =
+                          g.granteeType === "group"
+                            ? workspaceGroups.find((group) => group.id === g.granteeId)
+                            : undefined;
+                        return (
+                          <div
+                            key={g.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2"
                           >
-                            <Trash2 className="size-3.5" aria-hidden="true" />
-                            <span>Revoke</span>
-                          </Button>
-                        </div>
-                      ))
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <Badge tone="neutral">{g.granteeType}</Badge>
+                              <span
+                                className={
+                                  matchedGroup
+                                    ? "font-medium text-foreground"
+                                    : "font-mono font-medium text-foreground"
+                                }
+                              >
+                                {matchedGroup
+                                  ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
+                                  : g.granteeId}
+                              </span>
+                              <Badge tone="primary">{g.permission}</Badge>
+                            </div>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="min-h-11 text-destructive"
+                              onClick={() => void handleRevokeGrant(g.id)}
+                            >
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>Revoke</span>
+                            </Button>
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 </>
