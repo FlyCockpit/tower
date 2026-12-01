@@ -895,6 +895,12 @@ function dnsRemediationHint(rec: DnsRecordStatusView): string {
   return `Ensure exactly one SPF TXT record exists at ${rec.name} (e.g. "${rec.expectedValue}") with no duplicate v=spf1 entries.`;
 }
 
+function formatDnsObservedValue(val: string): string {
+  return val.replace(/\bp=([^;\s]{49,})/g, (_match, key: string) => {
+    return `p=${key.slice(0, 16)}…${key.slice(-10)}`;
+  });
+}
+
 function extractAuditVerification(data: AuditResponsePayload): AuditChainVerification | null {
   if (typeof data.chainValid === "boolean") {
     return {
@@ -4929,34 +4935,41 @@ function DomainsDeliverabilityAdminTab({
                   {dns && dns.records.length > 0 ? (
                     <div className="space-y-2 rounded-lg border border-border bg-background p-3">
                       <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
-                        <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                        <table className="w-full min-w-[760px] border-collapse text-left text-xs">
                           <thead>
                             <tr className="border-b border-border text-muted-foreground">
-                              <th className="py-1.5 pe-3 font-medium">Type</th>
-                              <th className="py-1.5 pe-3 font-medium">Host</th>
-                              <th className="py-1.5 pe-3 font-medium">State</th>
-                              <th className="py-1.5 pe-3 font-medium">Expected</th>
-                              <th className="py-1.5 font-medium">Observed</th>
+                              <th className="w-14 py-1.5 pe-3 font-medium">Type</th>
+                              <th className="w-[22%] min-w-[140px] py-1.5 pe-3 font-medium">
+                                Host
+                              </th>
+                              <th className="w-24 py-1.5 pe-3 font-medium">State</th>
+                              <th className="w-[32%] min-w-[200px] py-1.5 pe-3 font-medium">
+                                Expected
+                              </th>
+                              <th className="w-[34%] min-w-[220px] py-1.5 font-medium">Observed</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-border">
                             {dns.records.map((rec) => (
                               <tr key={`${rec.type}:${rec.name}`}>
-                                <td className="py-2 pe-3 font-mono font-semibold text-foreground">
+                                <td className="w-14 py-2 pe-3 align-top font-mono font-semibold text-foreground">
                                   {rec.type}
                                 </td>
-                                <td className="py-2 pe-3 font-mono text-muted-foreground">
+                                <td className="w-[22%] min-w-[140px] py-2 pe-3 align-top break-words [overflow-wrap:anywhere] font-mono text-muted-foreground">
                                   {rec.name}
                                 </td>
-                                <td className="py-2 pe-3">
+                                <td className="w-24 py-2 pe-3 align-top">
                                   <Badge tone={dnsStateTone(rec.state)}>{rec.state}</Badge>
                                 </td>
-                                <td className="py-2 pe-3 font-mono text-[11px] text-foreground">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="break-all">{rec.expectedValue}</span>
+                                <td className="w-[32%] min-w-[200px] py-2 pe-3 align-top font-mono text-[11px] text-foreground">
+                                  <div className="flex items-start gap-1.5">
+                                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                      {rec.expectedValue}
+                                    </span>
                                     <Button
                                       variant="ghost"
                                       size="icon-touch"
+                                      className="shrink-0"
                                       aria-label={`Copy expected ${rec.type} value`}
                                       onClick={() =>
                                         void copyToClipboard(
@@ -4970,10 +4983,44 @@ function DomainsDeliverabilityAdminTab({
                                     </Button>
                                   </div>
                                 </td>
-                                <td className="py-2 font-mono text-[11px] text-muted-foreground">
-                                  {rec.observedValues.length > 0
-                                    ? rec.observedValues.join(" | ")
-                                    : "None found"}
+                                <td className="w-[34%] min-w-[220px] py-2 align-top font-mono text-[11px] text-muted-foreground">
+                                  {rec.observedValues.length > 0 ? (
+                                    <div className="space-y-1">
+                                      {rec.observedValues.map((val) => {
+                                        const display = formatDnsObservedValue(val);
+                                        return (
+                                          <div
+                                            key={`${rec.type}:${rec.name}:${val}`}
+                                            className="flex items-start gap-1.5"
+                                          >
+                                            <span
+                                              className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]"
+                                              title={val}
+                                            >
+                                              {display}
+                                            </span>
+                                            <Button
+                                              variant="ghost"
+                                              size="icon-touch"
+                                              className="shrink-0"
+                                              aria-label={`Copy observed ${rec.type} value`}
+                                              onClick={() =>
+                                                void copyToClipboard(
+                                                  val,
+                                                  `observed ${rec.type} record`,
+                                                  onNotify,
+                                                )
+                                              }
+                                            >
+                                              <Copy className="size-3.5" aria-hidden="true" />
+                                            </Button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : (
+                                    <span>None found</span>
+                                  )}
                                 </td>
                               </tr>
                             ))}

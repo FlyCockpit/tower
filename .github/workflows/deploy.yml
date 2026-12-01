@@ -79,11 +79,14 @@ jobs:
           fi
 
       - name: Reconcile Cloudflare infrastructure
+        id: provision
         if: steps.cf_check.outputs.ready == 'true'
         run: pnpm provision:cf
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TOWER_APP_NAME: ${{ vars.TOWER_APP_NAME }}
+          CF_REALTIME_APP_ID: ${{ secrets.CF_REALTIME_APP_ID || vars.CF_REALTIME_APP_ID }}
 
       - name: Configure Cloudflare D1 UUID, custom domain, and runtime vars in wrangler.jsonc
         if: steps.cf_check.outputs.ready == 'true'
@@ -218,6 +221,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TOWER_BOOTSTRAP_SECRET: ${{ secrets.TOWER_BOOTSTRAP_SECRET }}
           TOWER_ENCRYPTION_KEY: ${{ secrets.TOWER_ENCRYPTION_KEY }}
           TOWER_KEK_PRIMARY: ${{ secrets.TOWER_KEK_PRIMARY }}
@@ -229,13 +233,28 @@ jobs:
           AWS_SES_ACCESS_KEY_ID: ${{ secrets.AWS_SES_ACCESS_KEY_ID }}
           AWS_SES_SECRET_ACCESS_KEY: ${{ secrets.AWS_SES_SECRET_ACCESS_KEY }}
           CF_REALTIME_APP_ID: ${{ secrets.CF_REALTIME_APP_ID || vars.CF_REALTIME_APP_ID }}
+          PROVISIONED_REALTIME_APP_ID: ${{ steps.provision.outputs.realtime_app_id }}
           CF_REALTIME_API_TOKEN: ${{ secrets.CF_REALTIME_API_TOKEN }}
           TOWER_GATEWAY_HMAC_SECRET: ${{ secrets.TOWER_GATEWAY_HMAC_SECRET }}
         run: |
           node --input-type=module <<'EOF'
           import { execFileSync } from "node:child_process";
 
+          const effectiveRealtimeAppId =
+            (process.env.CF_REALTIME_APP_ID ?? "").trim() ||
+            (process.env.PROVISIONED_REALTIME_APP_ID ?? "").trim();
+          const effectiveRealtimeApiToken =
+            (process.env.CF_REALTIME_API_TOKEN ?? "").trim() ||
+            (effectiveRealtimeAppId ? (process.env.CLOUDFLARE_API_TOKEN ?? "").trim() : "");
+
+          const RESOLVED_ENV = {
+            ...process.env,
+            CF_REALTIME_APP_ID: effectiveRealtimeAppId,
+            CF_REALTIME_API_TOKEN: effectiveRealtimeApiToken,
+          };
+
           const SECRET_NAMES = [
+            "CF_ACCOUNT_ID",
             "TOWER_BOOTSTRAP_SECRET",
             "TOWER_ENCRYPTION_KEY",
             "TOWER_KEK_PRIMARY",
@@ -253,7 +272,7 @@ jobs:
 
           const payload = {};
           for (const name of SECRET_NAMES) {
-            const value = process.env[name];
+            const value = RESOLVED_ENV[name];
             if (typeof value === "string" && value.trim().length > 0) {
               payload[name] = value.trim();
             }

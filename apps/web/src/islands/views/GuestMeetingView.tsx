@@ -12,6 +12,7 @@ import {
   Lock,
   Mic,
   MicOff,
+  MonitorUp,
   Moon,
   PhoneOff,
   Radio,
@@ -25,6 +26,12 @@ import {
   Volume2,
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  isRealtimeKitAuthToken,
+  TrackAudio,
+  TrackVideo,
+  useRealtimeMeeting,
+} from "../hooks/useRealtimeMeeting.ts";
 
 interface DeviceOption {
   deviceId: string;
@@ -45,6 +52,8 @@ type GuestMeetingRoomState = Pick<
 interface GuestJoinResponsePayload {
   status?: "admitted" | "waiting" | "denied";
   admissionState?: "admitted" | "waiting" | "denied";
+  configured?: boolean;
+  participantId?: string | null;
   guestToken?: string | null;
   token?: string | null;
   mediaToken?: string | null;
@@ -172,9 +181,14 @@ export function GuestMeetingView({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [guestToken, setGuestToken] = useState<string | null>(null);
   const [mediaToken, setMediaToken] = useState<string | null>(null);
+  const [mediaConfigured, setMediaConfigured] = useState<boolean | undefined>(undefined);
+  const [selfParticipantId, setSelfParticipantId] = useState<string | null>(null);
 
-  // Honest local camera preview state for admitted_preview
+  // Honest local camera preview + preview screen share state for admitted_preview
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewScreenStreamRef = useRef<MediaStream | null>(null);
+  const [previewScreenTrack, setPreviewScreenTrack] = useState<MediaStreamTrack | null>(null);
+  const [previewScreenError, setPreviewScreenError] = useState<string | null>(null);
   const [localCameraActive, setLocalCameraActive] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
@@ -188,11 +202,54 @@ export function GuestMeetingView({
     return result.to;
   }, []);
 
-  const clearGuestSessionCredentials = useCallback((roomId: string) => {
-    clearStoredGuestToken(roomId);
-    setGuestToken(null);
-    setMediaToken(null);
+  const stopPreviewScreenShare = useCallback(() => {
+    if (previewScreenStreamRef.current) {
+      for (const track of previewScreenStreamRef.current.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
+      previewScreenStreamRef.current = null;
+    }
+    setPreviewScreenTrack(null);
   }, []);
+
+  const clearGuestSessionCredentials = useCallback(
+    (roomId: string) => {
+      clearStoredGuestToken(roomId);
+      setGuestToken(null);
+      setMediaToken(null);
+      setMediaConfigured(undefined);
+      setSelfParticipantId(null);
+      stopPreviewScreenShare();
+    },
+    [stopPreviewScreenShare],
+  );
+
+  const liveMediaToken =
+    meetingState === "admitted_preview" && isRealtimeKitAuthToken(mediaToken, mediaConfigured)
+      ? mediaToken
+      : null;
+
+  const rtk = useRealtimeMeeting({
+    authToken: liveMediaToken,
+    enabled: Boolean(liveMediaToken),
+    initialAudio: !micMuted,
+    initialVideo: !camMuted,
+    onKickedOrLeft: (reason) => {
+      if (reason === "ended") {
+        clearGuestSessionCredentials(room.id);
+        setErrorMessage("This meeting was ended by the host.");
+        dispatchMeeting("ROOM_ENDED");
+      } else if (reason === "kicked") {
+        clearGuestSessionCredentials(room.id);
+        setErrorMessage("You were removed from this meeting by the host.");
+        dispatchMeeting("DENIED");
+      }
+    },
+  });
+
+  const rtkConnected = rtk.connectionState === "connected";
+  const rtkManagingMedia = Boolean(liveMediaToken && rtk.connectionState !== "error");
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
@@ -329,11 +386,48 @@ export function GuestMeetingView({
     };
   }, []);
 
-  // Optional local camera preview in admitted_preview — gracefully falls back to avatar tile
-  // in headless/no-camera environments with zero errors.
+  // Clean up preview screen share when leaving admitted state, switching to RealtimeKit, or unmounting
+  useEffect(() => {
+    if (meetingState !== "admitted_preview" || rtkManagingMedia) {
+      stopPreviewScreenShare();
+      setPreviewScreenError(null);
+    }
+  }, [meetingState, rtkManagingMedia, stopPreviewScreenShare]);
+
+  useEffect(() => {
+    return () => {
+      stopPreviewScreenShare();
+    };
+  }, [stopPreviewScreenShare]);
+
+  // Best-effort leave notification if guest closes tab while admitted
+  useEffect(() => {
+    if (meetingState !== "admitted_preview" || typeof window === "undefined") return;
+    const handleBeforeUnload = () => {
+      const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
+      if (!activeGuestToken) return;
+      try {
+        void fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/leave`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ guestToken: activeGuestToken }),
+          keepalive: true,
+        });
+      } catch {
+        // Best-effort unload leave
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [meetingState, guestToken, room.id]);
+
+  // Optional local camera preview in admitted_preview (preview mode only — never double-claims camera when RealtimeKit is active)
   useEffect(() => {
     if (
       meetingState !== "admitted_preview" ||
+      rtkManagingMedia ||
       camMuted ||
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getUserMedia
@@ -394,7 +488,7 @@ export function GuestMeetingView({
         localVideoRef.current.srcObject = null;
       }
     };
-  }, [meetingState, camMuted, selectedCam]);
+  }, [meetingState, rtkManagingMedia, camMuted, selectedCam]);
 
   function toggleTheme() {
     const next = !dark;
@@ -458,6 +552,10 @@ export function GuestMeetingView({
           }
           if (effectiveStatus === "admitted") {
             setMediaToken(extractReturnedMediaToken(data));
+            setMediaConfigured(typeof data.configured === "boolean" ? data.configured : undefined);
+            setSelfParticipantId(
+              typeof data.participantId === "string" ? data.participantId : null,
+            );
             setErrorMessage(null);
             setStatusMessage(null);
             dispatchMeeting("ADMITTED");
@@ -622,10 +720,14 @@ export function GuestMeetingView({
           effectiveStatus === "admitted" || (!effectiveStatus && !room.waitingRoomEnabled);
         if (admitted) {
           setMediaToken(extractReturnedMediaToken(data));
+          setMediaConfigured(typeof data.configured === "boolean" ? data.configured : undefined);
+          setSelfParticipantId(typeof data.participantId === "string" ? data.participantId : null);
           setErrorMessage(null);
           dispatchMeeting("ADMITTED");
         } else {
           setMediaToken(null);
+          setMediaConfigured(undefined);
+          setSelfParticipantId(typeof data.participantId === "string" ? data.participantId : null);
           setErrorMessage(null);
           dispatchMeeting("QUEUED_LOBBY");
         }
@@ -634,13 +736,63 @@ export function GuestMeetingView({
 
       const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
       setMediaToken(null);
+      setMediaConfigured(undefined);
       setErrorMessage(errBody?.error ?? "Unable to join this meeting right now. Please try again.");
       dispatchMeeting("JOIN_FAILED");
     } catch {
       setMediaToken(null);
+      setMediaConfigured(undefined);
       setErrorMessage("Unable to reach the meeting server. Check your connection and try again.");
       dispatchMeeting("JOIN_FAILED");
     }
+  }
+
+  async function handleTogglePreviewScreenShare() {
+    setPreviewScreenError(null);
+    if (previewScreenTrack) {
+      stopPreviewScreenShare();
+      return;
+    }
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getDisplayMedia) {
+      setPreviewScreenError("Screen sharing is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const videoTrack = stream.getVideoTracks()[0] ?? null;
+      if (!videoTrack) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      previewScreenStreamRef.current = stream;
+      videoTrack.onended = () => {
+        stopPreviewScreenShare();
+      };
+      setPreviewScreenTrack(videoTrack);
+    } catch {
+      setPreviewScreenError("Screen share canceled or permission denied.");
+    }
+  }
+
+  async function handleLeaveRoom() {
+    stopPreviewScreenShare();
+    const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
+    await Promise.allSettled([
+      rtk.leaveMeeting(),
+      activeGuestToken
+        ? fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/leave`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestToken: activeGuestToken }),
+            keepalive: true,
+          })
+        : Promise.resolve(),
+    ]);
+    setMediaToken(null);
+    setMediaConfigured(undefined);
+    setSelfParticipantId(null);
+    setStatusMessage(`You left ${room.title}. Adjust your devices to rejoin.`);
+    dispatchMeeting("LEAVE");
   }
 
   const busy = meetingState === "joining";
@@ -650,13 +802,42 @@ export function GuestMeetingView({
   const selectedCamLabel =
     videoInputs.find((d) => d.deviceId === selectedCam)?.label ?? "System Default Camera";
 
+  const effectiveMicMuted = rtkConnected ? !rtk.self.audioEnabled : micMuted;
+  const effectiveCamMuted = rtkConnected ? !rtk.self.videoEnabled : camMuted;
+  const effectiveSharing = rtkConnected ? rtk.self.screenShareEnabled : previewScreenTrack !== null;
+
+  const remoteParticipants = rtk.remoteParticipants.filter((p) => {
+    if (rtk.self.id && p.id === rtk.self.id) return false;
+    if (selfParticipantId && p.customParticipantId === selfParticipantId) return false;
+    return true;
+  });
+
+  const spotlightScreenShare = rtkConnected
+    ? rtk.activeScreenShare
+    : previewScreenTrack
+      ? {
+          participantId: selfParticipantId ?? "self",
+          participantName: trimmedGuestName,
+          isSelf: true,
+          videoTrack: previewScreenTrack,
+          audioTrack: null,
+        }
+      : null;
+
+  const callMediaNotice = rtk.error ?? rtk.screenShareError ?? previewScreenError;
+
   return (
     <div
       className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8"
       data-meeting-state={meetingState}
     >
       {/* Top minimal FlyCockpit bar */}
-      <header className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3">
+      <header
+        className={cn(
+          "mx-auto flex w-full items-center justify-between gap-3",
+          meetingState === "admitted_preview" ? "max-w-5xl" : "max-w-3xl",
+        )}
+      >
         <a
           href="/"
           className="inline-flex min-h-11 items-center gap-2.5 rounded-lg text-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -690,7 +871,12 @@ export function GuestMeetingView({
       </header>
 
       {/* Main Meeting Card */}
-      <div className="mx-auto my-6 w-full max-w-3xl">
+      <div
+        className={cn(
+          "mx-auto my-6 w-full",
+          meetingState === "admitted_preview" ? "max-w-5xl" : "max-w-3xl",
+        )}
+      >
         {/* STATE: LOADING */}
         {meetingState === "loading" ? (
           <Card className="mx-auto max-w-lg p-6 text-center shadow-md sm:p-8">
@@ -1071,15 +1257,31 @@ export function GuestMeetingView({
           </Card>
         ) : null}
 
-        {/* STATE: ADMITTED PREVIEW (SEC-08 honest media state) */}
+        {/* STATE: ADMITTED (Live Cloudflare RealtimeKit WebRTC or Honest Preview Fallback) */}
         {meetingState === "admitted_preview" ? (
           <Card className="overflow-hidden border-primary/35 shadow-md">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-3 sm:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <Badge tone={mediaToken ? "info" : "warning"}>
-                  {mediaToken
-                    ? "Room Admitted · Media Token Ready (RealtimeKit WebRTC SDK standby)"
-                    : "Room Admitted · Local Preview Only (RealtimeKit credentials not configured)"}
+                <Badge
+                  tone={
+                    rtkConnected
+                      ? "success"
+                      : rtk.connectionState === "error"
+                        ? "destructive"
+                        : liveMediaToken
+                          ? "info"
+                          : "warning"
+                  }
+                >
+                  {rtkConnected
+                    ? "Room Admitted · RealtimeKit Live"
+                    : rtk.connectionState === "connecting"
+                      ? "Room Admitted · Connecting WebRTC…"
+                      : rtk.connectionState === "error"
+                        ? "Room Admitted · WebRTC Connection Error"
+                        : liveMediaToken
+                          ? "Room Admitted · Media Token Ready"
+                          : "Room Admitted · Local Preview Only (RealtimeKit credentials not configured)"}
                 </Badge>
                 <h1 className="truncate text-sm font-semibold text-foreground">{room.title}</h1>
               </div>
@@ -1094,40 +1296,117 @@ export function GuestMeetingView({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 bg-background/60 p-4 sm:grid-cols-2 sm:p-5">
-              <div className="flex aspect-video flex-col items-center justify-center rounded-xl border border-border bg-card p-4 text-center">
-                <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
-                  {getInitials(room.hostName ?? "Meeting Host")}
-                </div>
-                <p className="mt-3 text-sm font-medium text-foreground">
-                  {room.hostName ?? "Meeting Host"}
-                </p>
-                <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
-                  <Badge tone="primary">host</Badge>
-                  <Badge tone="neutral">
-                    <Volume2 className="size-3" aria-hidden="true" />
-                    <span>WebRTC SDK standby</span>
-                  </Badge>
-                </div>
-                <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
-                  Remote participant audio and video streams are inactive until the RealtimeKit
-                  WebRTC SDK transport connects.
-                </p>
+            {rtk.autoplayBlocked ? (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-accent/50 px-4 py-2.5 text-xs text-foreground sm:px-5"
+              >
+                <span className="flex items-center gap-2 font-medium">
+                  <Volume2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <span>Your browser paused call audio until you interact with the page.</span>
+                </span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() => void rtk.unlockAudio()}
+                >
+                  <Volume2 className="size-3.5" aria-hidden="true" />
+                  <span>Enable Call Audio</span>
+                </Button>
               </div>
+            ) : null}
 
+            {callMediaNotice ? (
+              <div
+                role="alert"
+                className="border-b border-destructive/25 bg-destructive/10 px-4 py-2 text-xs font-medium text-destructive sm:px-5"
+              >
+                {callMediaNotice}
+              </div>
+            ) : null}
+
+            {/* Active Screen Share Spotlight Stage */}
+            {spotlightScreenShare ? (
+              <div className="border-b border-border bg-background/80 p-4 sm:p-5">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-foreground">
+                    <MonitorUp className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate">
+                      {spotlightScreenShare.isSelf
+                        ? `${trimmedGuestName} is sharing their screen (You)`
+                        : `${spotlightScreenShare.participantName} is sharing their screen`}
+                    </span>
+                    {!rtkConnected ? <Badge tone="neutral">Local Preview</Badge> : null}
+                  </div>
+                  {spotlightScreenShare.isSelf ? (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => {
+                        if (rtkConnected) {
+                          void rtk.toggleScreenShare();
+                        } else {
+                          stopPreviewScreenShare();
+                        }
+                      }}
+                    >
+                      <MonitorUp className="size-3.5" aria-hidden="true" />
+                      <span>Stop Sharing</span>
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-primary/35 bg-black/90">
+                  <TrackVideo
+                    track={spotlightScreenShare.videoTrack}
+                    muted={spotlightScreenShare.isSelf}
+                    className="size-full object-contain"
+                    ariaLabel={`${spotlightScreenShare.participantName} shared screen`}
+                  />
+                  {!spotlightScreenShare.isSelf && spotlightScreenShare.audioTrack ? (
+                    <TrackAudio
+                      track={spotlightScreenShare.audioTrack}
+                      unlockNonce={rtk.audioUnlockNonce}
+                      onAutoplayBlocked={rtk.reportAutoplayBlocked}
+                    />
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Multi-Party Video Grid */}
+            <div className="grid grid-cols-1 gap-3 bg-background/60 p-4 sm:grid-cols-2 sm:p-5">
+              {/* Self Guest Tile */}
               <div className="relative flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-primary/35 bg-card p-4 text-center">
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  muted
-                  playsInline
-                  aria-label="Local camera preview"
-                  className={cn(
-                    "absolute inset-0 size-full object-cover",
-                    (!localCameraActive || camMuted) && "hidden",
-                  )}
-                />
-                {!localCameraActive || camMuted ? (
+                {rtkConnected ? (
+                  <TrackVideo
+                    track={rtk.self.videoTrack}
+                    muted
+                    ariaLabel={`${trimmedGuestName} camera`}
+                    className={cn(
+                      "absolute inset-0 size-full object-cover",
+                      rtk.self.videoEnabled && rtk.self.videoTrack ? "block" : "hidden",
+                    )}
+                  />
+                ) : (
+                  <video
+                    ref={localVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    aria-label="Local camera preview"
+                    className={cn(
+                      "absolute inset-0 size-full object-cover",
+                      (!localCameraActive || effectiveCamMuted) && "hidden",
+                    )}
+                  />
+                )}
+                {(
+                  rtkConnected
+                    ? !rtk.self.videoEnabled || !rtk.self.videoTrack
+                    : !localCameraActive || effectiveCamMuted
+                ) ? (
                   <>
                     <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
                       {getInitials(trimmedGuestName)}
@@ -1135,70 +1414,171 @@ export function GuestMeetingView({
                     <p className="mt-3 max-w-full truncate text-sm font-medium text-foreground">
                       {trimmedGuestName} (You)
                     </p>
-                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
-                      <Badge tone="neutral">local preview</Badge>
-                      {micMuted ? <Badge tone="destructive">Mic muted</Badge> : null}
-                      {camMuted ? <Badge tone="neutral">Camera off</Badge> : null}
-                    </div>
                   </>
-                ) : (
-                  <div className="absolute inset-x-3 bottom-3 flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-background/85 px-2.5 py-1.5 text-left backdrop-blur-xs">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {trimmedGuestName} (Local camera preview)
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {micMuted ? <Badge tone="destructive">Muted</Badge> : null}
-                      <Badge tone="info">Local preview</Badge>
-                    </div>
-                  </div>
-                )}
+                ) : null}
+                <div className="relative z-10 mt-auto flex flex-wrap items-center justify-center gap-1.5 rounded-lg bg-background/85 px-2.5 py-1 backdrop-blur-xs">
+                  <span className="max-w-36 truncate text-xs font-medium text-foreground">
+                    {trimmedGuestName}
+                  </span>
+                  <Badge tone="primary">You</Badge>
+                  {!rtkConnected ? <Badge tone="neutral">Local preview</Badge> : null}
+                  {effectiveMicMuted ? <Badge tone="destructive">Muted</Badge> : null}
+                  {effectiveCamMuted ? <Badge tone="warning">Camera off</Badge> : null}
+                  {effectiveSharing ? <Badge tone="info">Sharing screen</Badge> : null}
+                </div>
               </div>
+
+              {/* Remote Participants (Live RealtimeKit or Standby Host Card) */}
+              {rtkConnected ? (
+                remoteParticipants.length > 0 ? (
+                  remoteParticipants.map((participant) => (
+                    <div
+                      key={participant.id}
+                      className="relative flex aspect-video flex-col items-center justify-center overflow-hidden rounded-xl border border-border bg-card p-4 text-center"
+                    >
+                      {participant.videoEnabled && participant.videoTrack ? (
+                        <TrackVideo
+                          track={participant.videoTrack}
+                          muted
+                          ariaLabel={`${participant.name} video`}
+                          className="absolute inset-0 size-full object-cover"
+                        />
+                      ) : (
+                        <>
+                          <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
+                            {getInitials(participant.name)}
+                          </div>
+                          <p className="mt-3 max-w-full truncate text-sm font-medium text-foreground">
+                            {participant.name}
+                          </p>
+                        </>
+                      )}
+                      {participant.audioTrack ? (
+                        <TrackAudio
+                          track={participant.audioTrack}
+                          unlockNonce={rtk.audioUnlockNonce}
+                          onAutoplayBlocked={rtk.reportAutoplayBlocked}
+                        />
+                      ) : null}
+                      <div className="relative z-10 mt-auto flex flex-wrap items-center justify-center gap-1.5 rounded-lg bg-background/85 px-2.5 py-1 backdrop-blur-xs">
+                        {participant.videoEnabled && participant.videoTrack ? (
+                          <span className="max-w-36 truncate text-xs font-medium text-foreground">
+                            {participant.name}
+                          </span>
+                        ) : null}
+                        <Badge tone={participant.isHost ? "primary" : "neutral"}>
+                          {participant.isHost ? "host" : "participant"}
+                        </Badge>
+                        {!participant.audioEnabled ? <Badge tone="destructive">Muted</Badge> : null}
+                        {participant.screenShareEnabled ? (
+                          <Badge tone="info">Sharing screen</Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="flex aspect-video flex-col items-center justify-center rounded-xl border border-border bg-card p-4 text-center">
+                    <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
+                      {getInitials(room.hostName ?? "Meeting Host")}
+                    </div>
+                    <p className="mt-3 text-sm font-medium text-foreground">
+                      {room.hostName ?? "Meeting Host"}
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                      <Badge tone="success">Connected</Badge>
+                    </div>
+                    <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
+                      Waiting for other participants to join the Cloudflare RealtimeKit room.
+                    </p>
+                  </div>
+                )
+              ) : (
+                <div className="flex aspect-video flex-col items-center justify-center rounded-xl border border-border bg-card p-4 text-center">
+                  <div className="flex size-14 items-center justify-center rounded-full bg-accent text-base font-semibold text-primary">
+                    {getInitials(room.hostName ?? "Meeting Host")}
+                  </div>
+                  <p className="mt-3 text-sm font-medium text-foreground">
+                    {room.hostName ?? "Meeting Host"}
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                    <Badge tone="primary">host</Badge>
+                    <Badge tone="neutral">
+                      <Volume2 className="size-3" aria-hidden="true" />
+                      <span>
+                        {rtk.connectionState === "connecting"
+                          ? "Connecting WebRTC…"
+                          : "Preview mode"}
+                      </span>
+                    </Badge>
+                  </div>
+                  <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
+                    {rtk.connectionState === "connecting"
+                      ? "Establishing Cloudflare RealtimeKit WebRTC media transport…"
+                      : "Remote participant audio and video streams require Cloudflare RealtimeKit credentials on the Worker."}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border bg-card px-4 py-3">
               <Button
-                variant={micMuted ? "destructive" : "outline"}
+                variant={effectiveMicMuted ? "destructive" : "outline"}
                 size="touch"
-                aria-pressed={micMuted}
-                onClick={() => setMicMuted((prev) => !prev)}
+                aria-pressed={effectiveMicMuted}
+                onClick={() => {
+                  if (rtkConnected) {
+                    const nextMuted = !effectiveMicMuted;
+                    setMicMuted(nextMuted);
+                    void rtk.setAudioEnabled(!nextMuted);
+                  } else {
+                    setMicMuted((prev) => !prev);
+                  }
+                }}
               >
-                {micMuted ? (
+                {effectiveMicMuted ? (
                   <MicOff className="size-4" aria-hidden="true" />
                 ) : (
                   <Mic className="size-4" aria-hidden="true" />
                 )}
-                <span>{micMuted ? "Unmute" : "Mute"}</span>
+                <span>{effectiveMicMuted ? "Unmute" : "Mute"}</span>
               </Button>
               <Button
-                variant={camMuted ? "destructive" : "outline"}
+                variant={effectiveCamMuted ? "destructive" : "outline"}
                 size="touch"
-                aria-pressed={camMuted}
-                onClick={() => setCamMuted((prev) => !prev)}
+                aria-pressed={effectiveCamMuted}
+                onClick={() => {
+                  if (rtkConnected) {
+                    const nextMuted = !effectiveCamMuted;
+                    setCamMuted(nextMuted);
+                    void rtk.setVideoEnabled(!nextMuted);
+                  } else {
+                    setCamMuted((prev) => !prev);
+                  }
+                }}
               >
-                {camMuted ? (
+                {effectiveCamMuted ? (
                   <VideoOff className="size-4" aria-hidden="true" />
                 ) : (
                   <Video className="size-4" aria-hidden="true" />
                 )}
-                <span>{camMuted ? "Camera Off" : "Camera On"}</span>
+                <span>{effectiveCamMuted ? "Camera Off" : "Camera On"}</span>
               </Button>
               <Button
-                variant="destructive"
+                variant={effectiveSharing ? "primary" : "outline"}
                 size="touch"
+                aria-pressed={effectiveSharing}
                 onClick={() => {
-                  const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
-                  if (activeGuestToken) {
-                    void fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/leave`, {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ guestToken: activeGuestToken }),
-                    }).catch(() => {});
+                  if (rtkConnected) {
+                    void rtk.toggleScreenShare();
+                  } else {
+                    void handleTogglePreviewScreenShare();
                   }
-                  setMediaToken(null);
-                  setStatusMessage(`You left ${room.title}. Adjust your devices to rejoin.`);
-                  dispatchMeeting("LEAVE");
                 }}
               >
+                <MonitorUp className="size-4" aria-hidden="true" />
+                <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
+              </Button>
+              <Button variant="destructive" size="touch" onClick={() => void handleLeaveRoom()}>
                 <PhoneOff className="size-4" aria-hidden="true" />
                 <span>Leave Room</span>
               </Button>

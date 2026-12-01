@@ -190,10 +190,13 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
 
   // ---- Address Books (CardDAV) state ----
   const [books, setBooks] = useState<AddressBookItem[]>([]);
-  const [booksLoading, setBooksLoading] = useState(false);
+  const [booksLoading, setBooksLoading] = useState(true);
+  const [booksInitialized, setBooksInitialized] = useState(false);
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
   const [cards, setCards] = useState<ContactCardItem[]>([]);
   const [cardsLoading, setCardsLoading] = useState(false);
+  const [cardsLoadedBookId, setCardsLoadedBookId] = useState<string | null>(null);
+  const cardsRequestSeqRef = useRef(0);
   const [cardQuery, setCardQuery] = useState("");
   const [importingVcf, setImportingVcf] = useState(false);
   const vcfInputRef = useRef<HTMLInputElement | null>(null);
@@ -273,10 +276,12 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
       // Leave current state gracefully on transient network failure
     } finally {
       setBooksLoading(false);
+      setBooksInitialized(true);
     }
   }, []);
 
   const loadCards = useCallback(async (bookId: string, q: string) => {
+    const reqSeq = ++cardsRequestSeqRef.current;
     setCardsLoading(true);
     try {
       const params = new URLSearchParams();
@@ -286,11 +291,15 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
       const res = await fetch(url, { headers: { Accept: "application/json" } });
       if (!res.ok) return;
       const data = (await res.json()) as { cards?: ContactCardItem[] };
+      if (reqSeq !== cardsRequestSeqRef.current) return;
       setCards(Array.isArray(data.cards) ? data.cards : []);
     } catch {
       // Ignore transient network errors
     } finally {
-      setCardsLoading(false);
+      if (reqSeq === cardsRequestSeqRef.current) {
+        setCardsLoadedBookId(bookId);
+        setCardsLoading(false);
+      }
     }
   }, []);
 
@@ -341,6 +350,11 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     const bookId = selectedBook?.id;
     if (!bookId) {
       setCards([]);
+      setCardsLoadedBookId(null);
+      return;
+    }
+    if (!cardQuery.trim()) {
+      void loadCards(bookId, "");
       return;
     }
     const timer = window.setTimeout(() => {
@@ -855,6 +869,11 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
     setBlockInput("");
   }
 
+  const showBooksSkeleton = !booksInitialized || (booksLoading && books.length === 0);
+  const showCardsSkeleton =
+    selectedBook !== null &&
+    (cardsLoadedBookId !== selectedBook.id || (cardsLoading && cards.length === 0));
+
   return (
     <div className="min-w-0 space-y-5">
       <SectionHeader
@@ -911,7 +930,7 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
       {activeTab === "books" && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
           {/* Books Sidebar */}
-          <Card className="flex min-w-0 flex-col gap-3 p-4">
+          <Card className="flex min-h-[380px] min-w-0 flex-col gap-3 p-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-foreground">CardDAV Books</h3>
               <Button
@@ -925,10 +944,21 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
               </Button>
             </div>
 
-            {booksLoading && books.length === 0 ? (
-              <p className="py-6 text-center text-xs text-muted-foreground">
-                Loading address books…
-              </p>
+            {showBooksSkeleton ? (
+              <div className="space-y-1.5" role="status" aria-label="Loading address books">
+                {["book-sk-1", "book-sk-2", "book-sk-3"].map((skKey) => (
+                  <div
+                    key={skKey}
+                    className="flex min-h-[58px] items-center gap-2 rounded-lg border border-border/60 p-2.5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div className="h-3.5 w-2/3 animate-pulse rounded bg-muted" />
+                      <div className="h-3 w-1/2 animate-pulse rounded bg-muted" />
+                    </div>
+                  </div>
+                ))}
+                <span className="sr-only">Loading address books…</span>
+              </div>
             ) : books.length === 0 ? (
               <EmptyState
                 icon={<BookUser className="size-5" />}
@@ -992,8 +1022,56 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
           </Card>
 
           {/* Selected Book Cards Pane */}
-          <Card className="min-w-0 space-y-4 p-4">
-            {!selectedBook ? (
+          <Card className="flex min-h-[380px] min-w-0 flex-col space-y-4 p-4">
+            {showBooksSkeleton ? (
+              <div
+                className="flex flex-1 flex-col space-y-4"
+                role="status"
+                aria-label="Loading address book"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3">
+                  <div className="min-w-0 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <div className="h-5 w-36 animate-pulse rounded bg-muted" />
+                      <div className="h-5 w-16 animate-pulse rounded bg-muted" />
+                    </div>
+                    <div className="h-3.5 w-52 animate-pulse rounded bg-muted" />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="h-11 w-28 animate-pulse rounded-lg bg-muted" />
+                    <div className="h-11 w-28 animate-pulse rounded-lg bg-muted" />
+                    <div className="h-11 w-20 animate-pulse rounded-lg bg-muted" />
+                    <div className="h-11 w-28 animate-pulse rounded-lg bg-muted" />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="h-11 min-w-0 flex-1 animate-pulse rounded-lg bg-muted" />
+                  <div className="h-11 w-11 shrink-0 animate-pulse rounded-lg bg-muted" />
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {["init-card-sk-1", "init-card-sk-2"].map((skKey) => (
+                    <div
+                      key={skKey}
+                      className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background/60 p-3.5"
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="size-10 shrink-0 animate-pulse rounded-lg bg-muted" />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="h-4 w-1/2 animate-pulse rounded bg-muted" />
+                          <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
+                          <div className="h-3 w-1/3 animate-pulse rounded bg-muted" />
+                        </div>
+                      </div>
+                      <div className="flex justify-end gap-2 border-t border-border pt-2.5">
+                        <div className="h-9 w-20 animate-pulse rounded bg-muted" />
+                        <div className="h-9 w-16 animate-pulse rounded bg-muted" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <span className="sr-only">Loading address book…</span>
+              </div>
+            ) : !selectedBook ? (
               <EmptyState
                 icon={<BookUser className="size-5" />}
                 title="Select an address book"
@@ -1007,7 +1085,9 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
                       <h3 className="truncate text-base font-semibold text-foreground">
                         {selectedBook.name}
                       </h3>
-                      <Badge tone="neutral">{cards.length} cards</Badge>
+                      <Badge tone="neutral">
+                        {showCardsSkeleton ? "…" : `${cards.length} cards`}
+                      </Badge>
                     </div>
                     <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
                       /dav/addressbooks/{selectedBook.id}
@@ -1080,10 +1160,33 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
                   </Button>
                 </div>
 
-                {cardsLoading && cards.length === 0 ? (
-                  <p className="py-10 text-center text-xs text-muted-foreground">
-                    Loading vCard contacts…
-                  </p>
+                {showCardsSkeleton ? (
+                  <div
+                    className="grid grid-cols-1 gap-3 md:grid-cols-2"
+                    role="status"
+                    aria-label="Loading vCard contacts"
+                  >
+                    {["card-sk-1", "card-sk-2"].map((skKey) => (
+                      <div
+                        key={skKey}
+                        className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background/60 p-3.5"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div className="size-10 shrink-0 animate-pulse rounded-lg bg-muted" />
+                          <div className="min-w-0 flex-1 space-y-2">
+                            <div className="h-4 w-1/2 animate-pulse rounded bg-muted" />
+                            <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
+                            <div className="h-3 w-1/3 animate-pulse rounded bg-muted" />
+                          </div>
+                        </div>
+                        <div className="flex justify-end gap-2 border-t border-border pt-2.5">
+                          <div className="h-9 w-20 animate-pulse rounded bg-muted" />
+                          <div className="h-9 w-16 animate-pulse rounded bg-muted" />
+                        </div>
+                      </div>
+                    ))}
+                    <span className="sr-only">Loading vCard contacts…</span>
+                  </div>
                 ) : cards.length === 0 ? (
                   <EmptyState
                     icon={<UserPlus className="size-5" />}

@@ -2537,6 +2537,8 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       events={workspace.calendarEvents}
                       meetings={workspace.meetings}
                       activeCallId={callDocked ? null : activeCallId}
+                      currentUserId={workspace.user.id}
+                      currentUserName={workspace.user.displayName}
                       onJoinCall={(id) => {
                         setActiveCallId(id);
                         setCallDocked(false);

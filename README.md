@@ -42,11 +42,55 @@ Production deployments are fail-closed by default: without `TOWER_BOOTSTRAP_SECR
 
 ## Quick start
 
-### Deploy your own private instance on Cloudflare
+### Deploy your own private instance on Cloudflare (4 steps)
 
-Tower is designed to be cloned into a private shared-history repository (keeping `upstream` pointed at `FlyCockpit/tower`) so your organization can deploy to its own Cloudflare account while pulling upstream updates cleanly.
+Tower is designed to be forked or cloned into your own private repository (keeping `upstream` pointed at `FlyCockpit/tower`) so your organization deploys to its own Cloudflare account while pulling upstream updates cleanly.
 
-Prerequisites: Node.js `26.13.1+`, `pnpm@12.16.1`, GitHub CLI (`gh`), and a Cloudflare account.
+#### 1. Fork (or clone) this repository
+
+Fork `FlyCockpit/tower` to your GitHub account or organization (recommended: private repository).
+
+#### 2. Create a Cloudflare API token
+
+In the Cloudflare Dashboard (**My Profile → API Tokens → Create Custom Token**), create a token with the exact permissions required for one-click deployment, Email Routing, Email Sending, and optional RealtimeKit video calls:
+
+| Scope       | Permission                  | Access | Required for                                                           |
+| :---------- | :-------------------------- | :----- | :--------------------------------------------------------------------- |
+| **Account** | Workers Scripts             | Edit   | Deploy the Worker, Durable Objects, and Worker secrets                 |
+| **Account** | D1                          | Edit   | Provision and migrate D1 databases                                     |
+| **Account** | R2 Storage                  | Edit   | Provision mail, attachment, and backup buckets                         |
+| **Account** | Queues                      | Edit   | Provision outbound mail and dead-letter queues                         |
+| **Account** | Account Settings            | Read   | Resolve account metadata during provisioning                           |
+| **Account** | Realtime Admin _(optional)_ | Edit   | Automatic Cloudflare RealtimeKit video & screen-share app provisioning |
+| **Zone**    | Zone                        | Read   | Look up your zone for custom domain and mail DNS                       |
+| **Zone**    | Zone Settings               | Edit   | Enable Cloudflare Email Routing on your zone                           |
+| **Zone**    | DNS                         | Edit   | Create and verify MX, SPF, and DMARC records                           |
+| **Zone**    | Email Routing Rules         | Edit   | Configure inbound catch-all Email Routing to the Tower Worker          |
+
+#### 3. Enable Email Sending for your mail domain
+
+In the Cloudflare Dashboard, open your mail zone and go to **Email → Email Sending** to enable Email Sending for your mail domain. Cloudflare publishes the zone's DKIM public key records automatically so outbound email verifies cleanly.
+
+#### 4. Configure GitHub Environment `production` and push
+
+Create a GitHub Environment named **`production`** in your repository (**Settings → Environments → New environment**) and configure:
+
+- **Secrets:**
+  - `CLOUDFLARE_ACCOUNT_ID` — your Cloudflare Account ID
+  - `CLOUDFLARE_API_TOKEN` — the API token from Step 2
+  - `TOWER_BOOTSTRAP_SECRET` — one-time secret used to create the initial super-admin account
+  - `TOWER_ENCRYPTION_KEY`, `TOWER_KEK_PRIMARY`, `TOWER_AUTH_SECRET` — random high-entropy cryptographic secrets (or let `pnpm setup:client` generate and upload them for you)
+- **Variables:**
+  - `TOWER_PRIMARY_DOMAIN` — hostname where Tower is served (e.g. `tower.your-org.com`)
+  - `TOWER_MAIL_DOMAIN` — domain used for organization email (e.g. `your-org.com`)
+
+Push to `main` (or trigger **Verify & Deploy** in `.github/workflows/deploy.yml`). The workflow provisions D1, R2 buckets, Queues, and Email Routing DNS (`pnpm provision:cf`), resolves your D1 UUID, binds your custom domain (`routes` with `custom_domain: true`), runs two-track D1 migrations remotely, deploys the Worker, and syncs secrets.
+
+Open `https://<your-domain>/login`, select **Operator Bootstrap**, and create your first admin account with `TOWER_BOOTSTRAP_SECRET`. Bootstrap automatically verifies your primary mail domain's DNS records so fresh deploys with pre-wired DNS start green on first login.
+
+#### Automated CLI bootstrap (`pnpm setup:client`)
+
+Prefer to automate repo creation, key generation, and GitHub Environment configuration in one command? Prerequisites: Node.js `26.13.1+`, `pnpm@12.16.1`, GitHub CLI (`gh`), and a Cloudflare account.
 
 ```sh
 git clone https://github.com/FlyCockpit/tower.git
@@ -59,9 +103,7 @@ pnpm setup:client --org your-org --repo tower-yourorg --domain tower.your-org.co
 
 1. Creates your private repository and pushes the shared git history from `FlyCockpit/tower`.
 2. Creates the `production` GitHub Environment on your repository.
-3. Generates cryptographic and VAPID push keys (`TOWER_ENCRYPTION_KEY`, `TOWER_KEK_PRIMARY`, `TOWER_AUTH_SECRET`, `TOWER_BOOTSTRAP_SECRET`, `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY`) and uploads them alongside your `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `TOWER_PRIMARY_DOMAIN` into the `production` environment (never writing secrets to git or disk).
-
-Trigger the **Verify & Deploy** workflow (`.github/workflows/deploy.yml`) in GitHub Actions. It provisions D1, R2 buckets, and Queues (`pnpm provision:cf`), resolves your D1 UUID, binds your custom domain (`routes` with `custom_domain: true`), runs two-track D1 migrations remotely, deploys the Worker, and syncs secrets. Then open `https://<your-domain>/login`, select **Operator Bootstrap**, and create your first admin account with `TOWER_BOOTSTRAP_SECRET`.
+3. Generates cryptographic and VAPID push keys (`TOWER_ENCRYPTION_KEY`, `TOWER_KEK_PRIMARY`, `TOWER_AUTH_SECRET`, `TOWER_BOOTSTRAP_SECRET`, `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY`) and uploads them alongside your `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `TOWER_PRIMARY_DOMAIN`, and `TOWER_MAIL_DOMAIN` into the `production` environment (never writing secrets to git or disk).
 
 ### Local development
 

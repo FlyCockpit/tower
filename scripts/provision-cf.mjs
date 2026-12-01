@@ -17,7 +17,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const WRANGLER_CONFIG_PATH = fileURLToPath(new URL("../apps/web/wrangler.jsonc", import.meta.url));
@@ -579,6 +579,187 @@ async function provisionPrimaryMailDomain({
   );
 }
 
+function extractRealtimeAppsList(json) {
+  if (Array.isArray(json?.data)) return json.data;
+  if (Array.isArray(json?.result)) return json.result;
+  if (Array.isArray(json?.data?.apps)) return json.data.apps;
+  if (Array.isArray(json?.result?.apps)) return json.result.apps;
+  return [];
+}
+
+function extractRealtimeAppObject(json) {
+  if (json?.data && typeof json.data === "object" && !Array.isArray(json.data)) {
+    return json.data;
+  }
+  if (json?.result && typeof json.result === "object" && !Array.isArray(json.result)) {
+    return json.result;
+  }
+  return json && typeof json === "object" ? json : null;
+}
+
+function readRuntimeEnv(name) {
+  const value = process.env[name];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function writeGitHubOutput(key, value) {
+  const outputPath = readRuntimeEnv("GITHUB_OUTPUT");
+  if (!outputPath || !value) return;
+  if (/[\r\n]/.test(value)) {
+    throw new Error(`Refusing to write multiline value to GITHUB_OUTPUT for key "${key}"`);
+  }
+  appendFileSync(outputPath, `${key}=${value}\n`, "utf8");
+}
+
+function maskRealtimeId(id) {
+  return id.length > 8 ? `${id.slice(0, 8)}...` : id;
+}
+
+async function ensureRealtimeKitApp(accountId, apiToken, appName, options = {}) {
+  const normalizedAppName = (appName ?? "").trim() || "Cockpit Tower";
+  const workerName = (options.workerName ?? "").trim();
+  const dryRun = Boolean(options.dryRun);
+
+  if (dryRun) {
+    console.log(
+      `[dry-run] Would ensure Cloudflare RealtimeKit app "${normalizedAppName}" via Cloudflare API v4`,
+    );
+    return null;
+  }
+
+  const trimmedAccountId = (accountId ?? "").trim();
+  const trimmedToken = (apiToken ?? "").trim();
+  if (!trimmedAccountId || !trimmedToken) {
+    console.warn(
+      "[warn] Skipping Cloudflare RealtimeKit app auto-provisioning: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are not set.",
+    );
+    return null;
+  }
+
+  const endpoint = `${CF_API_BASE}/accounts/${encodeURIComponent(trimmedAccountId)}/realtime/kit/apps`;
+  const headers = {
+    Authorization: `Bearer ${trimmedToken}`,
+    "Content-Type": "application/json",
+  };
+
+  let listRes;
+  try {
+    listRes = await fetch(endpoint, { method: "GET", headers });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[warn] Skipping Cloudflare RealtimeKit app auto-provisioning due to network error: ${detail}`,
+    );
+    return null;
+  }
+
+  if (listRes.status === 401 || listRes.status === 403) {
+    console.warn(
+      `[warn] Cloudflare RealtimeKit app auto-provisioning skipped (HTTP ${listRes.status}). Add "Account -> Realtime Admin: Edit" (or "Realtime: Edit") permission to CLOUDFLARE_API_TOKEN to enable automatic video meeting setup.`,
+    );
+    return null;
+  }
+
+  const listJson = await listRes.json().catch(() => null);
+  if (!listRes.ok) {
+    const errText = Array.isArray(listJson?.errors)
+      ? listJson.errors.map((e) => e.message || String(e.code || "error")).join("; ")
+      : `HTTP ${listRes.status}`;
+    throw new Error(`Cloudflare RealtimeKit app lookup failed: ${errText}`);
+  }
+
+  const apps = extractRealtimeAppsList(listJson);
+  const desiredLower = normalizedAppName.toLowerCase();
+  const workerLower = workerName.toLowerCase();
+  const envAppId = readRuntimeEnv("CF_REALTIME_APP_ID");
+
+  const matched =
+    apps.find(
+      (app) =>
+        app &&
+        typeof app === "object" &&
+        typeof app.name === "string" &&
+        app.name.trim().toLowerCase() === desiredLower,
+    ) ||
+    (workerLower
+      ? apps.find(
+          (app) =>
+            app &&
+            typeof app === "object" &&
+            typeof app.name === "string" &&
+            app.name.trim().toLowerCase() === workerLower,
+        )
+      : null) ||
+    (envAppId
+      ? apps.find(
+          (app) =>
+            app &&
+            typeof app === "object" &&
+            typeof app.id === "string" &&
+            app.id.trim() === envAppId,
+        )
+      : null);
+
+  if (matched && typeof matched.id === "string" && matched.id.trim()) {
+    const appId = matched.id.trim();
+    const resolvedName =
+      typeof matched.name === "string" && matched.name.trim()
+        ? matched.name.trim()
+        : normalizedAppName;
+    writeGitHubOutput("realtime_app_id", appId);
+    console.log(
+      `[ok] Cloudflare RealtimeKit app ready: "${resolvedName}" (id=${maskRealtimeId(appId)})`,
+    );
+    return { id: appId, name: resolvedName, status: "exists" };
+  }
+
+  let createRes;
+  try {
+    createRes = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: normalizedAppName }),
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[warn] Skipping Cloudflare RealtimeKit app creation due to network error: ${detail}`,
+    );
+    return null;
+  }
+
+  if (createRes.status === 401 || createRes.status === 403) {
+    console.warn(
+      `[warn] Cloudflare RealtimeKit app creation skipped (HTTP ${createRes.status}). Add "Account -> Realtime Admin: Edit" (or "Realtime: Edit") permission to CLOUDFLARE_API_TOKEN to enable automatic video meeting setup.`,
+    );
+    return null;
+  }
+
+  const createJson = await createRes.json().catch(() => null);
+  if (!createRes.ok) {
+    const errText = Array.isArray(createJson?.errors)
+      ? createJson.errors.map((e) => e.message || String(e.code || "error")).join("; ")
+      : `HTTP ${createRes.status}`;
+    throw new Error(`Cloudflare RealtimeKit app creation failed: ${errText}`);
+  }
+
+  const createdApp = extractRealtimeAppObject(createJson);
+  const createdId = typeof createdApp?.id === "string" ? createdApp.id.trim() : "";
+  if (!createdId) {
+    throw new Error("Cloudflare RealtimeKit app creation response did not include an app id");
+  }
+
+  const createdName =
+    typeof createdApp?.name === "string" && createdApp.name.trim()
+      ? createdApp.name.trim()
+      : normalizedAppName;
+  writeGitHubOutput("realtime_app_id", createdId);
+  console.log(
+    `[created] Cloudflare RealtimeKit app created: "${createdName}" (id=${maskRealtimeId(createdId)})`,
+  );
+  return { id: createdId, name: createdName, status: "created" };
+}
+
 const OVERRIDE_PREFIX = parseCliPrefix(process.argv);
 const MAIL_DOMAIN = parseCliFlag(process.argv, "--mail-domain");
 const MAIL_ZONE_ID = parseCliFlag(process.argv, "--mail-zone-id");
@@ -632,6 +813,17 @@ if (!MAIL_ONLY) {
 
   console.log("\nCloudflare Queue bindings (synced with apps/web/wrangler.jsonc):");
   console.log(JSON.stringify(wranglerQueuesBlock, null, 2));
+
+  const realtimeAppName = readRuntimeEnv("TOWER_APP_NAME") || "Cockpit Tower";
+  await ensureRealtimeKitApp(
+    process.env.CLOUDFLARE_ACCOUNT_ID ?? "",
+    process.env.CLOUDFLARE_API_TOKEN ?? "",
+    realtimeAppName,
+    {
+      workerName: WORKER_NAME,
+      dryRun: DRY_RUN,
+    },
+  );
 }
 
 if (MAIL_DOMAIN) {

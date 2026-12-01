@@ -73,6 +73,7 @@ import {
   type ParticipantAdmissionState,
   parseDmarcAggregateXml,
   parseIcalendar,
+  type RealtimeKitProviderConfig,
   replayDeletionLedger,
   resolveKekRing,
   rewrapKeyEnvelope,
@@ -1692,6 +1693,37 @@ function isDefiniteRealtime4xxError(err: unknown): boolean {
   const status = Number.parseInt(match[1], 10);
   // 408 Request Timeout is ambiguous; other 4xx statuses definitely did not provision an upstream room
   return status >= 400 && status < 500 && status !== 408;
+}
+
+function buildRealtimeKitProviderConfig(
+  env: TowerEnvBindings,
+  fetchImpl?: typeof fetch,
+): RealtimeKitProviderConfig | null {
+  const appId = env.CF_REALTIME_APP_ID?.trim();
+  const apiToken = env.CF_REALTIME_API_TOKEN?.trim();
+  if (!appId || !apiToken) {
+    return null;
+  }
+  const accountId = env.CF_ACCOUNT_ID?.trim();
+  if (accountId) {
+    return {
+      auth: {
+        kind: "bearer",
+        apiToken,
+      },
+      accountId,
+      appId,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    };
+  }
+  return {
+    auth: {
+      kind: "basic",
+      organizationId: appId,
+      apiKey: apiToken,
+    },
+    ...(fetchImpl ? { fetchImpl } : {}),
+  };
 }
 
 async function createAndFinalizeRealtimeRoom(
@@ -3453,6 +3485,18 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     if (!actor && !guestTokenHash) {
       return unauthorizedResponse(c);
     }
+    if (actor && !hasScope(actor, "meetings:read") && !hasScope(actor, "meetings:write")) {
+      return c.json({ error: "Missing meetings:read scope" }, 403);
+    }
+    if (actor && parsed.data.participantId && !guestTokenHash) {
+      const targetParticipant = await repos.cal.getParticipantById(
+        room.id,
+        parsed.data.participantId,
+      );
+      if (targetParticipant && targetParticipant.userId !== actor.user.id) {
+        return c.json({ error: "Cannot leave meeting on behalf of another participant" }, 403);
+      }
+    }
 
     const leftParticipant = await repos.cal.leaveMeetingParticipantByIdentity(room.id, {
       userId: actor?.user.id ?? null,
@@ -3467,6 +3511,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     await broadcastMeetingHubEvent(env, room.id, {
       type: "meeting.participant.left",
       participantId: leftParticipant.id,
+      userId: leftParticipant.userId ?? actor?.user.id ?? null,
       displayName: leftParticipant.displayName,
       role: leftParticipant.role,
     });
@@ -10001,11 +10046,13 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     }
 
     const env = runtime.getEnv();
-    const realtimeConfigured = Boolean(env.CF_REALTIME_APP_ID && env.CF_REALTIME_API_TOKEN);
+    const realtimeConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
+    const realtimeConfigured = Boolean(realtimeConfig);
 
     await broadcastMeetingHubEvent(env, room.id, {
       type: "meeting.participant.joined",
       participantId: admission.participantId,
+      userId: actor.user.id,
       displayName,
       role: admission.role,
       admissionState: admission.admissionState,
@@ -10027,6 +10074,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         meetingId: room.id,
         roomId: room.id,
         participantId: admission.participantId,
+        userId: actor.user.id,
+        displayName,
         role: admission.role,
         authToken: null,
         joinToken: null,
@@ -10035,15 +10084,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       });
     }
 
-    if (realtimeConfigured && env.CF_REALTIME_APP_ID && env.CF_REALTIME_API_TOKEN) {
-      const provider = createRealtimeKitProvider({
-        auth: {
-          kind: "basic",
-          organizationId: env.CF_REALTIME_APP_ID,
-          apiKey: env.CF_REALTIME_API_TOKEN,
-        },
-        fetchImpl: runtime.getRealtimeFetch(),
-      });
+    if (realtimeConfig) {
+      const provider = createRealtimeKitProvider(realtimeConfig);
 
       const providerMeetingId = await ensureRealtimeProviderRoomId(repos, room, provider);
 
@@ -10091,6 +10133,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           meetingId: room.id,
           roomId: room.id,
           participantId: admission.participantId,
+          userId: actor.user.id,
+          displayName,
           role: admission.role,
           token: null,
           authToken: null,
@@ -10126,7 +10170,10 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         meetingId: room.id,
         roomId: room.id,
         providerMeetingId,
-        participantId: minted.participantId,
+        participantId: admission.participantId,
+        providerParticipantId: minted.participantId,
+        userId: actor.user.id,
+        displayName,
         role: admission.role,
         provider: room.provider,
         authToken: minted.token,
@@ -10150,6 +10197,8 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       meetingId: room.id,
       roomId: room.id,
       participantId: admission.participantId,
+      userId: actor.user.id,
+      displayName,
       role: admission.role,
       iceServers: [],
     });
@@ -10254,15 +10303,9 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     let effectiveAdmissionState: "admitted" | "waiting" = admission.admissionState;
     const env = runtime.getEnv();
     if (canIssueParticipantMediaToken(admission.admissionState)) {
-      if (env.CF_REALTIME_APP_ID && env.CF_REALTIME_API_TOKEN) {
-        const provider = createRealtimeKitProvider({
-          auth: {
-            kind: "basic",
-            organizationId: env.CF_REALTIME_APP_ID,
-            apiKey: env.CF_REALTIME_API_TOKEN,
-          },
-          fetchImpl: runtime.getRealtimeFetch(),
-        });
+      const realtimeConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
+      if (realtimeConfig) {
+        const provider = createRealtimeKitProvider(realtimeConfig);
         const providerMeetingId = await ensureRealtimeProviderRoomId(repos, room, provider);
 
         // SEC-08: Post-lease re-verification gated strictly on canIssueParticipantMediaToken()
@@ -10433,20 +10476,14 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       let providerRevoked = false;
       if (targetStatus === "denied") {
         const env = runtime.getEnv();
+        const realtimeConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
         if (
-          env.CF_REALTIME_APP_ID &&
-          env.CF_REALTIME_API_TOKEN &&
+          realtimeConfig &&
           room.providerMeetingId &&
           !room.providerMeetingId.startsWith("claiming:")
         ) {
           const kickRes = await kickRealtimeParticipant(
-            {
-              auth: {
-                kind: "basic",
-                organizationId: env.CF_REALTIME_APP_ID,
-                apiKey: env.CF_REALTIME_API_TOKEN,
-              },
-            },
+            realtimeConfig,
             room.providerMeetingId,
             participantId,
             runtime.getRealtimeFetch(),
@@ -10666,20 +10703,14 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         if (existingP.userId) {
           await revokeMeetingHubUser(env, room.id, existingP.userId);
         }
+        const denyRealtimeConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
         if (
-          env.CF_REALTIME_APP_ID &&
-          env.CF_REALTIME_API_TOKEN &&
+          denyRealtimeConfig &&
           room.providerMeetingId &&
           !room.providerMeetingId.startsWith("claiming:")
         ) {
           const kickRes = await kickRealtimeParticipant(
-            {
-              auth: {
-                kind: "basic",
-                organizationId: env.CF_REALTIME_APP_ID,
-                apiKey: env.CF_REALTIME_API_TOKEN,
-              },
-            },
+            denyRealtimeConfig,
             room.providerMeetingId,
             existingP.id,
             runtime.getRealtimeFetch(),
@@ -10703,21 +10734,18 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         if (existingBeforeRemove?.userId) {
           await revokeMeetingHubUser(env, room.id, existingBeforeRemove.userId);
         }
+        const removeRealtimeConfig = buildRealtimeKitProviderConfig(
+          env,
+          runtime.getRealtimeFetch(),
+        );
         if (
-          env.CF_REALTIME_APP_ID &&
-          env.CF_REALTIME_API_TOKEN &&
+          removeRealtimeConfig &&
           room.providerMeetingId &&
           !room.providerMeetingId.startsWith("claiming:") &&
           targetParticipantId
         ) {
           const kickRes = await kickRealtimeParticipant(
-            {
-              auth: {
-                kind: "basic",
-                organizationId: env.CF_REALTIME_APP_ID,
-                apiKey: env.CF_REALTIME_API_TOKEN,
-              },
-            },
+            removeRealtimeConfig,
             room.providerMeetingId,
             targetParticipantId,
             runtime.getRealtimeFetch(),

@@ -826,6 +826,14 @@ export const ROUTE_POLICY_MANIFEST: readonly RoutePolicyMeta[] = [
     summary: "Mint participant auth token for a Cloudflare Realtime meeting room",
   },
   {
+    method: "POST",
+    path: "/api/v1/meetings/:id/leave",
+    auth: "bearer_or_session",
+    action: "meetings.leave",
+    scopes: ["meetings:read"],
+    summary: "Mark active meeting participant or guest as left and broadcast departure",
+  },
+  {
     method: "GET",
     path: "/api/v1/meetings/:id/public",
     auth: "public",

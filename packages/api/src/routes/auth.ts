@@ -4,6 +4,7 @@ import {
   breakGlassIpResetSchema,
   cidrSchema,
   createAccountInviteSchema,
+  type DomainDnsStatusView,
   emergencyRevokeAllSchema,
   forgotPasswordSchema,
   MAIL_LIMITS,
@@ -27,6 +28,7 @@ import {
   sha256Hex,
   toBase64Url,
   verifyClientDataJson,
+  verifyDomainDns,
   verifyPassword,
   verifyRpIdHash,
   verifyTotpCodeDetailed,
@@ -98,6 +100,23 @@ function hasNonEmptyRecordField(record: Record<string, unknown>, keys: readonly 
     }
   }
   return false;
+}
+
+function shouldSkipBootstrapDnsVerify(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return (
+    !lower ||
+    lower === "localhost" ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".example") ||
+    lower.endsWith(".test") ||
+    lower === "example.com" ||
+    lower.endsWith(".example.com") ||
+    lower === "example.net" ||
+    lower.endsWith(".example.net") ||
+    lower === "example.org" ||
+    lower.endsWith(".example.org")
+  );
 }
 
 /**
@@ -864,6 +883,49 @@ export function registerAuthRoutes(app: Hono, runtime: TowerRuntime): void {
       inboundEnabled: true,
       outboundEnabled: true,
     });
+
+    // Best-effort DNS verification on initial bootstrap so fresh deploys with pre-wired DNS
+    // start 4/4 green with zero setup banner on first login. Never blocks or fails bootstrap.
+    if (!shouldSkipBootstrapDnsVerify(domain.hostname)) {
+      try {
+        const dnsResult = await verifyDomainDns(domain.hostname, {
+          domainId: domain.id,
+          dkimSelector: domain.dkimSelector,
+          timeoutMs: 3500,
+        });
+        if (dnsResult.records.some((rec) => rec.state !== "pending")) {
+          const coreVerified =
+            dnsResult.mx === "verified" &&
+            dnsResult.spf === "verified" &&
+            dnsResult.dmarc === "verified";
+          const nextStatus = coreVerified ? "active" : domain.status;
+          const nextInbound = coreVerified ? true : domain.inboundEnabled;
+          const nextOutbound =
+            dnsResult.spf === "verified" &&
+            dnsResult.dkim === "verified" &&
+            dnsResult.dmarc === "verified"
+              ? true
+              : domain.outboundEnabled;
+
+          const finalView: DomainDnsStatusView = {
+            ...dnsResult,
+            domainId: domain.id,
+            status: nextStatus,
+            inboundEnabled: nextInbound,
+            outboundEnabled: nextOutbound,
+          };
+
+          await repos.mail.updateDomain(domain.id, {
+            status: nextStatus,
+            inboundEnabled: nextInbound,
+            outboundEnabled: nextOutbound,
+            dnsAuditJson: JSON.stringify(finalView),
+          });
+        }
+      } catch {
+        // Ignore DNS verification errors during bootstrap so initialization stays non-blocking.
+      }
+    }
 
     const mailbox = await repos.mail.createMailbox({
       ownerUserId: user.id,
