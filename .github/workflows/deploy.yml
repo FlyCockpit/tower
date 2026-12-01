@@ -312,7 +312,7 @@ jobs:
               echo "### Mail Domain DNS & Email Routing (Skipped / Manual Setup Needed)"
               echo "Automatic Email Routing & DNS setup for \`$TOWER_MAIL_DOMAIN\` exited with code \`$status\`. The Worker deployment still succeeded."
               echo ""
-              echo "If your deploy token intentionally omits \`Zone:Read\`, \`DNS:Edit\`, or \`Email Routing Rules:Edit\`, run locally with a zone-scoped token:"
+              echo "If your deploy token intentionally omits \`Zone:Read\`, \`Zone Settings:Edit\`, \`DNS:Edit\`, or \`Email Routing Rules:Edit\`, run locally with a zone-scoped token:"
               echo '```bash'
               echo "pnpm provision:cf -- --mail-only --mail-domain $TOWER_MAIL_DOMAIN"
               echo '```'

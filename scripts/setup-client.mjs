@@ -247,7 +247,7 @@ async function main() {
       console.log(
         `\nOnce the Worker is deployed, configure Cloudflare Email Routing + SPF/DMARC + Catch-All Worker routing for "${resolvedMailDomain}" with:\n` +
           `  pnpm provision:cf -- --mail-only --mail-domain ${resolvedMailDomain}\n` +
-          `  (Requires CLOUDFLARE_ACCOUNT_ID and a CLOUDFLARE_API_TOKEN with Zone:Read, DNS:Edit, Email Routing Rules:Edit on ${resolvedMailDomain}.)`,
+          `  (Requires CLOUDFLARE_ACCOUNT_ID and a CLOUDFLARE_API_TOKEN with Zone:Read, Zone Settings:Edit, DNS:Edit, Email Routing Rules:Edit on ${resolvedMailDomain}.)`,
       );
     }
   } finally {
