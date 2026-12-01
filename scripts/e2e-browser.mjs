@@ -1129,6 +1129,35 @@ async function runScenario8(baseUrl) {
       metrics && typeof metrics.scrollWidth === "number" && metrics.scrollWidth <= check.width,
       `Horizontal overflow on ${check.path} at ${check.width}x${check.height}: ${JSON.stringify(metrics)}`,
     );
+
+    // 2b. Verify mobile bottom navbar hides while typing in a text input and reappears on blur
+    if (check.width === 390 && check.path === "/") {
+      ab(["open", `${baseUrl}/chat`]);
+      await waitForCondition(
+        "Boolean(document.querySelector('input[aria-label=\"Message input\"]')) && Boolean(document.querySelector('nav[data-bottom-nav=\"\"]'))",
+        { timeoutMs: 15_000, label: "/chat mobile composer & bottom nav" },
+      );
+
+      const beforeFocus = abEval(
+        '(() => { const n = document.querySelector(\'nav[data-bottom-nav=""]\'); return { h: n ? Math.round(n.getBoundingClientRect().height) : -1, hiddenAttr: n?.getAttribute("data-keyboard-hidden") }; })()',
+      );
+      assert(
+        beforeFocus.h > 0 && beforeFocus.hiddenAttr === "false",
+        `Expected mobile bottom nav visible before focusing input, got ${JSON.stringify(beforeFocus)}`,
+      );
+
+      ab(["click", 'input[aria-label="Message input"]']);
+      await waitForCondition(
+        '(() => { const n = document.querySelector(\'nav[data-bottom-nav=""]\'); return Boolean(n && n.getAttribute("data-keyboard-hidden") === "true" && Math.round(n.getBoundingClientRect().height) === 0); })()',
+        { timeoutMs: 5_000, label: "mobile bottom nav hidden while typing" },
+      );
+
+      ab(["eval", "document.querySelector('input[aria-label=\"Message input\"]')?.blur()"]);
+      await waitForCondition(
+        '(() => { const n = document.querySelector(\'nav[data-bottom-nav=""]\'); return Boolean(n && n.getAttribute("data-keyboard-hidden") === "false" && Math.round(n.getBoundingClientRect().height) > 0); })()',
+        { timeoutMs: 5_000, label: "mobile bottom nav restored after blur" },
+      );
+    }
   }
 
   // 3. Verify zero uncaught JS/hydration/browser errors across the entire E2E run

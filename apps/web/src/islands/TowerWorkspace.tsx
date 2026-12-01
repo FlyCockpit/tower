@@ -247,6 +247,35 @@ function formatStorageBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "range",
+  "file",
+  "hidden",
+  "button",
+  "submit",
+  "reset",
+  "color",
+  "image",
+]);
+
+function isTextEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "TEXTAREA") {
+    const ta = target as HTMLTextAreaElement;
+    return !ta.readOnly && !ta.disabled;
+  }
+  if (target.tagName === "INPUT") {
+    const input = target as HTMLInputElement;
+    if (input.readOnly || input.disabled) return false;
+    const type = (input.type || "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
+}
+
 function parseEmailList(raw: string): string[] {
   return raw
     .split(/[;,]/)
@@ -405,9 +434,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [callDocked, setCallDocked] = useState(false);
 
-  // Command Palette, Mobile More Sheet & Push State
+  // Command Palette, Mobile More Sheet, Keyboard & Push State
   const [cmdOpen, setCmdOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [pushSubscribed, setPushSubscribed] = useState(false);
 
   const realtimeRefreshTimerRef = useRef<number | null>(null);
@@ -1703,6 +1733,76 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openCompose, mailPrefs.keyboardShortcutsEnabled]);
 
+  // Hide mobile bottom navigation while typing in text inputs or while an on-screen keyboard is open
+  useEffect(() => {
+    let blurTimer: number | null = null;
+
+    const clearBlurTimer = () => {
+      if (blurTimer !== null) {
+        window.clearTimeout(blurTimer);
+        blurTimer = null;
+      }
+    };
+
+    const isMobileViewport = () => window.innerWidth < 768;
+
+    const isVisualKeyboardVisible = () => {
+      const vv = window.visualViewport;
+      return Boolean(vv && isMobileViewport() && window.innerHeight - vv.height > 120);
+    };
+
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!isMobileViewport()) return;
+      if (isTextEditableElement(event.target)) {
+        clearBlurTimer();
+        setMobileMoreOpen(false);
+        setMobileKeyboardOpen(true);
+      }
+    };
+
+    const handleFocusOut = () => {
+      clearBlurTimer();
+      // Delay restoring the bottom bar slightly so tapping Send/Submit never shifts mid-tap
+      // and moving between fields with iOS keyboard arrows never flickers.
+      blurTimer = window.setTimeout(() => {
+        blurTimer = null;
+        if (!isTextEditableElement(document.activeElement) && !isVisualKeyboardVisible()) {
+          setMobileKeyboardOpen(false);
+        }
+      }, 180);
+    };
+
+    const handleViewportResize = () => {
+      if (!isMobileViewport()) {
+        clearBlurTimer();
+        setMobileKeyboardOpen(false);
+        return;
+      }
+      if (isVisualKeyboardVisible()) {
+        clearBlurTimer();
+        setMobileKeyboardOpen(true);
+        return;
+      }
+      if (!isTextEditableElement(document.activeElement)) {
+        clearBlurTimer();
+        setMobileKeyboardOpen(false);
+      }
+    };
+
+    document.addEventListener("focusin", handleFocusIn, true);
+    document.addEventListener("focusout", handleFocusOut, true);
+    window.visualViewport?.addEventListener("resize", handleViewportResize);
+    window.addEventListener("resize", handleViewportResize);
+
+    return () => {
+      clearBlurTimer();
+      document.removeEventListener("focusin", handleFocusIn, true);
+      document.removeEventListener("focusout", handleFocusOut, true);
+      window.visualViewport?.removeEventListener("resize", handleViewportResize);
+      window.removeEventListener("resize", handleViewportResize);
+    };
+  }, []);
+
   async function handleSignOut() {
     if (signingOut) return;
     setSigningOut(true);
@@ -2398,7 +2498,12 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
 
           {/* Content Column sized cleanly to --app-page-height */}
           <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col">
-            <div className="mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col px-3 pt-3 pb-8 sm:px-5 sm:pt-4 md:pb-4 [--app-page-height:calc(100cqh-2rem)]">
+            <div
+              className={cn(
+                "mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col px-3 pt-3 sm:px-5 sm:pt-4 [--app-page-height:calc(100cqh-2rem)]",
+                mobileKeyboardOpen ? "pb-2 md:pb-4" : "pb-8 md:pb-4",
+              )}
+            >
               {/* Docked Active Video Call Banner when minimized */}
               {activeCall && callDocked && (
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5">
@@ -2674,11 +2779,16 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation (< 768px, 44px+ touch targets) */}
+      {/* Mobile Bottom Navigation (< 768px, 44px+ touch targets; hidden while typing) */}
       <nav
         data-bottom-nav=""
+        data-keyboard-hidden={mobileKeyboardOpen ? "true" : "false"}
         aria-label="Mobile navigation"
-        className="grid grid-cols-5 border-t border-border bg-card pb-[var(--safe-area-bottom)] md:hidden"
+        aria-hidden={mobileKeyboardOpen ? true : undefined}
+        className={cn(
+          "grid-cols-5 border-t border-border bg-card pb-[var(--safe-area-bottom)] md:hidden",
+          mobileKeyboardOpen ? "hidden" : "grid",
+        )}
       >
         {(
           [
