@@ -11,6 +11,9 @@ if (!isWorkspacePath(Astro.url.pathname)) {
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });
 }
+
+// Prevent browsers from caching SSR HTML referencing hashed /_astro/* chunks across deploys
+Astro.response.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
 ---
 
 <Layout title="Cockpit Tower — Mail, Messages, Video & SSO">

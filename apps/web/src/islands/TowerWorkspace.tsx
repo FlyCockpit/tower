@@ -350,6 +350,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [dark, setDark] = useState(false);
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<{
+    message: string;
+    status?: number;
+  } | null>(null);
+  const [workspaceRetrying, setWorkspaceRetrying] = useState(false);
   const [branding, setBranding] = useState<BrandingPayload | null>(null);
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
   const [liveMailboxes, setLiveMailboxes] = useState<LiveMailbox[]>([]);
@@ -549,86 +554,142 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   }, []);
 
   const refreshWorkspace = useCallback(async () => {
-    const [overviewResult, wsRes] = await Promise.all([
-      towerRpc.workspace.overview().then(
-        (data) => ({ ok: true as const, data }),
-        (err: unknown) => ({ ok: false as const, err }),
-      ),
-      fetch("/api/v1/workspace").catch(() => null),
-    ]);
+    setWorkspaceLoadError(null);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId =
+      typeof window !== "undefined" && controller
+        ? window.setTimeout(() => controller.abort(), 15_000)
+        : null;
 
-    if (!overviewResult.ok && isOrpcUnauthorizedError(overviewResult.err)) {
-      if (!wsRes || wsRes.status === 401) {
+    try {
+      const [overviewResult, wsRes] = await Promise.all([
+        towerRpc.workspace.overview().then(
+          (data) => ({ ok: true as const, data }),
+          (err: unknown) => ({ ok: false as const, err }),
+        ),
+        fetch("/api/v1/workspace", {
+          ...(controller ? { signal: controller.signal } : {}),
+        }).catch(() => null),
+      ]);
+
+      if (!overviewResult.ok && isOrpcUnauthorizedError(overviewResult.err)) {
+        if (!wsRes || wsRes.status === 401) {
+          redirectToLogin();
+          return;
+        }
+      }
+
+      if (wsRes?.status === 401) {
         redirectToLogin();
         return;
       }
-    }
 
-    if (wsRes?.status === 401) {
-      redirectToLogin();
-      return;
-    }
+      const overview = overviewResult.ok ? overviewResult.data : null;
+      const overviewFolders: MailFolderSummary[] | null =
+        overview && overview.folders.length > 0
+          ? overview.folders.map((folder) => ({
+              id: folder.id,
+              name: folder.name,
+              kind: folder.kind === "custom" ? "custom" : "system",
+              ...(typeof folder.color === "string" ? { color: folder.color } : {}),
+              unreadCount: typeof folder.unreadCount === "number" ? folder.unreadCount : 0,
+              totalCount: typeof folder.totalCount === "number" ? folder.totalCount : 0,
+            }))
+          : null;
 
-    const overview = overviewResult.ok ? overviewResult.data : null;
-    const overviewFolders: MailFolderSummary[] | null =
-      overview && overview.folders.length > 0
-        ? overview.folders.map((folder) => ({
-            id: folder.id,
-            name: folder.name,
-            kind: folder.kind === "custom" ? "custom" : "system",
-            ...(typeof folder.color === "string" ? { color: folder.color } : {}),
-            unreadCount: typeof folder.unreadCount === "number" ? folder.unreadCount : 0,
-            totalCount: typeof folder.totalCount === "number" ? folder.totalCount : 0,
-          }))
+      if (wsRes?.ok) {
+        const wsData = (await wsRes.json()) as WorkspacePayload;
+        setWorkspaceLoadError(null);
+        setWorkspace(
+          overview
+            ? {
+                ...wsData,
+                appName: overview.appName || wsData.appName,
+                primaryDomain: overview.primaryDomain || wsData.primaryDomain,
+                user: {
+                  ...wsData.user,
+                  ...overview.user,
+                },
+                mail: {
+                  ...wsData.mail,
+                  folders: overviewFolders ?? wsData.mail.folders,
+                },
+                capabilities: {
+                  ...wsData.capabilities,
+                  ...overview.capabilities,
+                },
+              }
+            : wsData,
+        );
+        void refreshMailboxes();
+        void refreshBranding();
+        return;
+      }
+
+      if (wsRes?.status === 403) {
+        const errBody = (await wsRes.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+        } | null;
+        if (
+          errBody?.code === "MFA_ENROLL_REQUIRED" ||
+          errBody?.code === "AUTH_REQUIRED" ||
+          errBody?.code === "SESSION_EXPIRED"
+        ) {
+          redirectToLogin();
+          return;
+        }
+        setWorkspaceLoadError({
+          status: 403,
+          message: errBody?.error || "Your session does not have access to this workspace.",
+        });
+        return;
+      }
+
+      if (overview) {
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                appName: overview.appName || prev.appName,
+                primaryDomain: overview.primaryDomain || prev.primaryDomain,
+                user: {
+                  ...prev.user,
+                  ...overview.user,
+                },
+                mail: {
+                  ...prev.mail,
+                  folders: overviewFolders ?? prev.mail.folders,
+                },
+                capabilities: {
+                  ...prev.capabilities,
+                  ...overview.capabilities,
+                },
+              }
+            : prev,
+        );
+      }
+
+      const status = wsRes?.status;
+      const errBody = wsRes
+        ? ((await wsRes.json().catch(() => null)) as { error?: string } | null)
         : null;
-
-    if (wsRes?.ok) {
-      const wsData = (await wsRes.json()) as WorkspacePayload;
-      setWorkspace(
-        overview
-          ? {
-              ...wsData,
-              appName: overview.appName || wsData.appName,
-              primaryDomain: overview.primaryDomain || wsData.primaryDomain,
-              user: {
-                ...wsData.user,
-                ...overview.user,
-              },
-              mail: {
-                ...wsData.mail,
-                folders: overviewFolders ?? wsData.mail.folders,
-              },
-              capabilities: {
-                ...wsData.capabilities,
-                ...overview.capabilities,
-              },
-            }
-          : wsData,
-      );
-      void refreshMailboxes();
-      void refreshBranding();
-    } else if (overview) {
-      setWorkspace((prev) =>
-        prev
-          ? {
-              ...prev,
-              appName: overview.appName || prev.appName,
-              primaryDomain: overview.primaryDomain || prev.primaryDomain,
-              user: {
-                ...prev.user,
-                ...overview.user,
-              },
-              mail: {
-                ...prev.mail,
-                folders: overviewFolders ?? prev.mail.folders,
-              },
-              capabilities: {
-                ...prev.capabilities,
-                ...overview.capabilities,
-              },
-            }
-          : prev,
-      );
+      setWorkspaceLoadError({
+        ...(status ? { status } : {}),
+        message:
+          errBody?.error ||
+          (status
+            ? `Workspace request failed (HTTP ${status}).`
+            : "Could not reach the Tower server. Check your connection or sign in again."),
+      });
+    } catch {
+      setWorkspaceLoadError({
+        message: "Timed out or failed while loading the workspace. Please retry or sign in again.",
+      });
+    } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
     }
   }, [redirectToLogin, refreshBranding, refreshMailboxes]);
 
@@ -2333,10 +2394,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             )}
           >
             <div className="flex size-6 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
-              {getInitials(workspace?.user.displayName ?? "Chris Kapic")}
+              {getInitials(workspace?.user.displayName ?? "Account")}
             </div>
             <span className="max-w-28 truncate text-xs font-medium text-foreground">
-              {workspace?.user.displayName ?? "Chris Kapic"}
+              {workspace?.user.displayName ?? "Account"}
             </span>
           </a>
           <button
@@ -2646,9 +2707,50 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               )}
 
               {!workspace ? (
-                <div className="flex flex-1 items-center justify-center py-20 text-sm text-muted-foreground">
-                  Loading Cockpit Tower workspace…
-                </div>
+                workspaceLoadError ? (
+                  <div
+                    role="alert"
+                    className="mx-auto my-12 flex max-w-md flex-col items-center gap-3 rounded-xl border border-border bg-card p-6 text-center shadow-xs"
+                  >
+                    <AlertTriangle className="size-7 text-state-warning" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <h2 className="text-base font-semibold text-foreground">
+                        Unable to load workspace
+                      </h2>
+                      <p className="text-xs text-muted-foreground">{workspaceLoadError.message}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <Button
+                        variant="primary"
+                        size="touch"
+                        disabled={workspaceRetrying}
+                        onClick={() => {
+                          setWorkspaceRetrying(true);
+                          void refreshWorkspace().finally(() => setWorkspaceRetrying(false));
+                        }}
+                      >
+                        <RefreshCw
+                          className={cn("size-4", workspaceRetrying && "animate-spin")}
+                          aria-hidden="true"
+                        />
+                        <span>{workspaceRetrying ? "Retrying…" : "Retry"}</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        disabled={signingOut}
+                        onClick={() => void handleSignOut()}
+                      >
+                        <LogOut className="size-4" aria-hidden="true" />
+                        <span>Sign Out &amp; Sign In</span>
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-1 items-center justify-center py-20 text-sm text-muted-foreground">
+                    Loading Cockpit Tower workspace…
+                  </div>
+                )
               ) : section === "mail" ? (
                 <div className="flex min-h-[540px] flex-1 flex-col md:h-[var(--app-page-height)]">
                   {liveMailboxes.length > 1 && (
@@ -2893,7 +2995,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
               <div className="flex min-w-0 flex-1 items-center gap-3">
                 <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-semibold text-primary-foreground">
-                  {getInitials(workspace?.user.displayName ?? "Chris Kapic")}
+                  {getInitials(workspace?.user.displayName ?? "Account")}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
