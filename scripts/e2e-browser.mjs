@@ -1268,6 +1268,16 @@ async function runScenario9(baseUrl) {
     E2E_GROUP_NAME,
     "Platform Team appears in OIDC/SAML Group/Role/User picker",
   );
+
+  // 5. Dedicated /admin/mailboxes tab & Settings -> Mail Mailbox Sharing panel (with searchable autocomplete)
+  ab(["open", `${baseUrl}/admin/mailboxes`]);
+  await waitForCondition(
+    'Boolean(document.querySelector(\'[role="combobox"]\')) && (document.body?.innerText ?? "").includes("Refresh Mailboxes")',
+    { timeoutMs: 15_000, label: "/admin/mailboxes dedicated tab with autocomplete combobox" },
+  );
+
+  ab(["open", `${baseUrl}/settings/mail`]);
+  await waitForBodyText("Mailbox Sharing", "Mailbox Sharing & Delegates card on /settings/mail");
 }
 
 async function main() {

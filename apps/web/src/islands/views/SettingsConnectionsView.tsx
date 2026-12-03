@@ -1,4 +1,10 @@
-import { MAIL_LIMITS, TOWER_SCOPES, type TowerScope } from "@tower/contracts";
+import {
+  MAIL_LIMITS,
+  type MailboxDelegationPermission,
+  TOWER_SCOPES,
+  type TowerScope,
+  type WorkspaceGroup,
+} from "@tower/contracts";
 import {
   Badge,
   Button,
@@ -40,6 +46,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Share2,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -51,8 +58,17 @@ import {
   Upload,
   Users,
 } from "lucide-react";
-import { type ChangeEvent, type SyntheticEvent, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type SyntheticEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import { towerRpc } from "../lib/orpc-client.ts";
+import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 import { TotpSetupCard } from "./TotpSetupCard.tsx";
 
 export type SettingsTab = "security" | "connections" | "mail";
@@ -80,6 +96,7 @@ export interface SettingsConnectionsViewProps {
   };
   primaryDomain?: string;
   mailboxes?: MailboxOption[];
+  activeMailboxId?: string;
   push?: {
     configured: boolean;
     vapidPublicKey: string | null;
@@ -180,6 +197,57 @@ interface MailboxForwardingRecord {
   enabled: boolean;
   verifiedAt: string | null;
   expiresAt?: string | null;
+}
+
+const MAIL_ADMIN_ROLES = new Set(["super_admin", "owner", "admin", "mail_admin"]);
+
+const MAILBOX_DELEGATION_PERMISSION_OPTIONS: Array<{
+  value: MailboxDelegationPermission;
+  label: string;
+}> = [
+  { value: "read", label: "Read" },
+  { value: "write", label: "Write" },
+  { value: "send_as", label: "Send As" },
+  { value: "send_on_behalf", label: "Send on Behalf" },
+  { value: "full_access", label: "Full Access" },
+  { value: "manage", label: "Manage" },
+];
+
+const MAILBOX_DELEGATION_PERMISSION_LABELS: Record<string, string> = Object.fromEntries(
+  MAILBOX_DELEGATION_PERMISSION_OPTIONS.map((opt) => [opt.value, opt.label]),
+);
+
+interface ManageableMailboxRecord {
+  id: string;
+  ownerUserId: string;
+  address: string;
+  displayName: string;
+  kind: "personal" | "shared";
+}
+
+interface MailboxDelegationGrantRecord {
+  id: string;
+  mailboxId: string;
+  granteeType: "user" | "group" | "agent";
+  granteeId: string;
+  permission: string;
+  grantedByUserId?: string;
+  createdAt?: string;
+}
+
+interface DirectoryPrincipalItem {
+  id: string;
+  email: string;
+  displayName: string;
+  role?: string;
+  directoryFields?: { department?: string; title?: string } | null;
+}
+
+interface AgentPrincipalItem {
+  id: string;
+  displayName: string;
+  handle: string;
+  paused?: boolean;
 }
 
 const DEVICE_PASSWORD_PRESETS: Record<
@@ -515,6 +583,7 @@ export function SettingsConnectionsView({
       kind: "shared",
     },
   ],
+  activeMailboxId,
   push = { configured: false, vapidPublicKey: null, subscriptionCount: 1 },
   imapGatewayHost,
   smtpGatewayHost,
@@ -687,7 +756,27 @@ export function SettingsConnectionsView({
   const [devicePasswordCreating, setDevicePasswordCreating] = useState(false);
 
   // ==================== TAB 3: MAIL & NOTIFICATIONS STATE ====================
+  const isAdminRole = MAIL_ADMIN_ROLES.has(user.role);
   const [mailboxQuotas, setMailboxQuotas] = useState<MailboxQuotaRecord[]>([]);
+  const [manageableMailboxes, setManageableMailboxes] = useState<ManageableMailboxRecord[]>([]);
+  const [manageableMailboxesLoading, setManageableMailboxesLoading] = useState(false);
+  const [selectedDelegateMailboxId, setSelectedDelegateMailboxId] = useState("");
+  const [delegateGrants, setDelegateGrants] = useState<MailboxDelegationGrantRecord[]>([]);
+  const [delegateGrantsLoading, setDelegateGrantsLoading] = useState(false);
+  const [delegateGrantsError, setDelegateGrantsError] = useState<string | null>(null);
+  const [delegateDirectoryUsers, setDelegateDirectoryUsers] = useState<DirectoryPrincipalItem[]>(
+    [],
+  );
+  const [delegateGroups, setDelegateGroups] = useState<WorkspaceGroup[]>([]);
+  const [delegateAgents, setDelegateAgents] = useState<AgentPrincipalItem[]>([]);
+  const [delegatePrincipalsLoading, setDelegatePrincipalsLoading] = useState(false);
+  const [delegateGranteeType, setDelegateGranteeType] = useState<"user" | "group" | "agent">(
+    "user",
+  );
+  const [delegateGranteeId, setDelegateGranteeId] = useState("");
+  const [delegatePermission, setDelegatePermission] = useState<MailboxDelegationPermission>("read");
+  const [delegateGrantSaving, setDelegateGrantSaving] = useState(false);
+  const [revokingDelegateGrantId, setRevokingDelegateGrantId] = useState<string | null>(null);
   const [signatureMailboxId, setSignatureMailboxId] = useState(mailboxes[0]?.id ?? "mb_primary");
   const [signatureEnabled, setSignatureEnabled] = useState(true);
   const [signatureBody, setSignatureBody] = useState(
@@ -1197,6 +1286,256 @@ export function SettingsConnectionsView({
       cancelled = true;
     };
   }, [user.email, user.id]);
+
+  const loadDelegateGrants = useCallback(async (mailboxId: string) => {
+    setDelegateGrantsLoading(true);
+    setDelegateGrantsError(null);
+    try {
+      const res = await fetch(`/api/v1/mail/mailboxes/${encodeURIComponent(mailboxId)}/grants`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        const msg = await readApiError(res, "Unable to load mailbox delegation grants.");
+        setDelegateGrantsError(msg);
+        setDelegateGrants([]);
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        grants?: MailboxDelegationGrantRecord[];
+      } | null;
+      setDelegateGrants(Array.isArray(data?.grants) ? data.grants : []);
+    } catch {
+      setDelegateGrantsError("Network error while loading mailbox delegation grants.");
+    } finally {
+      setDelegateGrantsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== "mail") return;
+    let cancelled = false;
+    setManageableMailboxesLoading(true);
+    setDelegatePrincipalsLoading(true);
+
+    const hydrateDelegationResources = async () => {
+      const [mailboxesRes, directoryRes, groupsResult, agentsRes] = await Promise.all([
+        fetch("/api/v1/mail/mailboxes", { headers: { Accept: "application/json" } }).catch(
+          () => null,
+        ),
+        fetch("/api/v1/directory", { headers: { Accept: "application/json" } }).catch(() => null),
+        towerRpc.groups.list().catch(() => null),
+        fetch("/api/v1/agents", { headers: { Accept: "application/json" } }).catch(() => null),
+      ]);
+
+      if (cancelled) return;
+
+      if (mailboxesRes?.ok) {
+        const data = (await mailboxesRes.json().catch(() => null)) as {
+          mailboxes?: Array<{
+            id: string;
+            ownerUserId?: string;
+            primaryAddress?: string;
+            address?: string;
+            displayName?: string;
+            kind?: string;
+          }>;
+        } | null;
+        if (!cancelled && Array.isArray(data?.mailboxes)) {
+          const manageable: ManageableMailboxRecord[] = data.mailboxes
+            .filter((m) => m.ownerUserId === user.id || isAdminRole)
+            .map((m) => ({
+              id: m.id,
+              ownerUserId: m.ownerUserId ?? "",
+              address: m.primaryAddress || m.address || m.id,
+              displayName: m.displayName || m.primaryAddress || m.address || m.id,
+              kind: m.kind === "shared" ? "shared" : "personal",
+            }));
+          setManageableMailboxes(manageable);
+          setSelectedDelegateMailboxId((prev) => {
+            if (prev && manageable.some((m) => m.id === prev)) return prev;
+            if (activeMailboxId && manageable.some((m) => m.id === activeMailboxId)) {
+              return activeMailboxId;
+            }
+            return manageable[0]?.id ?? "";
+          });
+        }
+      }
+      if (!cancelled) {
+        setManageableMailboxesLoading(false);
+      }
+
+      if (directoryRes?.ok) {
+        const data = (await directoryRes.json().catch(() => null)) as {
+          users?: DirectoryPrincipalItem[];
+        } | null;
+        if (!cancelled && Array.isArray(data?.users)) {
+          setDelegateDirectoryUsers(data.users);
+        }
+      }
+
+      if (!cancelled && groupsResult && Array.isArray(groupsResult.groups)) {
+        setDelegateGroups(groupsResult.groups);
+      }
+
+      if (agentsRes?.ok) {
+        const data = (await agentsRes.json().catch(() => null)) as {
+          agents?: AgentPrincipalItem[];
+        } | null;
+        if (!cancelled && Array.isArray(data?.agents)) {
+          setDelegateAgents(data.agents);
+        }
+      }
+
+      if (!cancelled) {
+        setDelegatePrincipalsLoading(false);
+      }
+    };
+
+    void hydrateDelegationResources();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeMailboxId, isAdminRole, user.id]);
+
+  useEffect(() => {
+    if (activeTab !== "mail") return;
+    if (!selectedDelegateMailboxId) {
+      setDelegateGrants([]);
+      setDelegateGrantsError(null);
+      return;
+    }
+    void loadDelegateGrants(selectedDelegateMailboxId);
+  }, [activeTab, selectedDelegateMailboxId, loadDelegateGrants]);
+
+  const delegatePrincipalOptions = useMemo<PrincipalOption[]>(() => {
+    if (delegateGranteeType === "user") {
+      return delegateDirectoryUsers.map((u) => ({
+        id: u.id,
+        label: u.displayName,
+        secondary: u.email,
+        badge: u.directoryFields?.title || undefined,
+        keywords: [u.email, u.directoryFields?.department ?? "", u.role ?? ""].join(" "),
+      }));
+    }
+    if (delegateGranteeType === "group") {
+      return delegateGroups.map((g) => ({
+        id: g.id,
+        label: g.displayName,
+        secondary: `${g.memberCount} ${g.memberCount === 1 ? "member" : "members"}`,
+        keywords: g.description ?? undefined,
+      }));
+    }
+    return delegateAgents.map((a) => {
+      const formattedHandle = a.handle.startsWith("@") ? a.handle : `@${a.handle}`;
+      return {
+        id: a.id,
+        label: a.displayName,
+        secondary: formattedHandle,
+        badge: a.paused ? "Paused" : undefined,
+        keywords: a.handle,
+      };
+    });
+  }, [delegateGranteeType, delegateDirectoryUsers, delegateGroups, delegateAgents]);
+
+  const selectedDelegateMailbox = useMemo(
+    () => manageableMailboxes.find((m) => m.id === selectedDelegateMailboxId) ?? null,
+    [manageableMailboxes, selectedDelegateMailboxId],
+  );
+
+  function formatDelegateGrantLabel(grant: MailboxDelegationGrantRecord): {
+    text: string;
+    resolved: boolean;
+  } {
+    if (grant.granteeType === "user") {
+      const matched = delegateDirectoryUsers.find((u) => u.id === grant.granteeId);
+      if (matched) return { text: `${matched.displayName} (${matched.email})`, resolved: true };
+    } else if (grant.granteeType === "group") {
+      const matched = delegateGroups.find((g) => g.id === grant.granteeId);
+      if (matched) {
+        return {
+          text: `${matched.displayName} (${matched.memberCount} ${matched.memberCount === 1 ? "member" : "members"})`,
+          resolved: true,
+        };
+      }
+    } else if (grant.granteeType === "agent") {
+      const matched = delegateAgents.find((a) => a.id === grant.granteeId);
+      if (matched) {
+        const handle = matched.handle.startsWith("@") ? matched.handle : `@${matched.handle}`;
+        return { text: `${matched.displayName} (${handle})`, resolved: true };
+      }
+    }
+    return { text: grant.granteeId, resolved: false };
+  }
+
+  async function handleCreateDelegateGrant(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!selectedDelegateMailboxId || delegateGrantSaving) return;
+    const granteeId = delegateGranteeId.trim();
+    if (!granteeId) {
+      setDelegateGrantsError("Select a user, group, or agent to grant mailbox access.");
+      return;
+    }
+
+    setDelegateGrantSaving(true);
+    setDelegateGrantsError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(selectedDelegateMailboxId)}/grants`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            granteeType: delegateGranteeType,
+            granteeId,
+            permission: delegatePermission,
+          }),
+        },
+      );
+      if (!res.ok) {
+        const msg = await readApiError(res, "Failed to grant mailbox access.");
+        setDelegateGrantsError(msg);
+        emitNotice(msg, "error");
+        return;
+      }
+      setDelegateGranteeId("");
+      await loadDelegateGrants(selectedDelegateMailboxId);
+      const permLabel =
+        MAILBOX_DELEGATION_PERMISSION_LABELS[delegatePermission] ?? delegatePermission;
+      emitNotice(`Granted ${permLabel} access on mailbox.`, "success");
+    } catch {
+      const msg = "Network error while granting mailbox access.";
+      setDelegateGrantsError(msg);
+      emitNotice(msg, "error");
+    } finally {
+      setDelegateGrantSaving(false);
+    }
+  }
+
+  async function handleRevokeDelegateGrant(grant: MailboxDelegationGrantRecord) {
+    if (!selectedDelegateMailboxId || revokingDelegateGrantId) return;
+    setRevokingDelegateGrantId(grant.id);
+    setDelegateGrantsError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(selectedDelegateMailboxId)}/grants/${encodeURIComponent(grant.id)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        const msg = await readApiError(res, "Failed to revoke mailbox access.");
+        setDelegateGrantsError(msg);
+        emitNotice(msg, "error");
+        return;
+      }
+      setDelegateGrants((prev) => prev.filter((g) => g.id !== grant.id));
+      emitNotice("Revoked mailbox delegation.", "success");
+    } catch {
+      const msg = "Network error while revoking mailbox access.";
+      setDelegateGrantsError(msg);
+      emitNotice(msg, "error");
+    } finally {
+      setRevokingDelegateGrantId(null);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -5040,6 +5379,209 @@ export function SettingsConnectionsView({
               </div>
             </Card>
           </div>
+
+          {/* Mailbox Sharing & Delegates */}
+          <Card className="min-w-0 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Share2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">
+                    Mailbox Sharing &amp; Delegates
+                  </h3>
+                  {selectedDelegateMailbox ? (
+                    <Badge tone="neutral" className="max-w-full truncate font-mono">
+                      {selectedDelegateMailbox.address}
+                    </Badge>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Grant teammates, workspace groups, or agents scoped access to mailboxes you own
+                  without needing Admin Console access.
+                </p>
+              </div>
+              {selectedDelegateMailbox ? (
+                <Badge tone={delegateGrants.length > 0 ? "primary" : "neutral"}>
+                  {delegateGrants.length} {delegateGrants.length === 1 ? "grant" : "grants"}
+                </Badge>
+              ) : null}
+            </div>
+
+            {manageableMailboxesLoading && manageableMailboxes.length === 0 ? (
+              <p className="mt-4 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                Loading manageable mailboxes…
+              </p>
+            ) : manageableMailboxes.length === 0 ? (
+              <div className="mt-4">
+                <EmptyState
+                  icon={<Share2 className="size-5" aria-hidden="true" />}
+                  title="No manageable mailboxes"
+                  description="Only mailbox owners and mail admins can manage mailbox delegations."
+                />
+              </div>
+            ) : (
+              <div className="mt-4 space-y-4">
+                {manageableMailboxes.length > 1 ? (
+                  <Select
+                    label="Mailbox to manage"
+                    value={selectedDelegateMailboxId}
+                    onChange={(e) => setSelectedDelegateMailboxId(e.target.value)}
+                  >
+                    {manageableMailboxes.map((mb) => (
+                      <option key={mb.id} value={mb.id}>
+                        {mb.displayName} ({mb.address} · {mb.kind})
+                      </option>
+                    ))}
+                  </Select>
+                ) : null}
+
+                {delegateGrantsError ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+                  >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">{delegateGrantsError}</span>
+                  </div>
+                ) : null}
+
+                <form
+                  onSubmit={handleCreateDelegateGrant}
+                  className="space-y-3 rounded-xl border border-border bg-muted/25 p-4"
+                >
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
+                    <div className="min-w-0 lg:col-span-3">
+                      <Select
+                        label="Grantee type"
+                        value={delegateGranteeType}
+                        onChange={(e) => {
+                          setDelegateGranteeType(e.target.value as "user" | "group" | "agent");
+                          setDelegateGranteeId("");
+                        }}
+                      >
+                        <option value="user">User</option>
+                        <option value="group">Group</option>
+                        <option value="agent">Agent</option>
+                      </Select>
+                    </div>
+                    <div className="min-w-0 sm:col-span-2 lg:col-span-5">
+                      <PrincipalAutocomplete
+                        label={
+                          delegateGranteeType === "user"
+                            ? "Workspace user"
+                            : delegateGranteeType === "group"
+                              ? "Workspace group"
+                              : "Workspace agent"
+                        }
+                        placeholder={
+                          delegateGranteeType === "user"
+                            ? "Search users by name or email…"
+                            : delegateGranteeType === "group"
+                              ? "Search groups by name…"
+                              : "Search agents by name or @handle…"
+                        }
+                        options={delegatePrincipalOptions}
+                        value={delegateGranteeId}
+                        onChange={setDelegateGranteeId}
+                        loading={delegatePrincipalsLoading}
+                        emptyMessage={
+                          delegateGranteeType === "user"
+                            ? "No matching workspace users."
+                            : delegateGranteeType === "group"
+                              ? "No matching workspace groups."
+                              : "No matching agents."
+                        }
+                        required
+                      />
+                    </div>
+                    <div className="min-w-0 lg:col-span-4">
+                      <Select
+                        label="Permission"
+                        value={delegatePermission}
+                        onChange={(e) =>
+                          setDelegatePermission(e.target.value as MailboxDelegationPermission)
+                        }
+                      >
+                        {MAILBOX_DELEGATION_PERMISSION_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="touch"
+                      disabled={delegateGrantSaving || !delegateGranteeId.trim()}
+                      className="w-full sm:w-auto"
+                    >
+                      <Plus className="size-4" aria-hidden="true" />
+                      <span>{delegateGrantSaving ? "Granting…" : "Grant Access"}</span>
+                    </Button>
+                  </div>
+                </form>
+
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Active Delegation Grants
+                  </h4>
+                  {delegateGrantsLoading ? (
+                    <p className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                      Loading delegation grants…
+                    </p>
+                  ) : delegateGrants.length === 0 ? (
+                    <p className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                      No active delegation grants on this mailbox.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {delegateGrants.map((grant) => {
+                        const formatted = formatDelegateGrantLabel(grant);
+                        const permLabel =
+                          MAILBOX_DELEGATION_PERMISSION_LABELS[grant.permission] ??
+                          grant.permission;
+                        return (
+                          <div
+                            key={grant.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5"
+                          >
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs">
+                              <Badge tone="neutral">{grant.granteeType}</Badge>
+                              <span
+                                className={cn(
+                                  "min-w-0 break-words text-foreground",
+                                  formatted.resolved ? "font-medium" : "font-mono",
+                                )}
+                              >
+                                {formatted.text}
+                              </span>
+                              <Badge tone="primary">{permLabel}</Badge>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="touch"
+                              disabled={revokingDelegateGrantId === grant.id}
+                              onClick={() => void handleRevokeDelegateGrant(grant)}
+                              className="shrink-0 text-destructive"
+                            >
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>
+                                {revokingDelegateGrantId === grant.id ? "Revoking…" : "Revoke"}
+                              </span>
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </Card>
 
           {/* Signature Editor */}
           <Card className="p-5">

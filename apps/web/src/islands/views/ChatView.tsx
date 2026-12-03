@@ -37,6 +37,7 @@ import {
 } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
 const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
@@ -268,6 +269,7 @@ export function ChatView({
   const [membersLoading, setMembersLoading] = useState(false);
   const [membersError, setMembersError] = useState<string | null>(null);
   const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserOption[]>([]);
+  const [directoryUsersLoading, setDirectoryUsersLoading] = useState(false);
   const [newMemberUserId, setNewMemberUserId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState<"member" | "moderator" | "owner">("member");
   const [addingMember, setAddingMember] = useState(false);
@@ -394,6 +396,7 @@ export function ChatView({
   }, []);
 
   const loadDirectoryUsers = useCallback(async () => {
+    setDirectoryUsersLoading(true);
     try {
       const res = await fetch("/api/v1/directory", {
         headers: { Accept: "application/json" },
@@ -405,8 +408,21 @@ export function ChatView({
       }
     } catch {
       // Directory lookup is best-effort
+    } finally {
+      setDirectoryUsersLoading(false);
     }
   }, []);
+
+  const availableMemberOptions = useMemo<PrincipalOption[]>(() => {
+    const memberIds = new Set(channelMembers.map((m) => m.userId));
+    return directoryUsers
+      .filter((u) => !memberIds.has(u.id))
+      .map((u) => ({
+        id: u.id,
+        label: u.displayName,
+        secondary: u.email,
+      }));
+  }, [directoryUsers, channelMembers]);
 
   useEffect(() => {
     if (!membersOpen || !activeChannelKey) return;
@@ -1355,7 +1371,7 @@ export function ChatView({
       {/* Channel & DM Sidebar */}
       <aside
         aria-label="Channels and direct messages"
-        className="flex shrink-0 min-w-0 flex-row items-center gap-1.5 border-b border-border bg-sidebar/60 p-2.5 lg:min-h-0 lg:flex-col lg:items-stretch lg:gap-0 lg:border-e lg:border-b-0 lg:p-3"
+        className="flex shrink-0 min-w-0 flex-row items-center gap-1.5 border-b border-border bg-sidebar/60 p-2.5 lg:min-h-0 lg:flex-col lg:items-stretch lg:gap-0 lg:overflow-y-auto lg:border-e lg:border-b-0 lg:p-3"
       >
         <div className="hidden items-center justify-between gap-2 px-1 pb-1.5 lg:flex">
           <p className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -1625,7 +1641,7 @@ export function ChatView({
             </div>
 
             {/* Messages */}
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
               {loadingChannelId === activeChannel.id && visibleMessages.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
                   <MessageSquare className="size-8 text-muted-foreground" aria-hidden="true" />
@@ -2206,33 +2222,15 @@ export function ChatView({
                     <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                       Add Human Member
                     </p>
-                    {directoryUsers.length > 0 && (
-                      <Select
-                        label="Workspace directory"
-                        value={
-                          directoryUsers.some((u) => u.id === newMemberUserId)
-                            ? newMemberUserId
-                            : ""
-                        }
-                        onChange={(e) => {
-                          if (e.target.value) setNewMemberUserId(e.target.value);
-                        }}
-                      >
-                        <option value="">Choose a user or enter ID below…</option>
-                        {directoryUsers
-                          .filter((u) => !channelMembers.some((m) => m.userId === u.id))
-                          .map((u) => (
-                            <option key={u.id} value={u.id}>
-                              {u.displayName} ({u.email})
-                            </option>
-                          ))}
-                      </Select>
-                    )}
-                    <Input
-                      label="User ID"
-                      placeholder="usr_..."
+                    <PrincipalAutocomplete
+                      label="Workspace user"
+                      placeholder="Search users by name or email…"
+                      options={availableMemberOptions}
                       value={newMemberUserId}
-                      onChange={(e) => setNewMemberUserId(e.target.value)}
+                      onChange={setNewMemberUserId}
+                      loading={directoryUsersLoading}
+                      emptyMessage="No available workspace users to add."
+                      required
                     />
                     <Select
                       label="Channel role"

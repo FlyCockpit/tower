@@ -2651,6 +2651,23 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 </div>
               ) : section === "mail" ? (
                 <div className="flex min-h-[540px] flex-1 flex-col md:h-[var(--app-page-height)]">
+                  {liveMailboxes.length > 1 && (
+                    <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 md:hidden">
+                      <Mail className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <select
+                        aria-label="Active mailbox (mobile)"
+                        value={resolvedMailboxId}
+                        onChange={(e) => handleSelectMailbox(e.target.value)}
+                        className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      >
+                        {liveMailboxes.map((mbx) => (
+                          <option key={mbx.id} value={mbx.id}>
+                            {mbx.primaryAddress} ({mbx.kind})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <MailView
                     folders={workspace.mail.folders}
                     messages={workspace.mail.messages}
@@ -2741,6 +2758,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       user={workspace.user}
                       primaryDomain={workspace.primaryDomain}
                       mailboxes={userMailboxes}
+                      activeMailboxId={resolvedMailboxId}
                       push={workspace.push}
                       imapGatewayHost={workspace.optionalGateways?.imapHost ?? null}
                       smtpGatewayHost={workspace.optionalGateways?.smtpHost ?? null}
@@ -2904,7 +2922,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             {/* Secondary Workspace Sections */}
             <nav
               aria-label="Additional workspace sections"
-              className="flex-1 space-y-1 overflow-y-auto px-3 py-2.5"
+              className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-2.5"
             >
               {(
                 [
@@ -3486,6 +3504,22 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   </a>
                 );
               })}
+              <a
+                href={buildWorkspacePath({ section: "admin", adminTab: "mailboxes" })}
+                onClick={(e) => {
+                  if (isModifiedLinkClick(e)) {
+                    setCmdOpen(false);
+                    return;
+                  }
+                  e.preventDefault();
+                  navigateWorkspace({ section: "admin", adminTab: "mailboxes" });
+                  setCmdOpen(false);
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
+              >
+                <Mail className="size-4 text-primary" aria-hidden="true" />
+                <span>Admin: Mailboxes &amp; Shared Inboxes</span>
+              </a>
               <button
                 type="button"
                 disabled={signingOut}

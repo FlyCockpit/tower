@@ -37,10 +37,12 @@ import {
   type SyntheticEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
 export interface ContactsViewProps {
   mailboxes?: Array<{ id: string; primaryAddress: string; displayName: string }>;
@@ -254,6 +256,28 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
   const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserItem[]>([]);
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directoryQuery, setDirectoryQuery] = useState("");
+
+  const directoryUserOptions = useMemo<PrincipalOption[]>(
+    () =>
+      directoryUsers.map((u) => ({
+        id: u.id,
+        label: u.displayName,
+        secondary: u.email,
+        keywords: u.role,
+      })),
+    [directoryUsers],
+  );
+
+  const workspaceGroupOptions = useMemo<PrincipalOption[]>(
+    () =>
+      workspaceGroups.map((group) => ({
+        id: group.id,
+        label: group.displayName,
+        secondary: `${group.memberCount} ${group.memberCount === 1 ? "member" : "members"}`,
+        keywords: group.description ?? undefined,
+      })),
+    [workspaceGroups],
+  );
 
   const showBanner = useCallback((tone: "success" | "error", message: string) => {
     setStatusBanner({ tone, message });
@@ -1856,51 +1880,26 @@ export function ContactsView({ mailboxes = [], onComposeTo }: ContactsViewProps)
               </div>
 
               {grantType === "user" ? (
-                <>
-                  {directoryUsers.length > 0 && (
-                    <Select
-                      label="Select workspace user"
-                      value={directoryUsers.some((u) => u.id === grantTarget) ? grantTarget : ""}
-                      onChange={(e) => {
-                        if (e.target.value) setGrantTarget(e.target.value);
-                      }}
-                    >
-                      <option value="">Choose a user or enter ID below…</option>
-                      {directoryUsers.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.displayName} ({u.email})
-                        </option>
-                      ))}
-                    </Select>
-                  )}
-
-                  <Input
-                    label="User ID"
-                    placeholder="usr_..."
-                    value={grantTarget}
-                    onChange={(e) => setGrantTarget(e.target.value)}
-                  />
-                </>
-              ) : workspaceGroups.length > 0 ? (
-                <Select
-                  label="Select workspace group"
+                <PrincipalAutocomplete
+                  label="Workspace user"
+                  placeholder="Search users by name or email…"
+                  options={directoryUserOptions}
                   value={grantTarget}
-                  onChange={(e) => setGrantTarget(e.target.value)}
-                >
-                  <option value="">Choose a group or team…</option>
-                  {workspaceGroups.map((group) => (
-                    <option key={group.id} value={group.id}>
-                      {group.displayName} ({group.memberCount}{" "}
-                      {group.memberCount === 1 ? "member" : "members"})
-                    </option>
-                  ))}
-                </Select>
+                  onChange={setGrantTarget}
+                  loading={directoryLoading}
+                  emptyMessage="No matching workspace users."
+                  required
+                />
               ) : (
-                <Input
-                  label="Group ID"
-                  placeholder={workspaceGroupsLoading ? "Loading groups…" : "grp_..."}
+                <PrincipalAutocomplete
+                  label="Workspace group"
+                  placeholder="Search groups by name…"
+                  options={workspaceGroupOptions}
                   value={grantTarget}
-                  onChange={(e) => setGrantTarget(e.target.value)}
+                  onChange={setGrantTarget}
+                  loading={workspaceGroupsLoading}
+                  emptyMessage="No matching workspace groups."
+                  required
                 />
               )}
 

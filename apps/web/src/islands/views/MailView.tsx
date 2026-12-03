@@ -475,14 +475,18 @@ function buildSandboxedEmailSrcDoc(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <base target="_blank">
 <style>
   :root { color-scheme: ${options.dark ? "dark" : "light"}; }
   * { box-sizing: border-box; }
-  html, body {
+  html {
     margin: 0;
     padding: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  html, body {
     background: ${bg};
     color: ${fg};
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -491,7 +495,7 @@ function buildSandboxedEmailSrcDoc(
     word-wrap: break-word;
     overflow-wrap: anywhere;
   }
-  body { padding: 14px 16px; }
+  body { margin: 0; padding: 14px 16px; overflow-y: hidden; }
   a { color: ${link}; text-decoration: underline; }
   img { max-width: 100%; height: auto; border-radius: 6px; }
   table { max-width: 100%; border-collapse: collapse; }
@@ -725,10 +729,128 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function estimateIframeHeight(html: string, expanded: boolean): number {
-  if (expanded) return 680;
-  const approxLines = Math.max(8, Math.ceil(html.length / 95));
-  return Math.min(540, Math.max(260, approxLines * 18));
+function estimateIframeHeight(html: string): number {
+  const approxLines = Math.max(4, Math.ceil(html.length / 110));
+  return Math.min(480, Math.max(120, approxLines * 18));
+}
+
+function SandboxedEmailFrame({
+  title,
+  srcDoc,
+  initialHeight,
+}: {
+  title: string;
+  srcDoc: string;
+  initialHeight: number;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(initialHeight);
+
+  useEffect(() => {
+    setHeight(initialHeight);
+  }, [initialHeight]);
+
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+
+    let resizeObserver: ResizeObserver | null = null;
+    let detachDocListeners: (() => void) | null = null;
+
+    const syncHeight = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc?.body || !doc.documentElement) return;
+        const measured = Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight);
+        if (measured > 0) {
+          setHeight(Math.min(12_000, Math.max(72, Math.ceil(measured) + 4)));
+        }
+      } catch {
+        // Fallback to estimated height if contentDocument is inaccessible
+      }
+    };
+
+    const attachToDocument = () => {
+      detachDocListeners?.();
+      detachDocListeners = null;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc?.body || !doc.documentElement) return;
+        syncHeight();
+
+        if (typeof ResizeObserver !== "undefined") {
+          resizeObserver = new ResizeObserver(() => syncHeight());
+          resizeObserver.observe(doc.body);
+          resizeObserver.observe(doc.documentElement);
+        }
+
+        const onToggle = () => syncHeight();
+        const onImgLoad = () => syncHeight();
+        const onWheel = (event: WheelEvent) => {
+          // Keep pinch-to-zoom and horizontal table scrolling native
+          if (event.ctrlKey) return;
+          if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+          // If content exceeds the 12,000px safety cap, let the iframe scroll itself
+          if (doc.documentElement.scrollHeight - iframe.clientHeight > 12) return;
+
+          const preferred = iframe.closest<HTMLElement>('[data-mail-reader-scroll=""]');
+          const mainScroller = document.getElementById("main-content");
+          const scroller =
+            preferred && preferred.scrollHeight > preferred.clientHeight + 2
+              ? preferred
+              : mainScroller && mainScroller.scrollHeight > mainScroller.clientHeight + 2
+                ? mainScroller
+                : (preferred ?? mainScroller);
+          if (!scroller) return;
+
+          let deltaY = event.deltaY;
+          if (event.deltaMode === 1) deltaY *= 16;
+          else if (event.deltaMode === 2) deltaY *= scroller.clientHeight;
+          if (deltaY === 0) return;
+
+          event.preventDefault();
+          scroller.scrollBy({ top: deltaY, behavior: "instant" as ScrollBehavior });
+        };
+
+        doc.addEventListener("toggle", onToggle, true);
+        doc.addEventListener("load", onImgLoad, true);
+        doc.addEventListener("wheel", onWheel, { passive: false });
+
+        detachDocListeners = () => {
+          doc.removeEventListener("toggle", onToggle, true);
+          doc.removeEventListener("load", onImgLoad, true);
+          doc.removeEventListener("wheel", onWheel);
+        };
+      } catch {
+        // Ignore if document is inaccessible
+      }
+    };
+
+    iframe.addEventListener("load", attachToDocument);
+    if (iframe.contentDocument?.readyState === "complete") {
+      attachToDocument();
+    }
+
+    return () => {
+      iframe.removeEventListener("load", attachToDocument);
+      detachDocListeners?.();
+      resizeObserver?.disconnect();
+    };
+  }, [srcDoc]);
+
+  return (
+    <iframe
+      ref={iframeRef}
+      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      title={title}
+      srcDoc={srcDoc}
+      style={{ height: `${height}px` }}
+      className="block w-full border-0 bg-background"
+    />
+  );
 }
 
 export function MailView({
@@ -778,7 +900,6 @@ export function MailView({
   );
   const [viewModeByMsg, setViewModeByMsg] = useState<Record<string, "html" | "text">>({});
   const [expandedPlainQuotes, setExpandedPlainQuotes] = useState<Record<string, boolean>>({});
-  const [expandedReaderIframe, setExpandedReaderIframe] = useState<Record<string, boolean>>({});
 
   const [conversationMode, setConversationMode] = useState(conversationViewEnabled ?? false);
   const [threadMessages, setThreadMessages] = useState<MailMessageView[] | null>(null);
@@ -2236,7 +2357,6 @@ export function MailView({
     const allowRemote = Boolean(showRemoteImagesFor[msg.id]);
     const hasBlockedRemoteImages =
       msg.hasRemoteImages || extractRemoteImageUrls(msg.htmlBody).length > 0;
-    const isExpandedIframe = Boolean(expandedReaderIframe[msg.id]);
     const plainBody = msg.textBody || msg.snippet || "";
     const { mainText, quotedText } = splitPlainTextQuotes(plainBody);
     const showPlainQuote = Boolean(expandedPlainQuotes[msg.id]);
@@ -2273,17 +2393,6 @@ export function MailView({
                 <span>Plain Text</span>
               </button>
             </div>
-            {activeView === "html" && (
-              <button
-                type="button"
-                onClick={() =>
-                  setExpandedReaderIframe((prev) => ({ ...prev, [msg.id]: !isExpandedIframe }))
-                }
-                className="cursor-pointer text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
-              >
-                {isExpandedIframe ? "Compact frame" : "Expand frame"}
-              </button>
-            )}
           </div>
         )}
 
@@ -2337,8 +2446,7 @@ export function MailView({
         ) : hasHtml && activeView === "html" && msg.htmlBody ? (
           <div className="relative overflow-hidden rounded-lg border border-border bg-card">
             <div className="sr-only">{plainBody}</div>
-            <iframe
-              sandbox="allow-popups allow-popups-to-escape-sandbox"
+            <SandboxedEmailFrame
               title={`HTML email content: ${msg.subject}`}
               srcDoc={buildSandboxedEmailSrcDoc(msg.htmlBody, {
                 dark: isDarkTheme,
@@ -2346,8 +2454,7 @@ export function MailView({
                 dataUriByRemoteUrl: proxiedDataUrisByMsg[msg.id] ?? {},
                 cidDataUriById: cidDataUrisByMsg[msg.id] ?? {},
               })}
-              style={{ height: `${estimateIframeHeight(msg.htmlBody, isExpandedIframe)}px` }}
-              className="block w-full border-0 bg-background"
+              initialHeight={estimateIframeHeight(msg.htmlBody)}
             />
           </div>
         ) : (
@@ -2913,7 +3020,7 @@ export function MailView({
             )}
           </div>
 
-          <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto overscroll-contain">
+          <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
             {isDraftsView ? (
               draftsLoading ? (
                 <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-xs text-muted-foreground">
@@ -3485,7 +3592,7 @@ export function MailView({
                 </div>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
+              <div data-mail-reader-scroll="" className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <h2 className="min-w-0 flex-1 break-words text-lg font-semibold tracking-tight text-foreground">
                     {activeMessage.subject}

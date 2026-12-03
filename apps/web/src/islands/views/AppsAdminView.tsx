@@ -65,11 +65,19 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { type ChangeEvent, type SyntheticEvent, useCallback, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type SyntheticEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
-export type AdminTab = "overview" | "users" | "domains" | "security" | "compliance";
+export type AdminTab = "overview" | "users" | "mailboxes" | "domains" | "security" | "compliance";
 
 const ADMIN_TAB_LINK_BASE_CLASS =
   "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
@@ -338,6 +346,14 @@ interface MailboxGrantItem {
   permission: string;
   grantedByUserId: string;
   createdAt: string;
+}
+
+interface AdminAgentItem {
+  id: string;
+  displayName: string;
+  handle: string;
+  paused?: boolean;
+  status?: string;
 }
 
 interface ManagedDomainItem {
@@ -2934,7 +2950,7 @@ function OverviewAdminTab({
   );
 }
 
-// ==================== TAB 2: USERS & MAILBOXES ====================
+// ==================== TAB 2: USERS & GROUPS ====================
 
 function UsersMailboxesAdminTab({
   currentUserId,
@@ -2954,8 +2970,6 @@ function UsersMailboxesAdminTab({
   const [loading, setLoading] = useState(true);
   const [users, setUsers] = useState<AdminUserItem[]>([]);
   const [invites, setInvites] = useState<AdminInviteItem[]>([]);
-  const [mailboxes, setMailboxes] = useState<AdminMailboxItem[]>([]);
-  const [domains, setDomains] = useState<ManagedDomainItem[]>([]);
   const [distributionLists, setDistributionLists] = useState<DistributionListItem[]>([]);
   const [chatChannels, setChatChannels] = useState<LinkableChatChannelItem[]>([]);
 
@@ -2983,46 +2997,17 @@ function UsersMailboxesAdminTab({
     token: string;
   } | null>(null);
 
-  // Mailbox form
-  const [mbxDomainId, setMbxDomainId] = useState("");
-  const [mbxLocalPart, setMbxLocalPart] = useState("");
-  const [mbxDisplayName, setMbxDisplayName] = useState("");
-  const [mbxKind, setMbxKind] = useState<"personal" | "shared">("shared");
-  const [mbxOwnerUserId, setMbxOwnerUserId] = useState("");
-  const [mbxMirror, setMbxMirror] = useState(false);
-
-  // Selected mailbox aliases & grants
-  const [selectedMailboxId, setSelectedMailboxId] = useState<string | null>(null);
-  const [aliases, setAliases] = useState<MailboxAliasItem[]>([]);
-  const [grants, setGrants] = useState<MailboxGrantItem[]>([]);
-  const [aliasDomainId, setAliasDomainId] = useState("");
-  const [aliasLocalPart, setAliasLocalPart] = useState("");
-  const [grantGranteeType, setGrantGranteeType] = useState<"user" | "group" | "agent">("user");
-  const [grantGranteeId, setGrantGranteeId] = useState("");
-  const [grantPermission, setGrantPermission] = useState<string>("read");
-
   // User effective capabilities inspector
   const [capabilitiesUser, setCapabilitiesUser] = useState<AdminUserItem | null>(null);
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
   const [capabilitiesData, setCapabilitiesData] = useState<EffectiveCapabilitiesItem | null>(null);
   const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
 
-  // Mailbox quota override & delete error state
-  const [editingQuotaMailboxId, setEditingQuotaMailboxId] = useState<string | null>(null);
-  const [quotaOverrideMb, setQuotaOverrideMb] = useState("5120");
-  const [mailboxDeleteError, setMailboxDeleteError] = useState<{
-    mailboxAddress: string;
-    message: string;
-    holdIds?: string[];
-  } | null>(null);
-
   const loadTabData = useCallback(async () => {
     setLoading(true);
-    const [usersRes, invitesRes, mailboxesRes, domainsRes, dlRes, channelsRes] = await Promise.all([
+    const [usersRes, invitesRes, dlRes, channelsRes] = await Promise.all([
       apiJson<{ users?: AdminUserItem[] }>("/api/v1/admin/users"),
       apiJson<{ invites?: AdminInviteItem[] }>("/api/v1/admin/invites"),
-      apiJson<{ mailboxes?: AdminMailboxItem[] }>("/api/v1/mail/mailboxes"),
-      apiJson<{ domains?: ManagedDomainItem[] }>("/api/v1/mail/domains"),
       apiJson<{ distributionLists?: DistributionListItem[] }>("/api/v1/mail/distribution-lists"),
       towerRpc.chat.channels.list().catch(() => null),
       onRefreshGroups(),
@@ -3033,16 +3018,6 @@ function UsersMailboxesAdminTab({
     }
     if (invitesRes.ok && Array.isArray(invitesRes.data?.invites))
       setInvites(invitesRes.data.invites);
-    if (mailboxesRes.ok && Array.isArray(mailboxesRes.data?.mailboxes))
-      setMailboxes(mailboxesRes.data.mailboxes);
-    if (domainsRes.ok && Array.isArray(domainsRes.data?.domains)) {
-      const list = domainsRes.data.domains;
-      setDomains(list);
-      if (list[0]) {
-        setMbxDomainId((prev) => prev || list[0].id);
-        setAliasDomainId((prev) => prev || list[0].id);
-      }
-    }
     if (dlRes.ok && Array.isArray(dlRes.data?.distributionLists)) {
       setDistributionLists(dlRes.data.distributionLists);
     }
@@ -3055,28 +3030,6 @@ function UsersMailboxesAdminTab({
   useEffect(() => {
     void loadTabData();
   }, [loadTabData]);
-
-  const loadMailboxDetails = useCallback(async (mailboxId: string) => {
-    const [aliasRes, grantRes] = await Promise.all([
-      apiJson<{ aliases?: MailboxAliasItem[] }>(
-        `/api/v1/mail/mailboxes/${encodeURIComponent(mailboxId)}/aliases`,
-      ),
-      apiJson<{ grants?: MailboxGrantItem[] }>(
-        `/api/v1/mail/mailboxes/${encodeURIComponent(mailboxId)}/grants`,
-      ),
-    ]);
-    if (aliasRes.ok && Array.isArray(aliasRes.data?.aliases)) setAliases(aliasRes.data.aliases);
-    if (grantRes.ok && Array.isArray(grantRes.data?.grants)) setGrants(grantRes.data.grants);
-  }, []);
-
-  useEffect(() => {
-    if (selectedMailboxId) {
-      void loadMailboxDetails(selectedMailboxId);
-    } else {
-      setAliases([]);
-      setGrants([]);
-    }
-  }, [selectedMailboxId, loadMailboxDetails]);
 
   async function handleUpdateUser(
     user: AdminUserItem,
@@ -3164,180 +3117,6 @@ function UsersMailboxesAdminTab({
       onNotify(`Revoked invite for ${invite.email}.`, "success");
     } else {
       onNotify(res.error ?? "Could not revoke invite.", "error");
-    }
-  }
-
-  async function handleCreateMailbox(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!mbxDomainId || !mbxLocalPart.trim() || !mbxDisplayName.trim()) return;
-    const res = await apiJson<{ mailbox?: AdminMailboxItem }>("/api/v1/mail/mailboxes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        domainId: mbxDomainId,
-        localPart: mbxLocalPart.trim().toLowerCase(),
-        displayName: mbxDisplayName.trim(),
-        kind: mbxKind,
-        ...(mbxOwnerUserId ? { ownerUserId: mbxOwnerUserId } : {}),
-        mirrorAllActiveDomains: mbxMirror,
-      }),
-    });
-    if (res.ok && res.data?.mailbox) {
-      const created = res.data.mailbox;
-      setMailboxes((prev) => [created, ...prev]);
-      setMbxLocalPart("");
-      setMbxDisplayName("");
-      setSelectedMailboxId(created.id);
-      onNotify(`Created mailbox ${created.primaryAddress}.`, "success");
-    } else {
-      onNotify(res.error ?? "Failed to create mailbox.", "error");
-    }
-  }
-
-  async function handlePatchMailbox(
-    mbx: AdminMailboxItem,
-    patch: {
-      disabled?: boolean;
-      kind?: "personal" | "shared";
-      mirrorAllActiveDomains?: boolean;
-      storageQuotaBytes?: number;
-    },
-  ) {
-    const res = await apiJson<{ mailbox?: AdminMailboxItem }>(
-      `/api/v1/mail/mailboxes/${encodeURIComponent(mbx.id)}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      },
-    );
-    if (res.ok && res.data?.mailbox) {
-      const updated = res.data.mailbox;
-      setMailboxes((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-      if (patch.storageQuotaBytes !== undefined) {
-        setEditingQuotaMailboxId(null);
-      }
-      onNotify(`Updated mailbox ${updated.primaryAddress}.`, "success");
-    } else {
-      onNotify(res.error ?? "Failed to update mailbox.", "error");
-    }
-  }
-
-  async function handleSaveMailboxQuota(mbx: AdminMailboxItem) {
-    const mb = Number.parseInt(quotaOverrideMb, 10);
-    if (!Number.isFinite(mb) || mb < 10) {
-      onNotify("Storage quota must be at least 10 MiB.", "warning");
-      return;
-    }
-    await handlePatchMailbox(mbx, { storageQuotaBytes: mb * 1024 * 1024 });
-  }
-
-  async function handleDeleteMailbox(mbx: AdminMailboxItem) {
-    setMailboxDeleteError(null);
-    const res = await apiJson<{
-      ok?: boolean;
-      retentionDays?: number;
-      code?: string;
-      holdIds?: string[];
-    }>(`/api/v1/mail/mailboxes/${encodeURIComponent(mbx.id)}`, {
-      method: "DELETE",
-    });
-    if (res.ok) {
-      setMailboxes((prev) => prev.filter((m) => m.id !== mbx.id));
-      if (selectedMailboxId === mbx.id) setSelectedMailboxId(null);
-      onNotify(
-        `Soft-deleted mailbox ${mbx.primaryAddress} (${res.data?.retentionDays ?? 30}-day retention).`,
-        "success",
-      );
-    } else if (res.status === 422) {
-      const holdIds = Array.isArray(res.data?.holdIds) ? res.data.holdIds : undefined;
-      const msg =
-        res.error ??
-        "Cannot delete mailbox because one or more active legal holds protect its messages.";
-      setMailboxDeleteError({
-        mailboxAddress: mbx.primaryAddress,
-        message: msg,
-        holdIds,
-      });
-      onNotify(`Legal hold blocked deletion of ${mbx.primaryAddress}: ${msg}`, "error");
-    } else {
-      onNotify(res.error ?? `Failed to delete mailbox ${mbx.primaryAddress}.`, "error");
-    }
-  }
-
-  async function handleAddAlias(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!selectedMailboxId || !aliasDomainId || !aliasLocalPart.trim()) return;
-    const res = await apiJson<{ alias?: MailboxAliasItem }>(
-      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/aliases`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          domainId: aliasDomainId,
-          localPart: aliasLocalPart.trim().toLowerCase(),
-        }),
-      },
-    );
-    if (res.ok && res.data?.alias) {
-      const created = res.data.alias;
-      setAliases((prev) => [created, ...prev]);
-      setAliasLocalPart("");
-      onNotify(`Added alias ${created.address}.`, "success");
-    } else {
-      onNotify(res.error ?? "Failed to add alias.", "error");
-    }
-  }
-
-  async function handleDeleteAlias(alias: MailboxAliasItem) {
-    if (!selectedMailboxId) return;
-    const res = await apiJson<{ ok?: boolean }>(
-      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/aliases/${encodeURIComponent(alias.id)}`,
-      { method: "DELETE" },
-    );
-    if (res.ok) {
-      setAliases((prev) => prev.filter((a) => a.id !== alias.id));
-      onNotify(`Removed alias ${alias.address}.`, "success");
-    } else {
-      onNotify(res.error ?? "Failed to remove alias.", "error");
-    }
-  }
-
-  async function handleAddGrant(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!selectedMailboxId || !grantGranteeId.trim()) return;
-    const res = await apiJson<{ grants?: MailboxGrantItem[]; grant?: MailboxGrantItem }>(
-      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/grants`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          granteeType: grantGranteeType,
-          granteeId: grantGranteeId.trim(),
-          permission: grantPermission,
-        }),
-      },
-    );
-    if (res.ok) {
-      await loadMailboxDetails(selectedMailboxId);
-      setGrantGranteeId("");
-      onNotify(`Granted ${grantPermission} delegation.`, "success");
-    } else {
-      onNotify(res.error ?? "Failed to add delegation grant.", "error");
-    }
-  }
-
-  async function handleDeleteGrant(grant: MailboxGrantItem) {
-    if (!selectedMailboxId) return;
-    const res = await apiJson<{ ok?: boolean }>(
-      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/grants/${encodeURIComponent(grant.id)}`,
-      { method: "DELETE" },
-    );
-    if (res.ok) {
-      setGrants((prev) => prev.filter((g) => g.id !== grant.id));
-      onNotify("Revoked mailbox delegation.", "success");
-    } else {
-      onNotify(res.error ?? "Failed to revoke delegation.", "error");
     }
   }
 
@@ -3440,24 +3219,6 @@ function UsersMailboxesAdminTab({
     }
   }
 
-  const selectedMailbox = mailboxes.find((m) => m.id === selectedMailboxId) ?? null;
-
-  // Determine primary mailboxes (earliest personal mailbox per user or matching owner email)
-  const userEmailById = new Map(users.map((u) => [u.id, u.email.trim().toLowerCase()]));
-  const earliestPersonalByOwner = new Map<string, string>();
-  for (const mbx of [...mailboxes].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
-    if (mbx.kind === "personal" && !earliestPersonalByOwner.has(mbx.ownerUserId)) {
-      earliestPersonalByOwner.set(mbx.ownerUserId, mbx.id);
-    }
-  }
-  function isPrimaryMailbox(mbx: AdminMailboxItem): boolean {
-    if (mbx.kind === "personal" && earliestPersonalByOwner.get(mbx.ownerUserId) === mbx.id) {
-      return true;
-    }
-    const ownerEmail = userEmailById.get(mbx.ownerUserId);
-    return Boolean(ownerEmail && mbx.primaryAddress.trim().toLowerCase() === ownerEmail);
-  }
-
   const distributionListById = new Map(distributionLists.map((dl) => [dl.id, dl]));
   const chatChannelById = new Map(chatChannels.map((ch) => [ch.id, ch]));
   const userById = new Map(users.map((u) => [u.id, u]));
@@ -3481,7 +3242,6 @@ function UsersMailboxesAdminTab({
           <Badge tone="neutral">{users.length} users</Badge>
           <Badge tone="neutral">{workspaceGroups.length} groups</Badge>
           <Badge tone="neutral">{invites.length} invites</Badge>
-          <Badge tone="neutral">{mailboxes.length} mailboxes</Badge>
         </div>
         <Button
           variant="outline"
@@ -3490,7 +3250,7 @@ function UsersMailboxesAdminTab({
           onClick={() => void loadTabData()}
         >
           <RefreshCw className="size-4" aria-hidden="true" />
-          <span>Refresh Users & Mailboxes</span>
+          <span>Refresh Users & Groups</span>
         </Button>
       </div>
 
@@ -3845,412 +3605,6 @@ function UsersMailboxesAdminTab({
         )}
       </Card>
 
-      {/* Shared Mailboxes, Aliases & Delegations */}
-      <Card className="space-y-4 p-4">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <MailCheck className="size-4 text-primary" aria-hidden="true" />
-            Shared Mailboxes, Aliases & Delegations
-          </h3>
-          <p className="text-xs text-muted-foreground">
-            Create personal or shared team mailboxes, toggle domain mirroring, and manage
-            per-mailbox aliases and delegation grants.
-          </p>
-        </div>
-
-        <form onSubmit={handleCreateMailbox} className="grid grid-cols-1 gap-3 md:grid-cols-6">
-          <Input
-            label="Local part"
-            required
-            placeholder="support"
-            value={mbxLocalPart}
-            onChange={(e) => setMbxLocalPart(e.target.value)}
-          />
-          <Select
-            label="Domain"
-            value={mbxDomainId}
-            onChange={(e) => setMbxDomainId(e.target.value)}
-          >
-            {domains.length === 0 ? <option value="">No domains</option> : null}
-            {domains.map((d) => (
-              <option key={d.id} value={d.id}>
-                @{d.hostname}
-              </option>
-            ))}
-          </Select>
-          <Input
-            label="Display name"
-            required
-            placeholder="Support Desk"
-            value={mbxDisplayName}
-            onChange={(e) => setMbxDisplayName(e.target.value)}
-          />
-          <Select
-            label="Kind"
-            value={mbxKind}
-            onChange={(e) => setMbxKind(e.target.value as "personal" | "shared")}
-          >
-            <option value="shared">shared</option>
-            <option value="personal">personal</option>
-          </Select>
-          <Select
-            label="Owner user"
-            value={mbxOwnerUserId}
-            onChange={(e) => setMbxOwnerUserId(e.target.value)}
-          >
-            <option value="">Current admin</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.email}
-              </option>
-            ))}
-          </Select>
-          <div className="flex items-end">
-            <Button
-              type="submit"
-              variant="primary"
-              size="touch"
-              className="w-full"
-              disabled={!mbxDomainId}
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Create Mailbox</span>
-            </Button>
-          </div>
-        </form>
-
-        <Switch
-          checked={mbxMirror}
-          onCheckedChange={setMbxMirror}
-          label="Mirror across all active domains"
-          description="Automatically create matching local-part aliases on all active workspace domains."
-        />
-
-        {mailboxDeleteError ? (
-          <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
-            <div className="min-w-0 space-y-1">
-              <p className="font-semibold text-destructive">
-                Legal Hold Blocked Mailbox Deletion ({mailboxDeleteError.mailboxAddress})
-              </p>
-              <p className="text-foreground">{mailboxDeleteError.message}</p>
-              {mailboxDeleteError.holdIds && mailboxDeleteError.holdIds.length > 0 ? (
-                <p className="font-mono text-[11px] text-muted-foreground">
-                  Active Hold IDs: {mailboxDeleteError.holdIds.join(", ")}
-                </p>
-              ) : null}
-            </div>
-            <Button variant="ghost" size="touch" onClick={() => setMailboxDeleteError(null)}>
-              Dismiss
-            </Button>
-          </div>
-        ) : null}
-
-        {mailboxes.length === 0 ? (
-          <EmptyState
-            icon={<MailCheck className="size-5" aria-hidden="true" />}
-            title="No mailboxes configured"
-          />
-        ) : (
-          <div className="space-y-2.5">
-            {mailboxes.map((mbx) => {
-              const isSelected = selectedMailboxId === mbx.id;
-              const isPrimary = isPrimaryMailbox(mbx);
-              const isEditingQuota = editingQuotaMailboxId === mbx.id;
-              return (
-                <div
-                  key={mbx.id}
-                  className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-foreground">
-                          {mbx.primaryAddress}
-                        </span>
-                        <Badge tone={mbx.kind === "shared" ? "info" : "neutral"}>{mbx.kind}</Badge>
-                        {isPrimary ? <Badge tone="warning">primary</Badge> : null}
-                        <Badge tone={mbx.disabled ? "destructive" : "success"}>
-                          {mbx.disabled ? "disabled" : "active"}
-                        </Badge>
-                        {mbx.mirrorAllDomains ? <Badge tone="primary">mirrored</Badge> : null}
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">
-                        {mbx.displayName} · Storage {formatBytes(mbx.storageUsedBytes)} /{" "}
-                        {formatBytes(mbx.storageQuotaBytes)}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        variant={isSelected ? "primary" : "outline"}
-                        size="touch"
-                        onClick={() => setSelectedMailboxId(isSelected ? null : mbx.id)}
-                      >
-                        <span>{isSelected ? "Hide Aliases & Grants" : "Aliases & Grants"}</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => {
-                          if (isEditingQuota) {
-                            setEditingQuotaMailboxId(null);
-                          } else {
-                            setEditingQuotaMailboxId(mbx.id);
-                            setQuotaOverrideMb(
-                              String(
-                                Math.max(10, Math.round(mbx.storageQuotaBytes / (1024 * 1024))),
-                              ),
-                            );
-                          }
-                        }}
-                      >
-                        <Pencil className="size-3.5" aria-hidden="true" />
-                        <span>Quota</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() =>
-                          void handlePatchMailbox(mbx, {
-                            kind: mbx.kind === "shared" ? "personal" : "shared",
-                          })
-                        }
-                      >
-                        <span>Make {mbx.kind === "shared" ? "Personal" : "Shared"}</span>
-                      </Button>
-                      <Button
-                        variant={mbx.disabled ? "outline" : "destructive"}
-                        size="touch"
-                        onClick={() => void handlePatchMailbox(mbx, { disabled: !mbx.disabled })}
-                      >
-                        <Power className="size-3.5" aria-hidden="true" />
-                        <span>{mbx.disabled ? "Enable" : "Disable"}</span>
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        size="touch"
-                        disabled={isPrimary}
-                        title={
-                          isPrimary
-                            ? "Primary mailboxes cannot be soft-deleted"
-                            : "Soft-delete mailbox (30-day retention; blocked by active legal holds)"
-                        }
-                        aria-label={`Delete mailbox ${mbx.primaryAddress}`}
-                        onClick={() => void handleDeleteMailbox(mbx)}
-                      >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                        <span>Delete</span>
-                      </Button>
-                    </div>
-                  </div>
-                  {isEditingQuota ? (
-                    <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background p-2.5">
-                      <Input
-                        label="Quota override (MiB)"
-                        type="number"
-                        min={10}
-                        max={1048576}
-                        value={quotaOverrideMb}
-                        onChange={(e) => setQuotaOverrideMb(e.target.value)}
-                        containerClassName="w-44"
-                      />
-                      <Button
-                        variant="primary"
-                        size="touch"
-                        onClick={() => void handleSaveMailboxQuota(mbx)}
-                      >
-                        <Check className="size-3.5" aria-hidden="true" />
-                        <span>Save Quota</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => setEditingQuotaMailboxId(null)}
-                      >
-                        Cancel
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {selectedMailbox ? (
-          <div className="grid grid-cols-1 gap-4 rounded-xl border border-primary/25 bg-background p-4 lg:grid-cols-2">
-            {/* Aliases */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-semibold text-foreground">
-                Aliases for <span className="font-mono">{selectedMailbox.primaryAddress}</span>
-              </h4>
-              <form onSubmit={handleAddAlias} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <Input
-                  aria-label="Alias local part"
-                  placeholder="billing"
-                  required
-                  value={aliasLocalPart}
-                  onChange={(e) => setAliasLocalPart(e.target.value)}
-                />
-                <Select
-                  aria-label="Alias domain"
-                  value={aliasDomainId}
-                  onChange={(e) => setAliasDomainId(e.target.value)}
-                >
-                  {domains.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      @{d.hostname}
-                    </option>
-                  ))}
-                </Select>
-                <Button type="submit" variant="primary" size="touch" disabled={!aliasDomainId}>
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Add Alias</span>
-                </Button>
-              </form>
-              {aliases.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No aliases attached yet.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {aliases.map((a) => (
-                    <div
-                      key={a.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-foreground">{a.address}</span>
-                        {a.mirrored ? <Badge tone="neutral">mirror</Badge> : null}
-                      </div>
-                      <Button
-                        variant="destructive"
-                        size="touch"
-                        onClick={() => void handleDeleteAlias(a)}
-                      >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                        <span>Remove</span>
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Delegations */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-semibold text-foreground">
-                Delegation Grants for{" "}
-                <span className="font-mono">{selectedMailbox.primaryAddress}</span>
-              </h4>
-              <form onSubmit={handleAddGrant} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-                <Select
-                  aria-label="Grantee type"
-                  value={grantGranteeType}
-                  onChange={(e) => {
-                    setGrantGranteeType(e.target.value as "user" | "group" | "agent");
-                    setGrantGranteeId("");
-                  }}
-                >
-                  <option value="user">user</option>
-                  <option value="group">group</option>
-                  <option value="agent">agent</option>
-                </Select>
-                {grantGranteeType === "group" && workspaceGroups.length > 0 ? (
-                  <Select
-                    aria-label="Workspace group"
-                    required
-                    value={grantGranteeId}
-                    onChange={(e) => setGrantGranteeId(e.target.value)}
-                  >
-                    <option value="">Select group…</option>
-                    {workspaceGroups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.displayName} ({g.memberCount}{" "}
-                        {g.memberCount === 1 ? "member" : "members"})
-                      </option>
-                    ))}
-                  </Select>
-                ) : (
-                  <Input
-                    aria-label="Grantee ID"
-                    placeholder={
-                      grantGranteeType === "group"
-                        ? "grp_..."
-                        : grantGranteeType === "agent"
-                          ? "agt_..."
-                          : (users[0]?.id ?? "usr_...")
-                    }
-                    required
-                    value={grantGranteeId}
-                    onChange={(e) => setGrantGranteeId(e.target.value)}
-                  />
-                )}
-                <Select
-                  aria-label="Delegation permission"
-                  value={grantPermission}
-                  onChange={(e) => setGrantPermission(e.target.value)}
-                >
-                  {MAILBOX_PERMISSIONS.map((perm) => (
-                    <option key={perm} value={perm}>
-                      {perm}
-                    </option>
-                  ))}
-                </Select>
-                <Button type="submit" variant="primary" size="touch">
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Grant</span>
-                </Button>
-              </form>
-              {grants.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No active delegation grants.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {grants.map((g) => {
-                    const matchedGroup =
-                      g.granteeType === "group"
-                        ? workspaceGroups.find((grp) => grp.id === g.granteeId)
-                        : undefined;
-                    const matchedUser =
-                      g.granteeType === "user" ? userById.get(g.granteeId) : undefined;
-                    const granteeLabel = matchedGroup
-                      ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
-                      : matchedUser
-                        ? `${matchedUser.displayName} (${matchedUser.email})`
-                        : g.granteeId;
-                    return (
-                      <div
-                        key={g.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">{g.granteeType}</Badge>
-                          <span
-                            className={
-                              matchedGroup || matchedUser
-                                ? "font-medium text-foreground"
-                                : "font-mono text-foreground"
-                            }
-                          >
-                            {granteeLabel}
-                          </span>
-                          <Badge tone="primary">{g.permission}</Badge>
-                        </div>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDeleteGrant(g)}
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                          <span>Revoke</span>
-                        </Button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </Card>
-
       {/* Create / Edit Group Modal */}
       <Modal
         open={groupModalOpen}
@@ -4557,7 +3911,833 @@ function UsersMailboxesAdminTab({
   );
 }
 
-// ==================== TAB 3: DOMAINS & DELIVERABILITY ====================
+// ==================== TAB 3: MAILBOXES ====================
+
+function AdminMailboxesTab({
+  workspaceGroups,
+  onWorkspaceGroupsChange,
+  onUsersSynced,
+  onNotify,
+}: {
+  workspaceGroups: WorkspaceGroup[];
+  onWorkspaceGroupsChange: (updater: (prev: WorkspaceGroup[]) => WorkspaceGroup[]) => void;
+  onUsersSynced?: (users: AdminUserItem[]) => void;
+  onNotify: NotifyFn;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [mailboxes, setMailboxes] = useState<AdminMailboxItem[]>([]);
+  const [domains, setDomains] = useState<ManagedDomainItem[]>([]);
+  const [users, setUsers] = useState<AdminUserItem[]>([]);
+  const [groups, setGroups] = useState<WorkspaceGroup[]>(workspaceGroups);
+  const [agents, setAgents] = useState<AdminAgentItem[]>([]);
+
+  // Create mailbox form state
+  const [mbxDomainId, setMbxDomainId] = useState("");
+  const [mbxLocalPart, setMbxLocalPart] = useState("");
+  const [mbxDisplayName, setMbxDisplayName] = useState("");
+  const [mbxKind, setMbxKind] = useState<"personal" | "shared">("shared");
+  const [mbxOwnerUserId, setMbxOwnerUserId] = useState("");
+  const [mbxMirror, setMbxMirror] = useState(false);
+
+  // Selected mailbox aliases & delegation grants state
+  const [selectedMailboxId, setSelectedMailboxId] = useState<string | null>(null);
+  const [aliases, setAliases] = useState<MailboxAliasItem[]>([]);
+  const [grants, setGrants] = useState<MailboxGrantItem[]>([]);
+  const [aliasDomainId, setAliasDomainId] = useState("");
+  const [aliasLocalPart, setAliasLocalPart] = useState("");
+  const [grantGranteeType, setGrantGranteeType] = useState<"user" | "group" | "agent">("user");
+  const [grantGranteeId, setGrantGranteeId] = useState("");
+  const [grantPermission, setGrantPermission] = useState<string>("read");
+
+  // Mailbox quota override & legal-hold delete error state
+  const [editingQuotaMailboxId, setEditingQuotaMailboxId] = useState<string | null>(null);
+  const [quotaOverrideMb, setQuotaOverrideMb] = useState("5120");
+  const [mailboxDeleteError, setMailboxDeleteError] = useState<{
+    mailboxAddress: string;
+    message: string;
+    holdIds?: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    setGroups(workspaceGroups);
+  }, [workspaceGroups]);
+
+  const loadTabData = useCallback(async () => {
+    setLoading(true);
+    const [mailboxesRes, domainsRes, usersRes, groupsRes, agentsRes] = await Promise.all([
+      apiJson<{ mailboxes?: AdminMailboxItem[] }>("/api/v1/mail/mailboxes"),
+      apiJson<{ domains?: ManagedDomainItem[] }>("/api/v1/mail/domains"),
+      apiJson<{ users?: AdminUserItem[] }>("/api/v1/admin/users"),
+      towerRpc.groups.list().catch(() => null),
+      apiJson<{ agents?: AdminAgentItem[] }>("/api/v1/agents"),
+    ]);
+
+    if (mailboxesRes.ok && Array.isArray(mailboxesRes.data?.mailboxes)) {
+      setMailboxes(mailboxesRes.data.mailboxes);
+    }
+    if (domainsRes.ok && Array.isArray(domainsRes.data?.domains)) {
+      const list = domainsRes.data.domains;
+      setDomains(list);
+      if (list[0]) {
+        setMbxDomainId((prev) => prev || list[0].id);
+        setAliasDomainId((prev) => prev || list[0].id);
+      }
+    }
+    if (usersRes.ok && Array.isArray(usersRes.data?.users)) {
+      setUsers(usersRes.data.users);
+      onUsersSynced?.(usersRes.data.users);
+    }
+    if (groupsRes && Array.isArray(groupsRes.groups)) {
+      const nextGroups = groupsRes.groups;
+      setGroups(nextGroups);
+      onWorkspaceGroupsChange(() => nextGroups);
+    }
+    if (agentsRes.ok && Array.isArray(agentsRes.data?.agents)) {
+      setAgents(agentsRes.data.agents);
+    }
+    setLoading(false);
+  }, [onUsersSynced, onWorkspaceGroupsChange]);
+
+  useEffect(() => {
+    void loadTabData();
+  }, [loadTabData]);
+
+  const loadMailboxDetails = useCallback(async (mailboxId: string) => {
+    const [aliasRes, grantRes] = await Promise.all([
+      apiJson<{ aliases?: MailboxAliasItem[] }>(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(mailboxId)}/aliases`,
+      ),
+      apiJson<{ grants?: MailboxGrantItem[] }>(
+        `/api/v1/mail/mailboxes/${encodeURIComponent(mailboxId)}/grants`,
+      ),
+    ]);
+    if (aliasRes.ok && Array.isArray(aliasRes.data?.aliases)) setAliases(aliasRes.data.aliases);
+    if (grantRes.ok && Array.isArray(grantRes.data?.grants)) setGrants(grantRes.data.grants);
+  }, []);
+
+  useEffect(() => {
+    if (selectedMailboxId) {
+      void loadMailboxDetails(selectedMailboxId);
+    } else {
+      setAliases([]);
+      setGrants([]);
+    }
+  }, [selectedMailboxId, loadMailboxDetails]);
+
+  async function handleCreateMailbox(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!mbxDomainId || !mbxLocalPart.trim() || !mbxDisplayName.trim()) return;
+    const res = await apiJson<{ mailbox?: AdminMailboxItem }>("/api/v1/mail/mailboxes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        domainId: mbxDomainId,
+        localPart: mbxLocalPart.trim().toLowerCase(),
+        displayName: mbxDisplayName.trim(),
+        kind: mbxKind,
+        ...(mbxOwnerUserId ? { ownerUserId: mbxOwnerUserId } : {}),
+        mirrorAllActiveDomains: mbxMirror,
+      }),
+    });
+    if (res.ok && res.data?.mailbox) {
+      const created = res.data.mailbox;
+      setMailboxes((prev) => [created, ...prev]);
+      setMbxLocalPart("");
+      setMbxDisplayName("");
+      setMbxOwnerUserId("");
+      setSelectedMailboxId(created.id);
+      onNotify(`Created mailbox ${created.primaryAddress}.`, "success");
+    } else {
+      onNotify(res.error ?? "Failed to create mailbox.", "error");
+    }
+  }
+
+  async function handlePatchMailbox(
+    mbx: AdminMailboxItem,
+    patch: {
+      disabled?: boolean;
+      kind?: "personal" | "shared";
+      mirrorAllActiveDomains?: boolean;
+      storageQuotaBytes?: number;
+    },
+  ) {
+    const res = await apiJson<{ mailbox?: AdminMailboxItem }>(
+      `/api/v1/mail/mailboxes/${encodeURIComponent(mbx.id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      },
+    );
+    if (res.ok && res.data?.mailbox) {
+      const updated = res.data.mailbox;
+      setMailboxes((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      if (patch.storageQuotaBytes !== undefined) {
+        setEditingQuotaMailboxId(null);
+      }
+      onNotify(`Updated mailbox ${updated.primaryAddress}.`, "success");
+    } else {
+      onNotify(res.error ?? "Failed to update mailbox.", "error");
+    }
+  }
+
+  async function handleSaveMailboxQuota(mbx: AdminMailboxItem) {
+    const mb = Number.parseInt(quotaOverrideMb, 10);
+    if (!Number.isFinite(mb) || mb < 10) {
+      onNotify("Storage quota must be at least 10 MiB.", "warning");
+      return;
+    }
+    await handlePatchMailbox(mbx, { storageQuotaBytes: mb * 1024 * 1024 });
+  }
+
+  async function handleDeleteMailbox(mbx: AdminMailboxItem) {
+    setMailboxDeleteError(null);
+    const res = await apiJson<{
+      ok?: boolean;
+      retentionDays?: number;
+      code?: string;
+      holdIds?: string[];
+    }>(`/api/v1/mail/mailboxes/${encodeURIComponent(mbx.id)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      setMailboxes((prev) => prev.filter((m) => m.id !== mbx.id));
+      if (selectedMailboxId === mbx.id) setSelectedMailboxId(null);
+      onNotify(
+        `Soft-deleted mailbox ${mbx.primaryAddress} (${res.data?.retentionDays ?? 30}-day retention).`,
+        "success",
+      );
+    } else if (res.status === 422) {
+      const holdIds = Array.isArray(res.data?.holdIds) ? res.data.holdIds : undefined;
+      const msg =
+        res.error ??
+        "Cannot delete mailbox because one or more active legal holds protect its messages.";
+      setMailboxDeleteError({
+        mailboxAddress: mbx.primaryAddress,
+        message: msg,
+        holdIds,
+      });
+      onNotify(`Legal hold blocked deletion of ${mbx.primaryAddress}: ${msg}`, "error");
+    } else {
+      onNotify(res.error ?? `Failed to delete mailbox ${mbx.primaryAddress}.`, "error");
+    }
+  }
+
+  async function handleAddAlias(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!selectedMailboxId || !aliasDomainId || !aliasLocalPart.trim()) return;
+    const res = await apiJson<{ alias?: MailboxAliasItem }>(
+      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/aliases`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          domainId: aliasDomainId,
+          localPart: aliasLocalPart.trim().toLowerCase(),
+        }),
+      },
+    );
+    if (res.ok && res.data?.alias) {
+      const created = res.data.alias;
+      setAliases((prev) => [created, ...prev]);
+      setAliasLocalPart("");
+      onNotify(`Added alias ${created.address}.`, "success");
+    } else {
+      onNotify(res.error ?? "Failed to add alias.", "error");
+    }
+  }
+
+  async function handleDeleteAlias(alias: MailboxAliasItem) {
+    if (!selectedMailboxId) return;
+    const res = await apiJson<{ ok?: boolean }>(
+      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/aliases/${encodeURIComponent(alias.id)}`,
+      { method: "DELETE" },
+    );
+    if (res.ok) {
+      setAliases((prev) => prev.filter((a) => a.id !== alias.id));
+      onNotify(`Removed alias ${alias.address}.`, "success");
+    } else {
+      onNotify(res.error ?? "Failed to remove alias.", "error");
+    }
+  }
+
+  async function handleAddGrant(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!selectedMailboxId || !grantGranteeId.trim()) return;
+    const res = await apiJson<{ grants?: MailboxGrantItem[]; grant?: MailboxGrantItem }>(
+      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/grants`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          granteeType: grantGranteeType,
+          granteeId: grantGranteeId.trim(),
+          permission: grantPermission,
+        }),
+      },
+    );
+    if (res.ok) {
+      await loadMailboxDetails(selectedMailboxId);
+      setGrantGranteeId("");
+      onNotify(`Granted ${grantPermission} delegation.`, "success");
+    } else {
+      onNotify(res.error ?? "Failed to add delegation grant.", "error");
+    }
+  }
+
+  async function handleDeleteGrant(grant: MailboxGrantItem) {
+    if (!selectedMailboxId) return;
+    const res = await apiJson<{ ok?: boolean }>(
+      `/api/v1/mail/mailboxes/${encodeURIComponent(selectedMailboxId)}/grants/${encodeURIComponent(grant.id)}`,
+      { method: "DELETE" },
+    );
+    if (res.ok) {
+      setGrants((prev) => prev.filter((g) => g.id !== grant.id));
+      onNotify("Revoked mailbox delegation.", "success");
+    } else {
+      onNotify(res.error ?? "Failed to revoke delegation.", "error");
+    }
+  }
+
+  const userOptions = useMemo<PrincipalOption[]>(
+    () =>
+      users.map((u) => ({
+        id: u.id,
+        label: u.displayName,
+        secondary: u.email,
+        badge: u.role,
+        keywords: `${u.displayName} ${u.email} ${u.role}`,
+      })),
+    [users],
+  );
+
+  const groupOptions = useMemo<PrincipalOption[]>(
+    () =>
+      groups.map((g) => ({
+        id: g.id,
+        label: g.displayName,
+        secondary: `${g.memberCount} ${g.memberCount === 1 ? "member" : "members"}`,
+        keywords: g.description ? `${g.displayName} ${g.description}` : g.displayName,
+      })),
+    [groups],
+  );
+
+  const agentOptions = useMemo<PrincipalOption[]>(
+    () =>
+      agents.map((a) => {
+        const handleWithAt = a.handle.startsWith("@") ? a.handle : `@${a.handle}`;
+        const statusBadge = a.status ?? (a.paused ? "paused" : "active");
+        return {
+          id: a.id,
+          label: a.displayName,
+          secondary: handleWithAt,
+          badge: statusBadge,
+          keywords: `${a.displayName} ${handleWithAt} ${a.handle} ${statusBadge}`,
+        };
+      }),
+    [agents],
+  );
+
+  const grantOptions =
+    grantGranteeType === "group"
+      ? groupOptions
+      : grantGranteeType === "agent"
+        ? agentOptions
+        : userOptions;
+
+  const grantPlaceholder =
+    grantGranteeType === "group"
+      ? "Search group by name…"
+      : grantGranteeType === "agent"
+        ? "Search agent by name or @handle…"
+        : "Search user by name or email…";
+
+  const grantEmptyMessage =
+    grantGranteeType === "group"
+      ? "No matching workspace groups."
+      : grantGranteeType === "agent"
+        ? "No matching agents."
+        : "No matching workspace users.";
+
+  const selectedMailbox = mailboxes.find((m) => m.id === selectedMailboxId) ?? null;
+
+  const userById = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
+  const groupById = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
+  const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+
+  // Determine primary mailboxes (earliest personal mailbox per user or matching owner email)
+  const userEmailById = useMemo(
+    () => new Map(users.map((u) => [u.id, u.email.trim().toLowerCase()])),
+    [users],
+  );
+  const earliestPersonalByOwner = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const mbx of [...mailboxes].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (mbx.kind === "personal" && !map.has(mbx.ownerUserId)) {
+        map.set(mbx.ownerUserId, mbx.id);
+      }
+    }
+    return map;
+  }, [mailboxes]);
+
+  function isPrimaryMailbox(mbx: AdminMailboxItem): boolean {
+    if (mbx.kind === "personal" && earliestPersonalByOwner.get(mbx.ownerUserId) === mbx.id) {
+      return true;
+    }
+    const ownerEmail = userEmailById.get(mbx.ownerUserId);
+    return Boolean(ownerEmail && mbx.primaryAddress.trim().toLowerCase() === ownerEmail);
+  }
+
+  const sharedCount = mailboxes.filter((m) => m.kind === "shared").length;
+  const personalCount = mailboxes.filter((m) => m.kind === "personal").length;
+
+  return (
+    <div className="min-w-0 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone="neutral">
+            {mailboxes.length} {mailboxes.length === 1 ? "mailbox" : "mailboxes"}
+          </Badge>
+          <Badge tone="info">
+            {sharedCount} {sharedCount === 1 ? "shared inbox" : "shared inboxes"}
+          </Badge>
+          <Badge tone="neutral">{personalCount} personal</Badge>
+        </div>
+        <Button
+          variant="outline"
+          size="touch"
+          disabled={loading}
+          onClick={() => void loadTabData()}
+        >
+          <RefreshCw className="size-4" aria-hidden="true" />
+          <span>Refresh Mailboxes</span>
+        </Button>
+      </div>
+
+      {/* Create Personal or Shared Mailbox */}
+      <Card className="space-y-4 p-4">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <MailCheck className="size-4 text-primary" aria-hidden="true" />
+            Create Personal or Shared Mailbox
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Provision personal user mailboxes or shared team inboxes, assign a mailbox owner, and
+            optionally mirror aliases across all active workspace domains.
+          </p>
+        </div>
+
+        <form
+          onSubmit={handleCreateMailbox}
+          className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
+        >
+          <Input
+            label="Local part"
+            required
+            placeholder="support"
+            value={mbxLocalPart}
+            onChange={(e) => setMbxLocalPart(e.target.value)}
+          />
+          <Select
+            label="Domain"
+            value={mbxDomainId}
+            onChange={(e) => setMbxDomainId(e.target.value)}
+          >
+            {domains.length === 0 ? <option value="">No domains</option> : null}
+            {domains.map((d) => (
+              <option key={d.id} value={d.id}>
+                @{d.hostname}
+              </option>
+            ))}
+          </Select>
+          <Input
+            label="Display name"
+            required
+            placeholder="Support Desk"
+            value={mbxDisplayName}
+            onChange={(e) => setMbxDisplayName(e.target.value)}
+          />
+          <Select
+            label="Kind"
+            value={mbxKind}
+            onChange={(e) => setMbxKind(e.target.value as "personal" | "shared")}
+          >
+            <option value="shared">shared</option>
+            <option value="personal">personal</option>
+          </Select>
+          <PrincipalAutocomplete
+            label="Mailbox Owner"
+            placeholder="Search owner by name or email (optional)…"
+            options={userOptions}
+            value={mbxOwnerUserId}
+            onChange={setMbxOwnerUserId}
+            loading={loading}
+            emptyMessage="No matching workspace users."
+          />
+          <div className="flex items-end">
+            <Button
+              type="submit"
+              variant="primary"
+              size="touch"
+              className="w-full"
+              disabled={!mbxDomainId}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>Create Mailbox</span>
+            </Button>
+          </div>
+        </form>
+
+        <Switch
+          checked={mbxMirror}
+          onCheckedChange={setMbxMirror}
+          label="Mirror across all active domains"
+          description="Automatically create matching local-part aliases on all active workspace domains."
+        />
+      </Card>
+
+      {/* Mailboxes & Shared Inboxes List + Aliases & Delegation Grants */}
+      <Card className="space-y-4 p-4">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Mail className="size-4 text-primary" aria-hidden="true" />
+            Mailboxes &amp; Shared Inboxes
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Manage storage quotas, personal/shared status, mailbox aliases, and delegation grants
+            for users, groups, and AI agents.
+          </p>
+        </div>
+
+        {mailboxDeleteError ? (
+          <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+            <div className="min-w-0 space-y-1">
+              <p className="font-semibold text-destructive">
+                Legal Hold Blocked Mailbox Deletion ({mailboxDeleteError.mailboxAddress})
+              </p>
+              <p className="text-foreground">{mailboxDeleteError.message}</p>
+              {mailboxDeleteError.holdIds && mailboxDeleteError.holdIds.length > 0 ? (
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  Active Hold IDs: {mailboxDeleteError.holdIds.join(", ")}
+                </p>
+              ) : null}
+            </div>
+            <Button variant="ghost" size="touch" onClick={() => setMailboxDeleteError(null)}>
+              Dismiss
+            </Button>
+          </div>
+        ) : null}
+
+        {mailboxes.length === 0 ? (
+          <EmptyState
+            icon={<MailCheck className="size-5" aria-hidden="true" />}
+            title={loading ? "Loading mailboxes…" : "No mailboxes configured"}
+          />
+        ) : (
+          <div className="space-y-2.5">
+            {mailboxes.map((mbx) => {
+              const isSelected = selectedMailboxId === mbx.id;
+              const isPrimary = isPrimaryMailbox(mbx);
+              const isEditingQuota = editingQuotaMailboxId === mbx.id;
+              const owner = userById.get(mbx.ownerUserId);
+              return (
+                <div
+                  key={mbx.id}
+                  className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-foreground">
+                          {mbx.primaryAddress}
+                        </span>
+                        <Badge tone={mbx.kind === "shared" ? "info" : "neutral"}>{mbx.kind}</Badge>
+                        {isPrimary ? <Badge tone="warning">primary</Badge> : null}
+                        <Badge tone={mbx.disabled ? "destructive" : "success"}>
+                          {mbx.disabled ? "disabled" : "active"}
+                        </Badge>
+                        {mbx.mirrorAllDomains ? <Badge tone="primary">mirrored</Badge> : null}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {mbx.displayName}
+                        {owner ? ` · Owner: ${owner.displayName} (${owner.email})` : ""} · Storage{" "}
+                        {formatBytes(mbx.storageUsedBytes)} / {formatBytes(mbx.storageQuotaBytes)}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant={isSelected ? "primary" : "outline"}
+                        size="touch"
+                        onClick={() => setSelectedMailboxId(isSelected ? null : mbx.id)}
+                      >
+                        <span>
+                          {isSelected ? "Hide Aliases & Access" : "Manage Aliases & Access"}
+                        </span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => {
+                          if (isEditingQuota) {
+                            setEditingQuotaMailboxId(null);
+                          } else {
+                            setEditingQuotaMailboxId(mbx.id);
+                            setQuotaOverrideMb(
+                              String(
+                                Math.max(10, Math.round(mbx.storageQuotaBytes / (1024 * 1024))),
+                              ),
+                            );
+                          }
+                        }}
+                      >
+                        <Pencil className="size-3.5" aria-hidden="true" />
+                        <span>Quota</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() =>
+                          void handlePatchMailbox(mbx, {
+                            kind: mbx.kind === "shared" ? "personal" : "shared",
+                          })
+                        }
+                      >
+                        <span>Make {mbx.kind === "shared" ? "Personal" : "Shared"}</span>
+                      </Button>
+                      <Button
+                        variant={mbx.disabled ? "outline" : "destructive"}
+                        size="touch"
+                        onClick={() => void handlePatchMailbox(mbx, { disabled: !mbx.disabled })}
+                      >
+                        <Power className="size-3.5" aria-hidden="true" />
+                        <span>{mbx.disabled ? "Enable" : "Disable"}</span>
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="touch"
+                        disabled={isPrimary}
+                        title={
+                          isPrimary
+                            ? "Primary mailboxes cannot be soft-deleted"
+                            : "Soft-delete mailbox (30-day retention; blocked by active legal holds)"
+                        }
+                        aria-label={`Delete mailbox ${mbx.primaryAddress}`}
+                        onClick={() => void handleDeleteMailbox(mbx)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                        <span>Delete</span>
+                      </Button>
+                    </div>
+                  </div>
+                  {isEditingQuota ? (
+                    <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background p-2.5">
+                      <Input
+                        label="Quota override (MiB)"
+                        type="number"
+                        min={10}
+                        max={1048576}
+                        value={quotaOverrideMb}
+                        onChange={(e) => setQuotaOverrideMb(e.target.value)}
+                        containerClassName="w-44"
+                      />
+                      <Button
+                        variant="primary"
+                        size="touch"
+                        onClick={() => void handleSaveMailboxQuota(mbx)}
+                      >
+                        <Check className="size-3.5" aria-hidden="true" />
+                        <span>Save Quota</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => setEditingQuotaMailboxId(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {selectedMailbox ? (
+          <div className="grid grid-cols-1 gap-4 rounded-xl border border-primary/25 bg-background p-4 lg:grid-cols-2">
+            {/* Aliases */}
+            <div className="space-y-3">
+              <h4 className="text-sm font-semibold text-foreground">
+                Aliases for <span className="font-mono">{selectedMailbox.primaryAddress}</span>
+              </h4>
+              <form onSubmit={handleAddAlias} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  aria-label="Alias local part"
+                  placeholder="billing"
+                  required
+                  value={aliasLocalPart}
+                  onChange={(e) => setAliasLocalPart(e.target.value)}
+                />
+                <Select
+                  aria-label="Alias domain"
+                  value={aliasDomainId}
+                  onChange={(e) => setAliasDomainId(e.target.value)}
+                >
+                  {domains.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      @{d.hostname}
+                    </option>
+                  ))}
+                </Select>
+                <Button type="submit" variant="primary" size="touch" disabled={!aliasDomainId}>
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Add Alias</span>
+                </Button>
+              </form>
+              {aliases.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No aliases attached yet.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {aliases.map((a) => (
+                    <div
+                      key={a.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-foreground">{a.address}</span>
+                        {a.mirrored ? <Badge tone="neutral">mirror</Badge> : null}
+                      </div>
+                      <Button
+                        variant="destructive"
+                        size="touch"
+                        onClick={() => void handleDeleteAlias(a)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                        <span>Remove</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Delegation Grants */}
+            <div className="space-y-3">
+              <h4 className="text-sm font-semibold text-foreground">
+                Delegation Grants for{" "}
+                <span className="font-mono">{selectedMailbox.primaryAddress}</span>
+              </h4>
+              <form onSubmit={handleAddGrant} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <div className="sm:col-span-3">
+                  <Select
+                    aria-label="Grantee type"
+                    value={grantGranteeType}
+                    onChange={(e) => {
+                      setGrantGranteeType(e.target.value as "user" | "group" | "agent");
+                      setGrantGranteeId("");
+                    }}
+                  >
+                    <option value="user">user</option>
+                    <option value="group">group</option>
+                    <option value="agent">agent</option>
+                  </Select>
+                </div>
+                <div className="min-w-0 sm:col-span-9">
+                  <PrincipalAutocomplete
+                    key={grantGranteeType}
+                    ariaLabel={`Select ${grantGranteeType}`}
+                    placeholder={grantPlaceholder}
+                    options={grantOptions}
+                    value={grantGranteeId}
+                    onChange={setGrantGranteeId}
+                    loading={loading}
+                    required
+                    emptyMessage={grantEmptyMessage}
+                  />
+                </div>
+                <div className="sm:col-span-7">
+                  <Select
+                    aria-label="Delegation permission"
+                    value={grantPermission}
+                    onChange={(e) => setGrantPermission(e.target.value)}
+                  >
+                    {MAILBOX_PERMISSIONS.map((perm) => (
+                      <option key={perm} value={perm}>
+                        {perm}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div className="sm:col-span-5">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    className="w-full"
+                    disabled={!grantGranteeId.trim()}
+                  >
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Grant</span>
+                  </Button>
+                </div>
+              </form>
+              {grants.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No active delegation grants.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {grants.map((g) => {
+                    const matchedUser =
+                      g.granteeType === "user" ? userById.get(g.granteeId) : undefined;
+                    const matchedGroup =
+                      g.granteeType === "group" ? groupById.get(g.granteeId) : undefined;
+                    const matchedAgent =
+                      g.granteeType === "agent" ? agentById.get(g.granteeId) : undefined;
+                    const granteeLabel = matchedGroup
+                      ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
+                      : matchedUser
+                        ? `${matchedUser.displayName} (${matchedUser.email})`
+                        : matchedAgent
+                          ? `${matchedAgent.displayName} (${matchedAgent.handle.startsWith("@") ? matchedAgent.handle : `@${matchedAgent.handle}`})`
+                          : g.granteeId;
+                    const resolved = Boolean(matchedGroup || matchedUser || matchedAgent);
+                    return (
+                      <div
+                        key={g.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="neutral">{g.granteeType}</Badge>
+                          <span
+                            className={
+                              resolved ? "font-medium text-foreground" : "font-mono text-foreground"
+                            }
+                          >
+                            {granteeLabel}
+                          </span>
+                          <Badge tone="primary">{g.permission}</Badge>
+                        </div>
+                        <Button
+                          variant="destructive"
+                          size="touch"
+                          onClick={() => void handleDeleteGrant(g)}
+                        >
+                          <Trash2 className="size-3.5" aria-hidden="true" />
+                          <span>Revoke</span>
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </Card>
+    </div>
+  );
+}
+
+// ==================== TAB 4: DOMAINS & DELIVERABILITY ====================
 
 function DomainsDeliverabilityAdminTab({
   onNotify,
@@ -11536,6 +11716,7 @@ export function AppsAdminView({
       mode === "apps" ||
       adminTab === "overview" ||
       adminTab === "users" ||
+      adminTab === "mailboxes" ||
       adminTab === "security"
     ) {
       void refreshDirectory();
@@ -11707,7 +11888,24 @@ export function AppsAdminView({
           )}
         >
           <Users className="size-4" aria-hidden="true" />
-          <span>Users & Mailboxes</span>
+          <span>Users & Groups</span>
+        </a>
+        <a
+          role="tab"
+          aria-selected={adminTab === "mailboxes"}
+          href={buildWorkspacePath({ section: "admin", adminTab: "mailboxes" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectAdminTab("mailboxes");
+          }}
+          className={cn(
+            ADMIN_TAB_LINK_BASE_CLASS,
+            adminTab === "mailboxes" ? ADMIN_TAB_LINK_ACTIVE_CLASS : ADMIN_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
+          <Mail className="size-4" aria-hidden="true" />
+          <span>Mailboxes</span>
         </a>
         <a
           role="tab"
@@ -11786,6 +11984,13 @@ export function AppsAdminView({
           workspaceGroups={workspaceGroups}
           onWorkspaceGroupsChange={setWorkspaceGroups}
           onRefreshGroups={loadWorkspaceGroups}
+          onUsersSynced={setWorkspaceUsers}
+          onNotify={onNotify}
+        />
+      ) : adminTab === "mailboxes" ? (
+        <AdminMailboxesTab
+          workspaceGroups={workspaceGroups}
+          onWorkspaceGroupsChange={setWorkspaceGroups}
           onUsersSynced={setWorkspaceUsers}
           onNotify={onNotify}
         />

@@ -10,7 +10,7 @@ export type WorkspaceSectionId =
   | "admin";
 
 export type SettingsTabId = "security" | "connections" | "mail";
-export type AdminTabId = "overview" | "users" | "domains" | "security" | "compliance";
+export type AdminTabId = "overview" | "users" | "mailboxes" | "domains" | "security" | "compliance";
 
 export interface ParsedWorkspaceRoute {
   section: WorkspaceSectionId;
@@ -38,7 +38,14 @@ const SIMPLE_SECTIONS = new Set<WorkspaceSectionId>([
 ]);
 
 const SETTINGS_TABS = new Set<SettingsTabId>(["security", "connections", "mail"]);
-const ADMIN_TABS = new Set<AdminTabId>(["overview", "users", "domains", "security", "compliance"]);
+const ADMIN_TABS = new Set<AdminTabId>([
+  "overview",
+  "users",
+  "mailboxes",
+  "domains",
+  "security",
+  "compliance",
+]);
 
 const SYSTEM_MAIL_FOLDERS = new Set([
   "inbox",
