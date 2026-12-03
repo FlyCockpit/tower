@@ -53,6 +53,7 @@ import {
 } from "lucide-react";
 import { type ChangeEvent, type SyntheticEvent, useEffect, useState } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import { TotpSetupCard } from "./TotpSetupCard.tsx";
 
 export type SettingsTab = "security" | "connections" | "mail";
 
@@ -574,6 +575,7 @@ export function SettingsConnectionsView({
   const [totpEnrolled, setTotpEnrolled] = useState(user.mfaMethods.includes("totp"));
   const [totpModalOpen, setTotpModalOpen] = useState(false);
   const [totpSetupSecret, setTotpSetupSecret] = useState("JBSW Y3DP EHPK 3PXP K5RQ 4Z2M");
+  const [totpOtpauthUri, setTotpOtpauthUri] = useState<string | null>(null);
   const [totpVerifyCode, setTotpVerifyCode] = useState("");
   const [totpVerifyError, setTotpVerifyError] = useState<string | null>(null);
   const [totpLoading, setTotpLoading] = useState(false);
@@ -1626,12 +1628,14 @@ export function SettingsConnectionsView({
         const data = (await res.json().catch(() => null)) as {
           secretBase32?: string;
           secret?: string;
+          otpauthUri?: string;
           recoveryCodes?: string[];
         } | null;
         const secret = data?.secretBase32 ?? data?.secret;
         if (secret) {
           setTotpSetupSecret(formatBase32Groups(secret));
         }
+        setTotpOtpauthUri(typeof data?.otpauthUri === "string" ? data.otpauthUri : null);
         if (Array.isArray(data?.recoveryCodes) && data.recoveryCodes.length > 0) {
           setRecoveryCodes(data.recoveryCodes);
         }
@@ -6255,16 +6259,15 @@ export function SettingsConnectionsView({
         open={totpModalOpen}
         onClose={() => setTotpModalOpen(false)}
         title="Set Up Authenticator App (TOTP)"
-        description="Add this key to your authenticator app, then enter the 6-digit code to activate TOTP and generate 8 recovery codes."
+        description="Scan the QR code or enter the setup key in your authenticator app, then enter the 6-digit code to activate TOTP and generate 8 recovery codes."
         size="sm"
       >
         <form onSubmit={handleVerifyTotpEnroll} className="space-y-4">
-          <div className="rounded-lg border border-border bg-muted/40 p-3.5 text-xs">
-            <p className="font-medium text-foreground">Manual Setup Key (Base32)</p>
-            <code className="mt-1.5 block font-mono text-sm tracking-wider text-primary">
-              {totpSetupSecret}
-            </code>
-          </div>
+          <TotpSetupCard
+            secretDisplay={totpSetupSecret}
+            otpauthUri={totpOtpauthUri}
+            accountLabel={user.email}
+          />
           <Input
             label="6-digit verification code"
             inputMode="numeric"

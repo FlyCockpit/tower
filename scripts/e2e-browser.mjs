@@ -847,6 +847,15 @@ async function runScenario4() {
     { timeoutMs: 15_000, label: "valid recovery email persisted in D1" },
   );
 
+  // 2b. Verify Authenticator App (TOTP) setup modal renders client-side SVG QR code + otpauth:// link
+  ab(["find", "role", "button", "click", "--name", "Set Up Authenticator"]);
+  await waitForCondition(
+    "(() => { const qr = document.querySelector('[data-totp-qr=\"\"] svg path'); const link = document.querySelector('a[href^=\"otpauth://totp/\"]'); return Boolean(qr && link); })()",
+    { timeoutMs: 15_000, label: "client-side TOTP QR code SVG and otpauth link" },
+  );
+  ab(["find", "role", "button", "click", "--name", "Cancel"]);
+  await sleep(150);
+
   // 3. Switch to Mail & Notifications tab, update signature, save, reload, and verify persistence
   ab(["find", "role", "tab", "click", "--name", "Mail & Notifications"]);
   await waitForBodyText("Email Signature", "Mail & Notifications signature section");

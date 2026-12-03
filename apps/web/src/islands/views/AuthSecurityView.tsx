@@ -26,6 +26,7 @@ import {
   Sun,
 } from "lucide-react";
 import { type SyntheticEvent, useEffect, useRef, useState } from "react";
+import { TotpSetupCard } from "./TotpSetupCard.tsx";
 
 export interface UpstreamSsoProvider {
   id: string;
@@ -170,6 +171,7 @@ export function AuthSecurityView({
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [enrollDoneMethod, setEnrollDoneMethod] = useState<"totp" | "passkey" | null>(null);
   const [enrollTotpSecret, setEnrollTotpSecret] = useState<string | null>(null);
+  const [enrollTotpOtpauthUri, setEnrollTotpOtpauthUri] = useState<string | null>(null);
   const [enrollTotpCode, setEnrollTotpCode] = useState("");
   const [enrollRecoveryCodes, setEnrollRecoveryCodes] = useState<string[]>([]);
   const [copiedEnrollCodes, setCopiedEnrollCodes] = useState(false);
@@ -494,6 +496,7 @@ export function AuthSecurityView({
         setEnrollTab("totp");
         setEnrollDoneMethod(null);
         setEnrollTotpSecret(null);
+        setEnrollTotpOtpauthUri(null);
         setEnrollTotpCode("");
         setEnrollRecoveryCodes([]);
         setEntryMode("mfa_enroll");
@@ -947,12 +950,14 @@ export function AuthSecurityView({
       const data = (await res.json().catch(() => null)) as {
         secretBase32?: string;
         secret?: string;
+        otpauthUri?: string;
         recoveryCodes?: string[];
       } | null;
       const secret = data?.secretBase32 ?? data?.secret ?? "";
       if (secret) {
         setEnrollTotpSecret(formatBase32Groups(secret));
       }
+      setEnrollTotpOtpauthUri(typeof data?.otpauthUri === "string" ? data.otpauthUri : null);
       if (Array.isArray(data?.recoveryCodes) && data.recoveryCodes.length > 0) {
         setEnrollRecoveryCodes(data.recoveryCodes);
       }
@@ -1854,15 +1859,12 @@ export function AuthSecurityView({
                 {enrollTab === "totp" ? (
                   <form onSubmit={handleConfirmInlineMfaTotp} className="space-y-3.5" noValidate>
                     {enrollTotpSecret ? (
-                      <div className="rounded-lg border border-border bg-muted/40 p-3.5 text-xs">
-                        <p className="font-medium text-foreground">Manual Setup Key (Base32)</p>
-                        <code className="mt-1.5 block break-all font-mono text-sm tracking-wider text-primary">
-                          {enrollTotpSecret}
-                        </code>
-                        <p className="mt-1.5 text-muted-foreground">
-                          Add this key to your authenticator app, then enter the 6-digit code below.
-                        </p>
-                      </div>
+                      <TotpSetupCard
+                        secretDisplay={enrollTotpSecret}
+                        otpauthUri={enrollTotpOtpauthUri}
+                        accountLabel={email || undefined}
+                        issuer={brandName}
+                      />
                     ) : (
                       <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
                         {enrollBusy

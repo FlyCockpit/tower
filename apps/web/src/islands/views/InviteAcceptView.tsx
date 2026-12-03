@@ -17,6 +17,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { type SyntheticEvent, useEffect, useState } from "react";
+import { TotpSetupCard } from "./TotpSetupCard.tsx";
 
 export interface InviteAcceptViewProps {
   token: string;
@@ -119,6 +120,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
   const [mfaEnrollDone, setMfaEnrollDone] = useState(false);
   const [mfaEnrollBusy, setMfaEnrollBusy] = useState(false);
   const [totpSecret, setTotpSecret] = useState<string | null>(null);
+  const [totpOtpauthUri, setTotpOtpauthUri] = useState<string | null>(null);
   const [totpCode, setTotpCode] = useState("");
   const [totpRecoveryCodes, setTotpRecoveryCodes] = useState<string[]>([]);
   const [copiedRecoveryCodes, setCopiedRecoveryCodes] = useState(false);
@@ -322,12 +324,14 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
       const data = (await res.json().catch(() => null)) as {
         secretBase32?: string;
         secret?: string;
+        otpauthUri?: string;
         recoveryCodes?: string[];
       } | null;
       const secret = data?.secretBase32 ?? data?.secret ?? "";
       if (secret) {
         setTotpSecret(formatBase32Groups(secret));
       }
+      setTotpOtpauthUri(typeof data?.otpauthUri === "string" ? data.otpauthUri : null);
       if (Array.isArray(data?.recoveryCodes) && data.recoveryCodes.length > 0) {
         setTotpRecoveryCodes(data.recoveryCodes);
       }
@@ -714,16 +718,14 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                   {mfaEnrollTab === "totp" ? (
                     <form onSubmit={handleConfirmInlineTotp} className="space-y-3.5" noValidate>
                       {totpSecret ? (
-                        <div className="rounded-lg border border-border bg-muted/40 p-3.5 text-xs">
-                          <p className="font-medium text-foreground">Manual Setup Key (Base32)</p>
-                          <code className="mt-1.5 block break-all font-mono text-sm tracking-wider text-primary">
-                            {totpSecret}
-                          </code>
-                          <p className="mt-1.5 text-muted-foreground">
-                            Add this key to your authenticator app, then enter the 6-digit code
-                            below.
-                          </p>
-                        </div>
+                        <TotpSetupCard
+                          secretDisplay={totpSecret}
+                          otpauthUri={totpOtpauthUri}
+                          accountLabel={
+                            loadState.status === "ready" ? loadState.invite.email : undefined
+                          }
+                          issuer={brandName}
+                        />
                       ) : (
                         <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
                           {mfaEnrollBusy

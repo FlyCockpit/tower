@@ -30,6 +30,7 @@
     "@tower/ui": "workspace:*",
     "astro": "^7.0.0",
     "lucide-react": "catalog:",
+    "qrcode.react": "^4.2.0",
     "react": "catalog:",
     "react-dom": "catalog:",
     "zod": "catalog:"
