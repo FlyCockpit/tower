@@ -2598,12 +2598,16 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 section === "mail" || section === "chat" || section === "calendar"
                   ? "max-w-[1600px]"
                   : "max-w-7xl",
-                mobileKeyboardOpen ? "pb-2 md:pb-3.5" : "pb-8 md:pb-3.5",
+                section === "chat" && workspace
+                  ? "h-[100cqh] max-h-[100cqh] overflow-hidden pb-2.5 md:pb-3.5"
+                  : mobileKeyboardOpen
+                    ? "pb-2 md:pb-3.5"
+                    : "pb-8 md:pb-3.5",
               )}
             >
               {/* Docked Active Video Call Banner when minimized */}
               {activeCall && callDocked && (
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5">
+                <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-accent px-4 py-2.5">
                   <div className="flex items-center gap-2 text-sm font-medium text-foreground">
                     <Radio className="size-4 text-state-success" aria-hidden="true" />
                     <span>In call: {activeCall.title}</span>
@@ -2639,7 +2643,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 <div
                   role="alert"
                   className={cn(
-                    "mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
+                    "mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
                     rawQuotaPct >= 100
                       ? "border-destructive/40 bg-destructive/10 text-destructive"
                       : "border-state-warning/40 bg-state-warning-bg text-foreground",
@@ -2675,7 +2679,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {workspace && mailSetupBanner && !mailSetupBannerDismissed && (
                 <div
                   role="status"
-                  className="mb-2.5 grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border border-state-info/25 bg-state-info-bg px-3 py-2 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-3.5"
+                  className="mb-2.5 grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border border-state-info/25 bg-state-info-bg px-3 py-2 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-3.5"
                 >
                   <div className="flex min-w-0 items-start gap-2 md:flex-1 md:items-center">
                     <Info
@@ -2719,7 +2723,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {dlpHoldBanner && (
                 <div
                   role="status"
-                  className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground sm:items-center sm:px-4"
+                  className="mb-3 flex shrink-0 items-start justify-between gap-2 rounded-xl border border-state-info/40 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground sm:items-center sm:px-4"
                 >
                   <span className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
                     <Info
@@ -2876,7 +2880,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   }
                 >
                   {section === "chat" ? (
-                    <div className="flex min-h-[540px] flex-1 flex-col md:h-[var(--app-page-height)]">
+                    <div className="flex min-h-0 flex-1 flex-col">
                       <ChatView
                         channels={workspace.chat.channels}
                         messagesByChannel={workspace.chat.messagesByChannel}

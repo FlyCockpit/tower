@@ -8,6 +8,7 @@ import type {
 import { Badge, Button, cn, Input, Modal, Select, Switch, Textarea } from "@tower/ui";
 import {
   Archive,
+  ArrowDown,
   Bot,
   Check,
   Edit3,
@@ -27,7 +28,8 @@ import {
   X,
 } from "lucide-react";
 import {
-  Fragment,
+  lazy,
+  Suspense,
   type SyntheticEvent,
   useCallback,
   useEffect,
@@ -38,6 +40,30 @@ import {
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
+
+const LazyChatMarkdown = lazy(() =>
+  import("./ChatMarkdown.tsx").then((m) => ({ default: m.ChatMarkdown })),
+);
+
+function ChatMessageBody({ content }: { content: string }) {
+  return (
+    <Suspense
+      fallback={
+        <p className="mt-1 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+          {content}
+        </p>
+      }
+    >
+      <LazyChatMarkdown content={content} />
+    </Suspense>
+  );
+}
+
+function resizeAutoTextarea(el: HTMLTextAreaElement | null, maxHeightPx = 144) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, maxHeightPx)}px`;
+}
 
 const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
@@ -86,38 +112,6 @@ function slugifyChannelName(name: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 64);
-}
-
-function renderFormattedBody(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|@[a-z0-9][a-z0-9_-]*)/gi);
-  return parts.map((part, idx) => {
-    const key = `${idx}-${part.slice(0, 12)}`;
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return (
-        <strong key={key} className="font-semibold text-foreground">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return (
-        <code
-          key={key}
-          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.82em] text-foreground"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith("@") && part.length > 1) {
-      return (
-        <span key={key} className="rounded bg-accent px-1 py-0.5 font-medium text-primary">
-          {part}
-        </span>
-      );
-    }
-    return <Fragment key={key}>{part}</Fragment>;
-  });
 }
 
 function getInitials(name: string): string {
@@ -240,6 +234,23 @@ export function ChatView({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "");
   const [visibility, setVisibility] = useState<AgentVisibilityMode>("mention-only");
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const threadComposerRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Preload the lazy Markdown renderer chunk as soon as Chat mounts
+  useEffect(() => {
+    void import("./ChatMarkdown.tsx");
+  }, []);
+
+  // Reset auto-growing composer height whenever the draft is cleared
+  useEffect(() => {
+    if (draft === "" && composerRef.current) {
+      composerRef.current.style.height = "auto";
+    }
+  }, [draft]);
 
   // Keep activeChannelId synchronized when route activeChannelSlug changes (deep link / popstate)
   useEffect(() => {
@@ -1299,11 +1310,23 @@ export function ChatView({
         );
       }
       setDraft("");
+      isNearBottomRef.current = true;
+      setScrolledUp(false);
+      requestAnimationFrame(() => {
+        const el = messagesScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
     } catch (err) {
       if (!(err instanceof Error && "status" in err)) {
         try {
           await onSendMessage(channelId, body);
           setDraft("");
+          isNearBottomRef.current = true;
+          setScrolledUp(false);
+          requestAnimationFrame(() => {
+            const el = messagesScrollRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+          });
           return;
         } catch {
           // Fall through to notification
@@ -1365,6 +1388,58 @@ export function ChatView({
   }
 
   const activeThreadReplies = activeThreadRoot ? getThreadReplies(activeThreadRoot.id) : [];
+
+  useEffect(() => {
+    if (threadDraft === "" && threadComposerRef.current) {
+      threadComposerRef.current.style.height = "auto";
+    }
+  }, [threadDraft]);
+
+  const scrollToLatest = useCallback((behavior: ScrollBehavior = "auto") => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = true;
+    setScrolledUp(false);
+    if (behavior === "smooth") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  // Jump to latest when switching channels
+  useEffect(() => {
+    if (!activeChannelKey) return;
+    isNearBottomRef.current = true;
+    setScrolledUp(false);
+    const frame = requestAnimationFrame(() => {
+      const el = messagesScrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeChannelKey]);
+
+  // Keep pinned to latest when new messages arrive only if user hasn't scrolled up
+  const latestVisibleMessageId = visibleMessages[visibleMessages.length - 1]?.id ?? null;
+  useEffect(() => {
+    if (!latestVisibleMessageId || !isNearBottomRef.current) return;
+    const frame = requestAnimationFrame(() => {
+      const el = messagesScrollRef.current;
+      if (el && isNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [latestVisibleMessageId]);
+
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 80;
+    isNearBottomRef.current = nearBottom;
+    setScrolledUp(distanceFromBottom > 180);
+  }, []);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card lg:grid lg:grid-cols-[240px_1fr]">
@@ -1490,9 +1565,12 @@ export function ChatView({
       {/* Active Conversation Stream + Optional Right Thread Panel */}
       {activeChannel && (
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-          <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <section
+            aria-label="Conversation"
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+          >
             {/* Room Header */}
-            <div className="flex flex-col gap-2 border-b border-border px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
+            <div className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="truncate text-base font-semibold text-foreground">
@@ -1610,7 +1688,7 @@ export function ChatView({
             </div>
 
             {/* Explicit Agent Presence Disclosure Bar */}
-            <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-muted/40 px-3 py-1.5 text-xs [scrollbar-width:none] sm:flex-wrap sm:px-4 [&::-webkit-scrollbar]:hidden">
+            <div className="flex shrink-0 min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-muted/40 px-3 py-1.5 text-xs [scrollbar-width:none] sm:flex-wrap sm:px-4 [&::-webkit-scrollbar]:hidden">
               <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-muted-foreground">
                 <Bot className="size-3.5 text-primary" aria-hidden="true" />
                 Agents in room:
@@ -1642,304 +1720,338 @@ export function ChatView({
               )}
             </div>
 
-            {/* Messages */}
-            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-3 sm:p-4">
-              {loadingChannelId === activeChannel.id && visibleMessages.length === 0 ? (
-                <div role="status" className="space-y-4 py-2">
-                  <span className="sr-only">Loading channel history…</span>
-                  {[
-                    { id: "msg-skel-1", nameW: "w-28", line1W: "w-11/12", line2W: "w-2/3" },
-                    { id: "msg-skel-2", nameW: "w-36", line1W: "w-4/5", line2W: null },
-                    { id: "msg-skel-3", nameW: "w-24", line1W: "w-full", line2W: "w-3/4" },
-                    { id: "msg-skel-4", nameW: "w-32", line1W: "w-5/6", line2W: "w-1/2" },
-                  ].map((skel) => (
-                    <div key={skel.id} className="flex items-start gap-3 px-2.5 py-1.5">
-                      <div className="size-9 shrink-0 animate-pulse rounded-lg bg-muted" />
-                      <div className="min-w-0 flex-1 space-y-2 pt-0.5">
-                        <div className="flex items-center gap-2">
-                          <div className={cn("h-3.5 animate-pulse rounded bg-muted", skel.nameW)} />
-                          <div className="h-3 w-14 animate-pulse rounded bg-muted/70" />
-                        </div>
-                        <div
-                          className={cn("h-3.5 animate-pulse rounded bg-muted/85", skel.line1W)}
-                        />
-                        {skel.line2W && (
+            {/* Messages + Floating Jump-to-Latest Overlay */}
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={messagesScrollRef}
+                onScroll={handleMessagesScroll}
+                className="min-h-0 flex-1 space-y-1.5 overflow-y-auto overscroll-contain p-3 sm:p-4"
+              >
+                {loadingChannelId === activeChannel.id && visibleMessages.length === 0 ? (
+                  <div role="status" className="space-y-4 py-2">
+                    <span className="sr-only">Loading channel history…</span>
+                    {[
+                      { id: "msg-skel-1", nameW: "w-28", line1W: "w-11/12", line2W: "w-2/3" },
+                      { id: "msg-skel-2", nameW: "w-36", line1W: "w-4/5", line2W: null },
+                      { id: "msg-skel-3", nameW: "w-24", line1W: "w-full", line2W: "w-3/4" },
+                      { id: "msg-skel-4", nameW: "w-32", line1W: "w-5/6", line2W: "w-1/2" },
+                    ].map((skel) => (
+                      <div key={skel.id} className="flex items-start gap-3 px-2.5 py-1.5">
+                        <div className="size-9 shrink-0 animate-pulse rounded-lg bg-muted" />
+                        <div className="min-w-0 flex-1 space-y-2 pt-0.5">
+                          <div className="flex items-center gap-2">
+                            <div
+                              className={cn("h-3.5 animate-pulse rounded bg-muted", skel.nameW)}
+                            />
+                            <div className="h-3 w-14 animate-pulse rounded bg-muted/70" />
+                          </div>
                           <div
-                            className={cn("h-3.5 animate-pulse rounded bg-muted/65", skel.line2W)}
+                            className={cn("h-3.5 animate-pulse rounded bg-muted/85", skel.line1W)}
                           />
-                        )}
+                          {skel.line2W && (
+                            <div
+                              className={cn("h-3.5 animate-pulse rounded bg-muted/65", skel.line2W)}
+                            />
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
-              ) : visibleMessages.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-                  <img
-                    src="/logos/chat.webp"
-                    alt=""
-                    width={56}
-                    height={56}
-                    className="size-14 object-contain opacity-90"
-                  />
-                  <p className="text-sm font-medium text-foreground">
-                    {showPinnedOnly ? "No pinned messages in this channel" : "No messages yet"}
-                  </p>
-                  {!showPinnedOnly && (
-                    <p className="max-w-sm text-xs text-muted-foreground">
-                      Start the conversation below — mention an agent with @handle once added to
-                      this room.
+                    ))}
+                  </div>
+                ) : visibleMessages.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+                    <img
+                      src="/logos/chat.webp"
+                      alt=""
+                      width={56}
+                      height={56}
+                      className="size-14 object-contain opacity-90"
+                    />
+                    <p className="text-sm font-medium text-foreground">
+                      {showPinnedOnly ? "No pinned messages in this channel" : "No messages yet"}
                     </p>
-                  )}
-                  {showPinnedOnly && (
-                    <Button variant="outline" size="sm" onClick={() => setShowPinnedOnly(false)}>
-                      Show all messages
-                    </Button>
-                  )}
-                </div>
-              ) : (
-                visibleMessages.map((msg) => {
-                  const reactions = getMessageReactions(msg);
-                  const replyCount = getDisplayedReplyCount(msg);
-                  const isPinned = isMessagePinned(msg, pinnedMessageIds);
-                  const isThreadOpen = activeThreadRootId === msg.id;
-                  const isPickerOpen = pickerMessageId === msg.id;
-                  const isEditing = editingMessageId === msg.id;
-                  const allowEdit = canEditMessage(msg);
-                  const allowDelete = canDeleteMessage(msg);
+                    {!showPinnedOnly && (
+                      <p className="max-w-sm text-xs text-muted-foreground">
+                        Start the conversation below — mention an agent with @handle once added to
+                        this room.
+                      </p>
+                    )}
+                    {showPinnedOnly && (
+                      <Button variant="outline" size="sm" onClick={() => setShowPinnedOnly(false)}>
+                        Show all messages
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  visibleMessages.map((msg) => {
+                    const reactions = getMessageReactions(msg);
+                    const replyCount = getDisplayedReplyCount(msg);
+                    const isPinned = isMessagePinned(msg, pinnedMessageIds);
+                    const isThreadOpen = activeThreadRootId === msg.id;
+                    const isPickerOpen = pickerMessageId === msg.id;
+                    const isEditing = editingMessageId === msg.id;
+                    const allowEdit = canEditMessage(msg);
+                    const allowDelete = canDeleteMessage(msg);
 
-                  return (
-                    <article
-                      key={msg.id}
-                      className={cn(
-                        "group relative flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors duration-100",
-                        isThreadOpen
-                          ? "bg-accent/45 ring-1 ring-primary/30"
-                          : isPinned
-                            ? "bg-accent/25 ring-1 ring-primary/20"
-                            : "hover:bg-muted/35",
-                      )}
-                    >
-                      <div
+                    return (
+                      <article
+                        key={msg.id}
                         className={cn(
-                          "flex size-9 shrink-0 items-center justify-center rounded-lg text-xs font-semibold",
-                          msg.authorType === "agent"
-                            ? "bg-accent text-primary ring-1 ring-primary/25"
-                            : "bg-secondary text-secondary-foreground",
+                          "group relative flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors duration-100",
+                          isThreadOpen
+                            ? "bg-accent/45 ring-1 ring-primary/30"
+                            : isPinned
+                              ? "bg-accent/25 ring-1 ring-primary/20"
+                              : "hover:bg-muted/35",
                         )}
                       >
-                        {msg.authorType === "agent" ? (
-                          <Bot className="size-4" aria-hidden="true" />
-                        ) : (
-                          getInitials(msg.authorName)
-                        )}
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-foreground">
-                            {msg.authorName}
-                          </span>
-                          <span className="text-xs text-muted-foreground">@{msg.authorHandle}</span>
-                          {msg.authorType === "agent" && <Badge tone="primary">Agent</Badge>}
-                          {isPinned && (
-                            <Badge tone="info">
-                              <Pin className="size-3" aria-hidden="true" />
-                              Pinned
-                            </Badge>
-                          )}
-                          <span className="text-xs tabular-nums text-muted-foreground">
-                            {new Date(msg.createdAt).toLocaleTimeString([], {
-                              hour: "numeric",
-                              minute: "2-digit",
-                            })}
-                          </span>
-                          {msg.editedAt && (
-                            <span className="text-[11px] text-muted-foreground">(edited)</span>
-                          )}
-                        </div>
-
-                        {isEditing ? (
-                          <div className="mt-2 space-y-2">
-                            <input
-                              type="text"
-                              value={editingDraft}
-                              aria-label="Edit message body"
-                              onChange={(e) => setEditingDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") {
-                                  cancelEditMessage();
-                                } else if (e.key === "Enter" && !e.shiftKey) {
-                                  e.preventDefault();
-                                  void saveEditMessage(msg);
-                                }
-                              }}
-                              className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground focus:border-ring focus:outline-none"
-                            />
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Button
-                                type="button"
-                                variant="primary"
-                                size="sm"
-                                className="min-h-11"
-                                disabled={editingSaving || !editingDraft.trim()}
-                                onClick={() => void saveEditMessage(msg)}
-                              >
-                                <Check className="size-3.5" aria-hidden="true" />
-                                <span>{editingSaving ? "Saving…" : "Save"}</span>
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="min-h-11"
-                                disabled={editingSaving}
-                                onClick={cancelEditMessage}
-                              >
-                                Cancel
-                              </Button>
-                            </div>
-                          </div>
-                        ) : (
-                          <p className="mt-1 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                            {renderFormattedBody(msg.body)}
-                          </p>
-                        )}
-
-                        {/* Quick Emoji Picker */}
-                        {isPickerOpen && (
-                          <div
-                            role="toolbar"
-                            aria-label="Quick reactions"
-                            className="mt-2 inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1 shadow-xs"
-                          >
-                            {QUICK_REACTIONS.map((emoji) => (
-                              <button
-                                key={emoji}
-                                type="button"
-                                aria-label={`React with ${emoji}`}
-                                onClick={() => void handleToggleReaction(msg, emoji)}
-                                className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent"
-                              >
-                                {emoji}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        {/* Reaction Chips & Thread Reply Count */}
-                        {(reactions.length > 0 || replyCount > 0) && (
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            {reactions.map((r) => (
-                              <button
-                                key={r.emoji}
-                                type="button"
-                                aria-pressed={r.reactedByMe}
-                                aria-label={`Toggle ${r.emoji} reaction (${r.count})`}
-                                onClick={() => void handleToggleReaction(msg, r.emoji)}
-                                className={cn(
-                                  "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
-                                  r.reactedByMe
-                                    ? "border-primary/40 bg-accent text-primary"
-                                    : "border-border bg-muted/60 text-foreground hover:bg-muted",
-                                )}
-                              >
-                                <span>{r.emoji}</span>
-                                <span className="tabular-nums">{r.count}</span>
-                              </button>
-                            ))}
-                            {replyCount > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => setActiveThreadRootId(msg.id)}
-                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
-                              >
-                                <MessageSquare className="size-3.5" aria-hidden="true" />
-                                <span className="tabular-nums">
-                                  {replyCount} {replyCount === 1 ? "reply" : "replies"}
-                                </span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Message Quick Actions: quiet ghost row below body on mobile, floating hover pill top-right on sm+ */}
                         <div
                           className={cn(
-                            "mt-1 flex flex-wrap items-center gap-0.5 sm:absolute sm:end-2 sm:top-1.5 sm:z-10 sm:mt-0 sm:flex-nowrap sm:rounded-lg sm:border sm:border-border sm:bg-card/95 sm:p-0.5 sm:shadow-xs sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
-                            isPickerOpen && "sm:opacity-100",
+                            "flex size-9 shrink-0 items-center justify-center rounded-lg text-xs font-semibold",
+                            msg.authorType === "agent"
+                              ? "bg-accent text-primary ring-1 ring-primary/25"
+                              : "bg-secondary text-secondary-foreground",
                           )}
                         >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPickerMessageId((current) => (current === msg.id ? null : msg.id))
-                            }
-                            aria-label="Add reaction"
-                            aria-expanded={isPickerOpen}
-                            className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
-                          >
-                            <SmilePlus className="size-3.5" aria-hidden="true" />
-                            <span>+ React</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMembersOpen(false);
-                              setActiveThreadRootId(msg.id);
-                            }}
-                            className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
-                          >
-                            <MessageSquare className="size-3.5" aria-hidden="true" />
-                            <span>Reply in thread</span>
-                          </button>
-                          <button
-                            type="button"
-                            aria-pressed={isPinned}
-                            aria-label={isPinned ? "Unpin message" : "Pin message"}
-                            onClick={() => void handleTogglePin(msg)}
-                            className={cn(
-                              "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors duration-150 sm:min-h-8",
-                              isPinned
-                                ? "bg-accent text-primary"
-                                : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                            )}
-                          >
-                            <Pin className="size-3.5" aria-hidden="true" />
-                            <span>{isPinned ? "Pinned" : "Pin"}</span>
-                          </button>
-                          {allowEdit && (
-                            <button
-                              type="button"
-                              aria-label="Edit message"
-                              onClick={() => startEditMessage(msg)}
-                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
-                            >
-                              <Edit3 className="size-3.5" aria-hidden="true" />
-                              <span>Edit</span>
-                            </button>
-                          )}
-                          {allowDelete && (
-                            <button
-                              type="button"
-                              aria-label="Delete message"
-                              disabled={deletingMessageId === msg.id}
-                              onClick={() => void handleDeleteMessage(msg)}
-                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50 sm:min-h-8"
-                            >
-                              <Trash2 className="size-3.5" aria-hidden="true" />
-                              <span>Delete</span>
-                            </button>
+                          {msg.authorType === "agent" ? (
+                            <Bot className="size-4" aria-hidden="true" />
+                          ) : (
+                            getInitials(msg.authorName)
                           )}
                         </div>
-                      </div>
-                    </article>
-                  );
-                })
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-foreground">
+                              {msg.authorName}
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              @{msg.authorHandle}
+                            </span>
+                            {msg.authorType === "agent" && <Badge tone="primary">Agent</Badge>}
+                            {isPinned && (
+                              <Badge tone="info">
+                                <Pin className="size-3" aria-hidden="true" />
+                                Pinned
+                              </Badge>
+                            )}
+                            <span className="text-xs tabular-nums text-muted-foreground">
+                              {new Date(msg.createdAt).toLocaleTimeString([], {
+                                hour: "numeric",
+                                minute: "2-digit",
+                              })}
+                            </span>
+                            {msg.editedAt && (
+                              <span className="text-[11px] text-muted-foreground">(edited)</span>
+                            )}
+                          </div>
+
+                          {isEditing ? (
+                            <div className="mt-2 space-y-2">
+                              <textarea
+                                rows={2}
+                                value={editingDraft}
+                                aria-label="Edit message body"
+                                onChange={(e) => {
+                                  setEditingDraft(e.target.value);
+                                  resizeAutoTextarea(e.currentTarget, 180);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    cancelEditMessage();
+                                  } else if (
+                                    e.key === "Enter" &&
+                                    !e.shiftKey &&
+                                    !e.nativeEvent.isComposing
+                                  ) {
+                                    e.preventDefault();
+                                    void saveEditMessage(msg);
+                                  }
+                                }}
+                                className="min-h-11 max-h-44 w-full resize-none rounded-lg border border-input bg-background px-3 py-2.5 text-base leading-relaxed text-foreground focus:border-ring focus:outline-none md:text-sm"
+                              />
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  type="button"
+                                  variant="primary"
+                                  size="sm"
+                                  className="min-h-11"
+                                  disabled={editingSaving || !editingDraft.trim()}
+                                  onClick={() => void saveEditMessage(msg)}
+                                >
+                                  <Check className="size-3.5" aria-hidden="true" />
+                                  <span>{editingSaving ? "Saving…" : "Save"}</span>
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="min-h-11"
+                                  disabled={editingSaving}
+                                  onClick={cancelEditMessage}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <ChatMessageBody content={msg.body} />
+                          )}
+
+                          {/* Quick Emoji Picker */}
+                          {isPickerOpen && (
+                            <div
+                              role="toolbar"
+                              aria-label="Quick reactions"
+                              className="mt-2 inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1 shadow-xs"
+                            >
+                              {QUICK_REACTIONS.map((emoji) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  aria-label={`React with ${emoji}`}
+                                  onClick={() => void handleToggleReaction(msg, emoji)}
+                                  className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent"
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Reaction Chips & Thread Reply Count */}
+                          {(reactions.length > 0 || replyCount > 0) && (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              {reactions.map((r) => (
+                                <button
+                                  key={r.emoji}
+                                  type="button"
+                                  aria-pressed={r.reactedByMe}
+                                  aria-label={`Toggle ${r.emoji} reaction (${r.count})`}
+                                  onClick={() => void handleToggleReaction(msg, r.emoji)}
+                                  className={cn(
+                                    "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                                    r.reactedByMe
+                                      ? "border-primary/40 bg-accent text-primary"
+                                      : "border-border bg-muted/60 text-foreground hover:bg-muted",
+                                  )}
+                                >
+                                  <span>{r.emoji}</span>
+                                  <span className="tabular-nums">{r.count}</span>
+                                </button>
+                              ))}
+                              {replyCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveThreadRootId(msg.id)}
+                                  className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
+                                >
+                                  <MessageSquare className="size-3.5" aria-hidden="true" />
+                                  <span className="tabular-nums">
+                                    {replyCount} {replyCount === 1 ? "reply" : "replies"}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Message Quick Actions: quiet ghost row below body on mobile, floating hover pill top-right on sm+ */}
+                          <div
+                            className={cn(
+                              "mt-1 flex flex-wrap items-center gap-0.5 sm:absolute sm:end-2 sm:top-1.5 sm:z-10 sm:mt-0 sm:flex-nowrap sm:rounded-lg sm:border sm:border-border sm:bg-card/95 sm:p-0.5 sm:shadow-xs sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
+                              isPickerOpen && "sm:opacity-100",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPickerMessageId((current) =>
+                                  current === msg.id ? null : msg.id,
+                                )
+                              }
+                              aria-label="Add reaction"
+                              aria-expanded={isPickerOpen}
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                            >
+                              <SmilePlus className="size-3.5" aria-hidden="true" />
+                              <span>+ React</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMembersOpen(false);
+                                setActiveThreadRootId(msg.id);
+                              }}
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                            >
+                              <MessageSquare className="size-3.5" aria-hidden="true" />
+                              <span>Reply in thread</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={isPinned}
+                              aria-label={isPinned ? "Unpin message" : "Pin message"}
+                              onClick={() => void handleTogglePin(msg)}
+                              className={cn(
+                                "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors duration-150 sm:min-h-8",
+                                isPinned
+                                  ? "bg-accent text-primary"
+                                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                              )}
+                            >
+                              <Pin className="size-3.5" aria-hidden="true" />
+                              <span>{isPinned ? "Pinned" : "Pin"}</span>
+                            </button>
+                            {allowEdit && (
+                              <button
+                                type="button"
+                                aria-label="Edit message"
+                                onClick={() => startEditMessage(msg)}
+                                className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                              >
+                                <Edit3 className="size-3.5" aria-hidden="true" />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            {allowDelete && (
+                              <button
+                                type="button"
+                                aria-label="Delete message"
+                                disabled={deletingMessageId === msg.id}
+                                onClick={() => void handleDeleteMessage(msg)}
+                                className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50 sm:min-h-8"
+                              >
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Jump to latest button when scrolled up reading history */}
+              {scrolledUp && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-10 flex justify-center px-3">
+                  <button
+                    type="button"
+                    onClick={() => scrollToLatest("smooth")}
+                    className="pointer-events-auto inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/95 px-3 text-xs font-medium text-foreground shadow-sm backdrop-blur-xs transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <ArrowDown className="size-3.5 text-primary" aria-hidden="true" />
+                    <span>Jump to latest</span>
+                  </button>
+                </div>
               )}
             </div>
 
-            {/* Composer */}
-            <form onSubmit={handleSubmit} className="shrink-0 border-t border-border p-2.5 sm:p-3">
+            {/* Pinned Always-Visible Multiline Markdown Composer */}
+            <form
+              onSubmit={handleSubmit}
+              className="shrink-0 border-t border-border bg-card p-2.5 sm:p-3"
+            >
               {activeChannel.archived ? (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
                   <span className="flex items-center gap-2">
@@ -1950,24 +2062,41 @@ export function ChatView({
                   </span>
                 </div>
               ) : (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}…`}
-                    aria-label="Message input"
-                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-                  />
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="touch"
-                    disabled={!draft.trim() || sending}
-                  >
-                    <Send className="size-4" aria-hidden="true" />
-                    <span>Send</span>
-                  </Button>
+                <div>
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      ref={composerRef}
+                      rows={1}
+                      value={draft}
+                      onChange={(e) => {
+                        setDraft(e.target.value);
+                        resizeAutoTextarea(e.currentTarget);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          e.currentTarget.form?.requestSubmit();
+                        }
+                      }}
+                      placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}…`}
+                      aria-label="Message input"
+                      className="min-h-11 max-h-36 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-3.5 py-2.5 text-base leading-snug text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none md:text-sm"
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="touch"
+                      className="shrink-0"
+                      disabled={!draft.trim() || sending}
+                    >
+                      <Send className="size-4" aria-hidden="true" />
+                      <span>Send</span>
+                    </Button>
+                  </div>
+                  <p className="mt-1 hidden text-[11px] text-muted-foreground sm:block">
+                    Markdown supported · <kbd className="font-mono">Enter</kbd> to send ·{" "}
+                    <kbd className="font-mono">Shift+Enter</kbd> for newline
+                  </p>
                 </div>
               )}
             </form>
@@ -1986,7 +2115,7 @@ export function ChatView({
                 aria-label="Thread replies"
                 className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none"
               >
-                <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-semibold text-foreground">Thread</h3>
                     <p className="truncate text-xs text-muted-foreground">
@@ -2021,9 +2150,7 @@ export function ChatView({
                         {activeThreadRoot.editedAt ? " (edited)" : ""}
                       </span>
                     </div>
-                    <p className="mt-1.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                      {renderFormattedBody(activeThreadRoot.body)}
-                    </p>
+                    <ChatMessageBody content={activeThreadRoot.body} />
                   </div>
 
                   <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -2106,19 +2233,26 @@ export function ChatView({
 
                               {isReplyEditing ? (
                                 <div className="mt-1.5 space-y-1.5">
-                                  <input
-                                    type="text"
+                                  <textarea
+                                    rows={2}
                                     value={editingDraft}
                                     aria-label="Edit reply body"
-                                    onChange={(e) => setEditingDraft(e.target.value)}
+                                    onChange={(e) => {
+                                      setEditingDraft(e.target.value);
+                                      resizeAutoTextarea(e.currentTarget, 144);
+                                    }}
                                     onKeyDown={(e) => {
                                       if (e.key === "Escape") cancelEditMessage();
-                                      if (e.key === "Enter" && !e.shiftKey) {
+                                      if (
+                                        e.key === "Enter" &&
+                                        !e.shiftKey &&
+                                        !e.nativeEvent.isComposing
+                                      ) {
                                         e.preventDefault();
                                         void saveEditMessage(reply);
                                       }
                                     }}
-                                    className="min-h-10 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                                    className="min-h-11 max-h-36 w-full resize-none rounded-lg border border-input bg-background px-2.5 py-2 text-base leading-relaxed text-foreground md:text-sm"
                                   />
                                   <div className="flex gap-1.5">
                                     <Button
@@ -2141,9 +2275,7 @@ export function ChatView({
                                   </div>
                                 </div>
                               ) : (
-                                <p className="mt-0.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                                  {renderFormattedBody(reply.body)}
-                                </p>
+                                <ChatMessageBody content={reply.body} />
                               )}
 
                               {replyReactions.length > 0 && (
@@ -2175,20 +2307,34 @@ export function ChatView({
                   )}
                 </div>
 
-                <form onSubmit={handleThreadSubmit} className="border-t border-border p-3">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
+                <form
+                  onSubmit={handleThreadSubmit}
+                  className="shrink-0 border-t border-border bg-card p-3"
+                >
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      ref={threadComposerRef}
+                      rows={1}
                       value={threadDraft}
-                      onChange={(e) => setThreadDraft(e.target.value)}
+                      onChange={(e) => {
+                        setThreadDraft(e.target.value);
+                        resizeAutoTextarea(e.currentTarget, 120);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          e.currentTarget.form?.requestSubmit();
+                        }
+                      }}
                       placeholder="Reply in thread…"
                       aria-label="Thread reply input"
-                      className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                      className="min-h-11 max-h-32 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-3 py-2.5 text-base leading-snug text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none md:text-sm"
                     />
                     <Button
                       type="submit"
                       variant="primary"
                       size="touch"
+                      className="shrink-0"
                       disabled={!threadDraft.trim() || threadSending}
                     >
                       <Send className="size-4" aria-hidden="true" />
@@ -2213,7 +2359,7 @@ export function ChatView({
                 aria-label="Channel members"
                 className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none"
               >
-                <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-semibold text-foreground">
                       Channel Members

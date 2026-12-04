@@ -724,7 +724,7 @@ async function runScenario3() {
   );
 
   // Post a message in #general
-  ab(["fill", 'input[aria-label="Message input"]', CHAT_MESSAGE_TEXT]);
+  ab(["fill", 'textarea[aria-label="Message input"]', CHAT_MESSAGE_TEXT]);
   ab(["click", 'section[aria-label="Conversation"] form button[type="submit"]']);
   await waitForCondition(
     `(document.querySelector('section[aria-label="Conversation"]')?.innerText ?? "").includes(${JSON.stringify(CHAT_MESSAGE_TEXT)})`,
@@ -1143,7 +1143,7 @@ async function runScenario8(baseUrl) {
     if (check.width === 390 && check.path === "/") {
       ab(["open", `${baseUrl}/chat`]);
       await waitForCondition(
-        "Boolean(document.querySelector('input[aria-label=\"Message input\"]')) && Boolean(document.querySelector('nav[data-bottom-nav=\"\"]'))",
+        "Boolean(document.querySelector('textarea[aria-label=\"Message input\"]')) && Boolean(document.querySelector('nav[data-bottom-nav=\"\"]'))",
         { timeoutMs: 15_000, label: "/chat mobile composer & bottom nav" },
       );
 
@@ -1155,13 +1155,13 @@ async function runScenario8(baseUrl) {
         `Expected mobile bottom nav visible before focusing input, got ${JSON.stringify(beforeFocus)}`,
       );
 
-      ab(["click", 'input[aria-label="Message input"]']);
+      ab(["click", 'textarea[aria-label="Message input"]']);
       await waitForCondition(
         '(() => { const n = document.querySelector(\'nav[data-bottom-nav=""]\'); return Boolean(n && n.getAttribute("data-keyboard-hidden") === "true" && Math.round(n.getBoundingClientRect().height) === 0); })()',
         { timeoutMs: 5_000, label: "mobile bottom nav hidden while typing" },
       );
 
-      ab(["eval", "document.querySelector('input[aria-label=\"Message input\"]')?.blur()"]);
+      ab(["eval", "document.querySelector('textarea[aria-label=\"Message input\"]')?.blur()"]);
       await waitForCondition(
         '(() => { const n = document.querySelector(\'nav[data-bottom-nav=""]\'); return Boolean(n && n.getAttribute("data-keyboard-hidden") === "false" && Math.round(n.getBoundingClientRect().height) > 0); })()',
         { timeoutMs: 5_000, label: "mobile bottom nav restored after blur" },
