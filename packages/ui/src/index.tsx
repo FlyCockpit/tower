@@ -39,7 +39,7 @@ export function Card({
     <div
       data-slot="card"
       className={cn(
-        "rounded-xl border border-border bg-card text-card-foreground shadow-xs",
+        "rounded-xl border border-border bg-card text-card-foreground shadow-2xs dark:shadow-none",
         className,
       )}
       {...props}
@@ -357,7 +357,9 @@ export function SectionHeader({
               {icon}
             </span>
           ) : null}
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">{title}</h2>
+          <h2 className="text-balance text-lg font-semibold tracking-tight text-foreground">
+            {title}
+          </h2>
           {badge}
         </div>
         {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}

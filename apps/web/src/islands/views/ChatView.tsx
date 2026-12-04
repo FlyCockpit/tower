@@ -1374,9 +1374,7 @@ export function ChatView({
         className="flex shrink-0 min-w-0 flex-row items-center gap-1.5 border-b border-border bg-sidebar/60 p-2.5 lg:min-h-0 lg:flex-col lg:items-stretch lg:gap-0 lg:overflow-y-auto lg:border-e lg:border-b-0 lg:p-3"
       >
         <div className="hidden items-center justify-between gap-2 px-1 pb-1.5 lg:flex">
-          <p className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Channels
-          </p>
+          <p className="px-1 text-xs font-medium text-muted-foreground">Channels</p>
           <Button
             variant="ghost"
             size="icon-touch"
@@ -1451,7 +1449,7 @@ export function ChatView({
           <Plus className="size-4" aria-hidden="true" />
         </Button>
 
-        <p className="mt-4 hidden px-2 pb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground lg:block">
+        <p className="mt-4 hidden px-2 pb-1.5 text-xs font-medium text-muted-foreground lg:block">
           Agent DMs
         </p>
         <div className="mt-1 hidden flex-col gap-1 lg:flex">
@@ -1514,23 +1512,24 @@ export function ChatView({
                     </Badge>
                   )}
                   {pinnedCount > 0 && (
-                    <button
-                      type="button"
+                    <Button
+                      variant={showPinnedOnly ? "secondary" : "ghost"}
+                      size="sm"
                       onClick={() => setShowPinnedOnly((v) => !v)}
                       className={cn(
-                        "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                        "h-auto min-h-11 shrink-0 whitespace-nowrap tabular-nums sm:min-h-9",
                         showPinnedOnly
-                          ? "border-primary/35 bg-accent text-primary"
-                          : "border-border bg-muted/60 text-muted-foreground hover:text-foreground",
+                          ? "text-primary"
+                          : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      <Pin className="size-3" aria-hidden="true" />
+                      <Pin className="size-3.5" aria-hidden="true" />
                       <span>
                         {showPinnedOnly
                           ? `Showing Pinned (${pinnedCount})`
                           : `${pinnedCount} Pinned`}
                       </span>
-                    </button>
+                    </Button>
                   )}
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{activeChannel.topic}</p>
@@ -1543,9 +1542,12 @@ export function ChatView({
               <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] sm:w-auto sm:flex-wrap sm:gap-2 sm:overflow-visible [&::-webkit-scrollbar]:hidden">
                 {activeChannel.kind !== "dm" && (
                   <Button
-                    variant={membersOpen ? "secondary" : "outline"}
+                    variant={membersOpen ? "secondary" : "ghost"}
                     size="sm"
-                    className="min-h-11 shrink-0 whitespace-nowrap"
+                    className={cn(
+                      "h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9",
+                      !membersOpen && "text-muted-foreground hover:text-foreground",
+                    )}
                     onClick={() => {
                       setMembersOpen((open) => {
                         const next = !open;
@@ -1560,9 +1562,9 @@ export function ChatView({
                 )}
                 {activeChannel.kind !== "dm" && (
                   <Button
-                    variant="outline"
+                    variant="ghost"
                     size="sm"
-                    className="min-h-11 shrink-0 whitespace-nowrap"
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground sm:min-h-9"
                     aria-label="Channel settings"
                     onClick={() => openChannelSettingsModal(activeChannel)}
                   >
@@ -1571,9 +1573,9 @@ export function ChatView({
                   </Button>
                 )}
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
-                  className="min-h-11 shrink-0 whitespace-nowrap"
+                  className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground sm:min-h-9"
                   onClick={() => setInviteOpen(true)}
                 >
                   <UserPlus className="size-3.5" aria-hidden="true" />
@@ -1583,7 +1585,7 @@ export function ChatView({
                   <Button
                     variant="primary"
                     size="sm"
-                    className="min-h-11 shrink-0 whitespace-nowrap"
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9"
                     onClick={() => {
                       if (activeChannel.activeHuddleId) {
                         onJoinMeeting(activeChannel.activeHuddleId);
@@ -1597,7 +1599,7 @@ export function ChatView({
                   <Button
                     variant="secondary"
                     size="sm"
-                    className="min-h-11 shrink-0 whitespace-nowrap"
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9"
                     onClick={() => void onStartHuddle(activeChannel)}
                   >
                     <Headphones className="size-3.5" aria-hidden="true" />
@@ -1641,13 +1643,34 @@ export function ChatView({
             </div>
 
             {/* Messages */}
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-3 sm:p-4">
               {loadingChannelId === activeChannel.id && visibleMessages.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-                  <MessageSquare className="size-8 text-muted-foreground" aria-hidden="true" />
-                  <p className="text-sm font-medium text-muted-foreground">
-                    Loading channel history…
-                  </p>
+                <div role="status" className="space-y-4 py-2">
+                  <span className="sr-only">Loading channel history…</span>
+                  {[
+                    { id: "msg-skel-1", nameW: "w-28", line1W: "w-11/12", line2W: "w-2/3" },
+                    { id: "msg-skel-2", nameW: "w-36", line1W: "w-4/5", line2W: null },
+                    { id: "msg-skel-3", nameW: "w-24", line1W: "w-full", line2W: "w-3/4" },
+                    { id: "msg-skel-4", nameW: "w-32", line1W: "w-5/6", line2W: "w-1/2" },
+                  ].map((skel) => (
+                    <div key={skel.id} className="flex items-start gap-3 px-2.5 py-1.5">
+                      <div className="size-9 shrink-0 animate-pulse rounded-lg bg-muted" />
+                      <div className="min-w-0 flex-1 space-y-2 pt-0.5">
+                        <div className="flex items-center gap-2">
+                          <div className={cn("h-3.5 animate-pulse rounded bg-muted", skel.nameW)} />
+                          <div className="h-3 w-14 animate-pulse rounded bg-muted/70" />
+                        </div>
+                        <div
+                          className={cn("h-3.5 animate-pulse rounded bg-muted/85", skel.line1W)}
+                        />
+                        {skel.line2W && (
+                          <div
+                            className={cn("h-3.5 animate-pulse rounded bg-muted/65", skel.line2W)}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : visibleMessages.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -1656,11 +1679,17 @@ export function ChatView({
                     alt=""
                     width={56}
                     height={56}
-                    className="size-14 object-contain"
+                    className="size-14 object-contain opacity-90"
                   />
                   <p className="text-sm font-medium text-foreground">
                     {showPinnedOnly ? "No pinned messages in this channel" : "No messages yet"}
                   </p>
+                  {!showPinnedOnly && (
+                    <p className="max-w-sm text-xs text-muted-foreground">
+                      Start the conversation below — mention an agent with @handle once added to
+                      this room.
+                    </p>
+                  )}
                   {showPinnedOnly && (
                     <Button variant="outline" size="sm" onClick={() => setShowPinnedOnly(false)}>
                       Show all messages
@@ -1682,12 +1711,12 @@ export function ChatView({
                     <article
                       key={msg.id}
                       className={cn(
-                        "flex items-start gap-3 rounded-xl border p-3 transition-colors duration-150",
+                        "group relative flex items-start gap-3 rounded-lg px-2.5 py-2 transition-colors duration-100",
                         isThreadOpen
-                          ? "border-primary/35 bg-accent/45"
+                          ? "bg-accent/45 ring-1 ring-primary/30"
                           : isPinned
-                            ? "border-primary/25 bg-accent/25"
-                            : "border-transparent hover:border-border hover:bg-muted/35",
+                            ? "bg-accent/25 ring-1 ring-primary/20"
+                            : "hover:bg-muted/35",
                       )}
                     >
                       <div
@@ -1706,98 +1735,27 @@ export function ChatView({
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold text-foreground">
-                              {msg.authorName}
-                            </span>
-                            <span className="text-xs text-muted-foreground">
-                              @{msg.authorHandle}
-                            </span>
-                            {msg.authorType === "agent" && <Badge tone="primary">Agent</Badge>}
-                            {isPinned && (
-                              <Badge tone="info">
-                                <Pin className="size-3" aria-hidden="true" />
-                                Pinned
-                              </Badge>
-                            )}
-                            <span className="text-xs text-muted-foreground">
-                              {new Date(msg.createdAt).toLocaleTimeString([], {
-                                hour: "numeric",
-                                minute: "2-digit",
-                              })}
-                            </span>
-                            {msg.editedAt && (
-                              <span className="text-[11px] text-muted-foreground">(edited)</span>
-                            )}
-                          </div>
-
-                          {/* Compact Message Quick Actions */}
-                          <div className="flex flex-wrap items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPickerMessageId((current) =>
-                                  current === msg.id ? null : msg.id,
-                                )
-                              }
-                              aria-label="Add reaction"
-                              aria-expanded={isPickerOpen}
-                              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
-                            >
-                              <SmilePlus className="size-3.5" aria-hidden="true" />
-                              <span>+ React</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMembersOpen(false);
-                                setActiveThreadRootId(msg.id);
-                              }}
-                              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
-                            >
-                              <MessageSquare className="size-3.5" aria-hidden="true" />
-                              <span>Reply in thread</span>
-                            </button>
-                            <button
-                              type="button"
-                              aria-pressed={isPinned}
-                              aria-label={isPinned ? "Unpin message" : "Pin message"}
-                              onClick={() => void handleTogglePin(msg)}
-                              className={cn(
-                                "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
-                                isPinned
-                                  ? "border-primary/35 bg-accent text-primary"
-                                  : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
-                              )}
-                            >
-                              <Pin className="size-3.5" aria-hidden="true" />
-                              <span>{isPinned ? "Pinned" : "Pin"}</span>
-                            </button>
-                            {allowEdit && (
-                              <button
-                                type="button"
-                                aria-label="Edit message"
-                                onClick={() => startEditMessage(msg)}
-                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
-                              >
-                                <Edit3 className="size-3.5" aria-hidden="true" />
-                                <span>Edit</span>
-                              </button>
-                            )}
-                            {allowDelete && (
-                              <button
-                                type="button"
-                                aria-label="Delete message"
-                                disabled={deletingMessageId === msg.id}
-                                onClick={() => void handleDeleteMessage(msg)}
-                                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50"
-                              >
-                                <Trash2 className="size-3.5" aria-hidden="true" />
-                                <span>Delete</span>
-                              </button>
-                            )}
-                          </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-foreground">
+                            {msg.authorName}
+                          </span>
+                          <span className="text-xs text-muted-foreground">@{msg.authorHandle}</span>
+                          {msg.authorType === "agent" && <Badge tone="primary">Agent</Badge>}
+                          {isPinned && (
+                            <Badge tone="info">
+                              <Pin className="size-3" aria-hidden="true" />
+                              Pinned
+                            </Badge>
+                          )}
+                          <span className="text-xs tabular-nums text-muted-foreground">
+                            {new Date(msg.createdAt).toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                          {msg.editedAt && (
+                            <span className="text-[11px] text-muted-foreground">(edited)</span>
+                          )}
                         </div>
 
                         {isEditing ? (
@@ -1886,7 +1844,7 @@ export function ChatView({
                                 )}
                               >
                                 <span>{r.emoji}</span>
-                                <span>{r.count}</span>
+                                <span className="tabular-nums">{r.count}</span>
                               </button>
                             ))}
                             {replyCount > 0 && (
@@ -1896,13 +1854,83 @@ export function ChatView({
                                 className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
                               >
                                 <MessageSquare className="size-3.5" aria-hidden="true" />
-                                <span>
+                                <span className="tabular-nums">
                                   {replyCount} {replyCount === 1 ? "reply" : "replies"}
                                 </span>
                               </button>
                             )}
                           </div>
                         )}
+
+                        {/* Message Quick Actions: quiet ghost row below body on mobile, floating hover pill top-right on sm+ */}
+                        <div
+                          className={cn(
+                            "mt-1 flex flex-wrap items-center gap-0.5 sm:absolute sm:end-2 sm:top-1.5 sm:z-10 sm:mt-0 sm:flex-nowrap sm:rounded-lg sm:border sm:border-border sm:bg-card/95 sm:p-0.5 sm:shadow-xs sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
+                            isPickerOpen && "sm:opacity-100",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPickerMessageId((current) => (current === msg.id ? null : msg.id))
+                            }
+                            aria-label="Add reaction"
+                            aria-expanded={isPickerOpen}
+                            className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                          >
+                            <SmilePlus className="size-3.5" aria-hidden="true" />
+                            <span>+ React</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMembersOpen(false);
+                              setActiveThreadRootId(msg.id);
+                            }}
+                            className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                          >
+                            <MessageSquare className="size-3.5" aria-hidden="true" />
+                            <span>Reply in thread</span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={isPinned}
+                            aria-label={isPinned ? "Unpin message" : "Pin message"}
+                            onClick={() => void handleTogglePin(msg)}
+                            className={cn(
+                              "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors duration-150 sm:min-h-8",
+                              isPinned
+                                ? "bg-accent text-primary"
+                                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                            )}
+                          >
+                            <Pin className="size-3.5" aria-hidden="true" />
+                            <span>{isPinned ? "Pinned" : "Pin"}</span>
+                          </button>
+                          {allowEdit && (
+                            <button
+                              type="button"
+                              aria-label="Edit message"
+                              onClick={() => startEditMessage(msg)}
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                            >
+                              <Edit3 className="size-3.5" aria-hidden="true" />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {allowDelete && (
+                            <button
+                              type="button"
+                              aria-label="Delete message"
+                              disabled={deletingMessageId === msg.id}
+                              onClick={() => void handleDeleteMessage(msg)}
+                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50 sm:min-h-8"
+                            >
+                              <Trash2 className="size-3.5" aria-hidden="true" />
+                              <span>Delete</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </article>
                   );
@@ -1927,7 +1955,7 @@ export function ChatView({
                     type="text"
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`} (mention @triage-bot to wake an agent)...`}
+                    placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}…`}
                     aria-label="Message input"
                     className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
                   />
@@ -1985,7 +2013,7 @@ export function ChatView({
                       <span className="text-xs text-muted-foreground">
                         @{activeThreadRoot.authorHandle}
                       </span>
-                      <span className="ms-auto text-xs text-muted-foreground">
+                      <span className="ms-auto text-xs tabular-nums text-muted-foreground">
                         {new Date(activeThreadRoot.createdAt).toLocaleTimeString([], {
                           hour: "numeric",
                           minute: "2-digit",

@@ -2442,7 +2442,18 @@ export function MailView({
           ))}
 
         {loadingBodyId === msg.id && !msg.textBody && !msg.htmlBody ? (
-          <div className="py-4 text-sm text-muted-foreground">Loading message body…</div>
+          <div role="status" className="space-y-3 py-2">
+            <span className="sr-only">Loading message body…</span>
+            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+            <div className="h-3.5 w-full animate-pulse rounded bg-muted" />
+            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted" />
+            <div className="h-3.5 w-2/3 animate-pulse rounded bg-muted" />
+            <div className="space-y-3 pt-2">
+              <div className="h-3.5 w-full animate-pulse rounded bg-muted/80" />
+              <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/80" />
+              <div className="h-3.5 w-1/2 animate-pulse rounded bg-muted/80" />
+            </div>
+          </div>
         ) : hasHtml && activeView === "html" && msg.htmlBody ? (
           <div className="relative overflow-hidden rounded-lg border border-border bg-card">
             <div className="sr-only">{plainBody}</div>
@@ -2632,7 +2643,7 @@ export function MailView({
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3">
       {/* Top Folder Pill Bar */}
       <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] sm:w-auto sm:flex-1 [&::-webkit-scrollbar]:hidden">
+        <div className="flex w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border border-border bg-muted/55 p-1 [scrollbar-width:none] sm:w-auto sm:flex-1 [&::-webkit-scrollbar]:hidden">
           {displayFolders.map((folder) => {
             const active =
               folder.id === activeFolder ||
@@ -2663,10 +2674,10 @@ export function MailView({
                   setSenderPopoverMsgId(null);
                 }}
                 className={cn(
-                  "inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium no-underline transition-colors duration-150",
+                  "inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-medium no-underline transition-colors duration-150",
                   active
-                    ? "border-primary/30 bg-accent text-primary"
-                    : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
+                    ? "bg-card text-primary shadow-2xs ring-1 ring-border dark:shadow-none"
+                    : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
                 )}
               >
                 {folder.id === "inbox" ? (
@@ -2692,11 +2703,11 @@ export function MailView({
                 )}
                 <span>{folder.name}</span>
                 {folder.unreadCount > 0 ? (
-                  <span className="rounded-full bg-primary px-1.5 py-0.2 text-[10px] font-semibold text-primary-foreground">
+                  <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary-foreground">
                     {folder.unreadCount}
                   </span>
                 ) : showTotalBadge ? (
-                  <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] font-semibold text-muted-foreground">
+                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-muted-foreground">
                     {folder.totalCount}
                   </span>
                 ) : null}
@@ -2840,9 +2851,9 @@ export function MailView({
                 onFocus={() => setSearchFocused(true)}
                 onBlur={() => window.setTimeout(() => setSearchFocused(false), 180)}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search mail (from:, is:unread, has:attachment)..."
+                placeholder="Search mail…"
                 aria-label="Search mail"
-                className="min-h-11 w-full rounded-lg border border-input bg-background ps-9 pe-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                className="min-h-11 w-full rounded-lg border border-border bg-muted/35 ps-9 pe-3 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus:border-ring focus:bg-background focus:outline-none"
               />
             </label>
 
@@ -2865,7 +2876,7 @@ export function MailView({
                   </button>
                 ))}
                 {search.trim().length > 0 && (
-                  <span className="ms-auto text-[11px] text-muted-foreground">
+                  <span className="ms-auto text-[11px] tabular-nums text-muted-foreground">
                     {searchLoading ? "Searching…" : `${filtered.length} hit(s)`}
                   </span>
                 )}
@@ -2884,7 +2895,7 @@ export function MailView({
                     aria-label="Select all visible messages"
                     className="size-4 cursor-pointer rounded border-input accent-primary"
                   />
-                  <span>
+                  <span className="tabular-nums">
                     {activeBulkIds.length > 0
                       ? `${activeBulkIds.length} of ${filtered.length} selected`
                       : `Select all visible (${filtered.length})`}
@@ -3023,8 +3034,24 @@ export function MailView({
           <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
             {isDraftsView ? (
               draftsLoading ? (
-                <div className="flex flex-col items-center justify-center px-6 py-16 text-center text-xs text-muted-foreground">
-                  Loading saved drafts…
+                <div role="status" className="divide-y divide-border">
+                  <span className="sr-only">Loading saved drafts…</span>
+                  {["draft-skel-1", "draft-skel-2", "draft-skel-3", "draft-skel-4"].map((key) => (
+                    <div key={key} className="flex items-start justify-between gap-3 p-3">
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="h-3.5 w-36 animate-pulse rounded bg-muted" />
+                          <div className="h-3 w-12 animate-pulse rounded bg-muted" />
+                        </div>
+                        <div className="h-3.5 w-48 animate-pulse rounded bg-muted/80" />
+                        <div className="h-3 w-full animate-pulse rounded bg-muted/60" />
+                      </div>
+                      <div className="flex shrink-0 flex-col gap-1.5">
+                        <div className="h-8 w-16 animate-pulse rounded-md bg-muted" />
+                        <div className="h-8 w-16 animate-pulse rounded-md bg-muted/70" />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : drafts.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center">
@@ -3033,6 +3060,12 @@ export function MailView({
                   <p className="text-xs text-muted-foreground">
                     Drafts autosave automatically while you compose.
                   </p>
+                  <div className="mt-2">
+                    <Button variant="outline" size="touch" onClick={() => onOpenCompose()}>
+                      <PenSquare className="size-4" aria-hidden="true" />
+                      <span>Compose</span>
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 drafts.map((draft) => {
@@ -3058,7 +3091,7 @@ export function MailView({
                           <span className="truncate text-sm font-semibold text-foreground">
                             {draft.to.length > 0 ? `To: ${draft.to.join(", ")}` : "(No recipients)"}
                           </span>
-                          <span className="shrink-0 text-xs text-muted-foreground">
+                          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                             {formatTime(draft.updatedAt)}
                           </span>
                         </div>
@@ -3108,6 +3141,21 @@ export function MailView({
                 <p className="text-xs text-muted-foreground">
                   Try clearing your search or switching folders.
                 </p>
+                <div className="mt-2">
+                  {activeFolder === "inbox" ||
+                  activeFolder === "drafts" ||
+                  activeFolder === "sent" ? (
+                    <Button variant="outline" size="touch" onClick={() => onOpenCompose()}>
+                      <PenSquare className="size-4" aria-hidden="true" />
+                      <span>Compose</span>
+                    </Button>
+                  ) : (
+                    <Button variant="outline" size="touch" onClick={() => onSelectFolder("inbox")}>
+                      <Inbox className="size-4" aria-hidden="true" />
+                      <span>Back to Inbox</span>
+                    </Button>
+                  )}
+                </div>
               </div>
             ) : (
               filtered.map((msg) => {
@@ -3172,7 +3220,7 @@ export function MailView({
                         >
                           {msg.direction === "outbound" ? `To: ${msg.to[0]}` : msg.fromName}
                         </span>
-                        <span className="shrink-0 text-xs text-muted-foreground">
+                        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                           {formatTime(msg.receivedAt)}
                         </span>
                       </div>
@@ -3314,15 +3362,18 @@ export function MailView({
               </div>
             )
           ) : !activeMessage ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+            <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-8 text-center">
               <img
                 src="/logos/mail.webp"
                 alt=""
-                width={64}
-                height={64}
-                className="size-16 object-contain"
+                width={48}
+                height={48}
+                className="size-12 object-contain opacity-90"
               />
-              <p className="mt-3 text-sm font-medium text-foreground">Select a message to read</p>
+              <p className="mt-2 text-sm font-medium text-foreground">Select a message to read</p>
+              <p className="max-w-xs text-xs text-muted-foreground">
+                Choose a conversation from the list, or press C to compose a new message.
+              </p>
             </div>
           ) : (
             <>

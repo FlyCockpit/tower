@@ -1151,7 +1151,7 @@ export function AuthSecurityView({
   const cardLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/auth.webp";
 
   return (
-    <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
+    <div className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background">
       {/* Top minimal FlyCockpit bar */}
       <div className="mx-auto flex w-full max-w-md items-center justify-between">
         <a
@@ -1184,7 +1184,7 @@ export function AuthSecurityView({
 
       {/* Centered Auth Card */}
       <div className="mx-auto my-6 w-full max-w-md">
-        <Card className="p-6 shadow-md sm:p-7">
+        <Card className="p-6 shadow-xs sm:p-7 dark:shadow-none">
           {mode === "signin" || mode === "bootstrap" ? (
             <div className="mb-5">
               <div className="flex items-start justify-between gap-3">
@@ -1198,7 +1198,7 @@ export function AuthSecurityView({
                     className="mt-0.5 size-10 shrink-0 rounded-md object-contain"
                   />
                   <div className="min-w-0">
-                    <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                    <h1 className="text-balance text-xl font-semibold tracking-tight text-foreground">
                       {mode === "bootstrap" ? "Operator Bootstrap" : `Sign in to ${brandName}`}
                     </h1>
                     <p className="mt-1 text-xs text-muted-foreground">
@@ -1252,7 +1252,7 @@ export function AuthSecurityView({
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="size-5 text-primary" aria-hidden="true" />
-                  <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  <h1 className="text-balance text-xl font-semibold tracking-tight text-foreground">
                     Enroll Two-Factor Auth
                   </h1>
                 </div>
@@ -1286,7 +1286,7 @@ export function AuthSecurityView({
               </Button>
               <div className="flex items-center gap-2">
                 <KeyRound className="size-5 text-primary" aria-hidden="true" />
-                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                <h1 className="text-balance text-xl font-semibold tracking-tight text-foreground">
                   Forgot Password
                 </h1>
               </div>
@@ -1312,7 +1312,7 @@ export function AuthSecurityView({
               </Button>
               <div className="flex items-center gap-2">
                 <Lock className="size-5 text-primary" aria-hidden="true" />
-                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                <h1 className="text-balance text-xl font-semibold tracking-tight text-foreground">
                   Set a New Password
                 </h1>
               </div>
@@ -1339,7 +1339,7 @@ export function AuthSecurityView({
               </Button>
               <div className="flex items-center gap-2">
                 <ShieldCheck className="size-5 text-primary" aria-hidden="true" />
-                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                <h1 className="text-balance text-xl font-semibold tracking-tight text-foreground">
                   Two-Factor Verification
                 </h1>
               </div>
@@ -1398,7 +1398,7 @@ export function AuthSecurityView({
                   </Button>
                   <a
                     href={redirectTo}
-                    className="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+                    className="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-border bg-card px-3.5 text-sm font-medium text-foreground shadow-2xs transition-colors duration-150 hover:border-foreground/15 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:shadow-none"
                   >
                     Open Workspace
                   </a>
@@ -1592,7 +1592,7 @@ export function AuthSecurityView({
                 variant="outline"
                 size="touch"
                 disabled={busy}
-                className="w-full border-primary/35 hover:border-primary/60"
+                className="w-full"
                 onClick={() => void handlePasskeyFlow("signin")}
               >
                 <Fingerprint className="size-4 text-primary" aria-hidden="true" />
@@ -2080,7 +2080,7 @@ export function AuthSecurityView({
                     onClick={() => void handleSendEmailOtp()}
                   >
                     <RefreshCw className="size-4" aria-hidden="true" />
-                    <span>
+                    <span className="tabular-nums">
                       {emailOtpCooldown > 0
                         ? `Resend code in ${emailOtpCooldown}s`
                         : emailOtpSent

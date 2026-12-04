@@ -12,6 +12,7 @@ import {
   EmptyState,
   Input,
   Modal,
+  SectionHeader,
   Select,
   Switch,
   TabButton,
@@ -2812,7 +2813,22 @@ export function CalendarMeetingsView({
         )}
 
         {loading && items.length === 0 ? (
-          <p className="text-xs text-muted-foreground">Loading recordings…</p>
+          <div role="status" className="space-y-2">
+            <span className="sr-only">Loading recordings…</span>
+            {[0, 1].map((idx) => (
+              <div
+                key={idx}
+                aria-hidden="true"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5"
+              >
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="h-4 w-28 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                  <div className="h-3 w-48 max-w-full animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                </div>
+                <div className="h-11 w-28 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+              </div>
+            ))}
+          </div>
         ) : items.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No recordings archived for this room yet. Start recording during a live call to archive
@@ -2861,7 +2877,7 @@ export function CalendarMeetingsView({
                         <Badge tone="neutral">{rec.transcriptLanguage}</Badge>
                       )}
                     </div>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs tabular-nums text-muted-foreground">
                       Duration: {formatRecordingDuration(rec.durationSeconds)} · Size:{" "}
                       {formatRecordingBytes(rec.sizeBytes)}
                       {rec.startedAt
@@ -2925,9 +2941,10 @@ export function CalendarMeetingsView({
   return (
     <div className="min-w-0 space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          {mode === "meetings" && (
+      <SectionHeader
+        className="flex-col md:flex-row md:items-center"
+        icon={
+          mode === "meetings" ? (
             <img
               src="/logos/webcam.webp"
               alt=""
@@ -2935,51 +2952,51 @@ export function CalendarMeetingsView({
               height={44}
               className="size-11 shrink-0 object-contain"
             />
-          )}
-          <div className="min-w-0">
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">
-              {mode === "calendar" ? "Calendar & Scheduling" : "Cloudflare Realtime Video Calls"}
-            </h2>
-            <p className="text-sm text-muted-foreground">
-              {mode === "calendar"
-                ? "CalDAV-ready scheduling with automatic Tower Video links, sharing grants, free/busy, and iMIP invitations."
-                : "Edge-native WebRTC meetings powered by Cloudflare RealtimeKit + Anycast TURN + MeetingRoomHub Durable Objects."}
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {mode === "calendar" && (
-            <>
-              <Button
-                variant="outline"
-                size="touch"
-                onClick={() => {
-                  setShareTab("grants");
-                  setShareCalendarId(
-                    selectedCalendarId !== "all" ? selectedCalendarId : (calendars[0]?.id ?? ""),
-                  );
-                  setShareModalOpen(true);
-                }}
-              >
-                <Share2 className="size-4" aria-hidden="true" />
-                <span>Share &amp; Free/Busy</span>
-              </Button>
-              <Button variant="primary" size="touch" onClick={() => openCreateEventModal()}>
-                <CalendarPlus className="size-4" aria-hidden="true" />
-                <span>Schedule Event</span>
-              </Button>
-            </>
-          )}
-          <Button
-            variant={mode === "calendar" ? "outline" : "primary"}
-            size="touch"
-            onClick={openCreateMeetingModal}
-          >
-            <Plus className="size-4" aria-hidden="true" />
-            <span>New Video Meeting</span>
-          </Button>
-        </div>
-      </div>
+          ) : (
+            <Calendar className="size-5" />
+          )
+        }
+        title={mode === "calendar" ? "Calendar & Scheduling" : "Cloudflare Realtime Video Calls"}
+        description={
+          mode === "calendar"
+            ? "CalDAV-ready scheduling with automatic Tower Video links, sharing grants, free/busy, and iMIP invitations."
+            : "Edge-native WebRTC meetings powered by Cloudflare RealtimeKit + Anycast TURN + MeetingRoomHub Durable Objects."
+        }
+        actions={
+          <>
+            {mode === "calendar" && (
+              <>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  onClick={() => {
+                    setShareTab("grants");
+                    setShareCalendarId(
+                      selectedCalendarId !== "all" ? selectedCalendarId : (calendars[0]?.id ?? ""),
+                    );
+                    setShareModalOpen(true);
+                  }}
+                >
+                  <Share2 className="size-4" aria-hidden="true" />
+                  <span>Share &amp; Free/Busy</span>
+                </Button>
+                <Button variant="primary" size="touch" onClick={() => openCreateEventModal()}>
+                  <CalendarPlus className="size-4" aria-hidden="true" />
+                  <span>Schedule Event</span>
+                </Button>
+              </>
+            )}
+            <Button
+              variant={mode === "calendar" ? "outline" : "primary"}
+              size="touch"
+              onClick={openCreateMeetingModal}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>New Video Meeting</span>
+            </Button>
+          </>
+        }
+      />
 
       {scheduleBanner && (
         <div
@@ -2994,7 +3011,7 @@ export function CalendarMeetingsView({
             type="button"
             aria-label="Dismiss banner"
             onClick={() => setScheduleBanner(null)}
-            className="inline-flex min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <X className="size-3.5" aria-hidden="true" />
           </button>
@@ -3910,6 +3927,7 @@ export function CalendarMeetingsView({
                     key={view}
                     active={calendarView === view}
                     onClick={() => setCalendarView(view)}
+                    className="px-2.5 sm:px-3.5"
                   >
                     {view[0]?.toUpperCase()}
                     {view.slice(1)}
@@ -3942,7 +3960,7 @@ export function CalendarMeetingsView({
                     <ChevronRight className="size-4" aria-hidden="true" />
                   </Button>
                 </div>
-                <h3 className="text-sm font-semibold text-foreground">
+                <h3 className="text-sm font-semibold tabular-nums text-foreground">
                   {calendarView === "month"
                     ? anchorDate.toLocaleDateString(undefined, { month: "long", year: "numeric" })
                     : calendarView === "week"
@@ -3955,9 +3973,15 @@ export function CalendarMeetingsView({
                         })}
                 </h3>
                 {calendarLoading ? (
-                  <span className="text-xs text-muted-foreground">Syncing…</span>
+                  <span role="status" className="inline-flex items-center gap-1.5">
+                    <span className="sr-only">Syncing calendar events…</span>
+                    <span
+                      aria-hidden="true"
+                      className="h-3.5 w-16 animate-pulse rounded bg-muted motion-reduce:animate-none"
+                    />
+                  </span>
                 ) : (
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-xs tabular-nums text-muted-foreground">
                     {mergedEvents.length} event{mergedEvents.length === 1 ? "" : "s"}
                   </span>
                 )}
@@ -3985,12 +4009,12 @@ export function CalendarMeetingsView({
                       <div
                         key={day.toISOString()}
                         className={cn(
-                          "flex min-h-[3.25rem] flex-col rounded-lg border p-1 sm:min-h-[5.5rem] sm:p-1.5",
+                          "group flex min-h-[3.25rem] flex-col rounded-lg border p-1 sm:min-h-[5.5rem] sm:p-1.5",
                           isToday
-                            ? "border-primary/50 bg-accent/35"
+                            ? "border-primary/40 bg-accent/45"
                             : inCurrentMonth
                               ? "border-border bg-background/60"
-                              : "border-border/40 bg-muted/25 text-muted-foreground",
+                              : "border-border/40 bg-muted/20 text-muted-foreground/70",
                         )}
                       >
                         <div className="flex items-center justify-center sm:justify-between">
@@ -4002,7 +4026,7 @@ export function CalendarMeetingsView({
                               setCalendarView("day");
                             }}
                             className={cn(
-                              "inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-full text-xs font-semibold sm:size-7 sm:min-h-0 sm:min-w-0",
+                              "inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-full text-xs font-semibold tabular-nums transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-7 sm:min-h-0 sm:min-w-0",
                               isToday ? "bg-primary text-primary-foreground" : "hover:bg-muted",
                             )}
                           >
@@ -4012,7 +4036,7 @@ export function CalendarMeetingsView({
                             type="button"
                             aria-label={`Schedule event on ${day.toDateString()}`}
                             onClick={() => openCreateEventModal(day)}
-                            className="hidden size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex"
+                            className="hidden size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:inline-flex sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                           >
                             <Plus className="size-3" aria-hidden="true" />
                           </button>
@@ -4056,7 +4080,7 @@ export function CalendarMeetingsView({
                             );
                           })}
                           {dayEvents.length > 3 && (
-                            <span className="block px-1 text-[10px] font-medium text-muted-foreground">
+                            <span className="block px-1 text-[10px] font-medium tabular-nums text-muted-foreground">
                               +{dayEvents.length - 3} more
                             </span>
                           )}
@@ -4091,7 +4115,9 @@ export function CalendarMeetingsView({
                           <p className="text-[11px] font-medium uppercase text-muted-foreground">
                             {DAY_NAMES[day.getDay()]}
                           </p>
-                          <p className="text-sm font-semibold text-foreground">{day.getDate()}</p>
+                          <p className="text-sm font-semibold tabular-nums text-foreground">
+                            {day.getDate()}
+                          </p>
                         </div>
                         <Button
                           variant="ghost"
@@ -4118,7 +4144,7 @@ export function CalendarMeetingsView({
                               <p className="truncate text-xs font-semibold text-foreground">
                                 {evt.title}
                               </p>
-                              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                              <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
                                 {evt.allDay
                                   ? "All day"
                                   : new Date(evt.startsAt).toLocaleTimeString([], {
@@ -4149,7 +4175,9 @@ export function CalendarMeetingsView({
                 const label = `${hour % 12 === 0 ? 12 : hour % 12}:00 ${hour < 12 ? "AM" : "PM"}`;
                 return (
                   <div key={hour} className="grid grid-cols-[80px_minmax(0,1fr)] gap-3 px-4 py-2.5">
-                    <span className="pt-1 text-xs font-medium text-muted-foreground">{label}</span>
+                    <span className="pt-1 text-xs font-medium tabular-nums text-muted-foreground">
+                      {label}
+                    </span>
                     <div className="min-h-10 space-y-2">
                       {hourEvents.map((evt) => (
                         <div
@@ -4160,7 +4188,7 @@ export function CalendarMeetingsView({
                             <p className="truncate text-sm font-semibold text-foreground">
                               {evt.title}
                             </p>
-                            <p className="text-xs text-muted-foreground">
+                            <p className="text-xs tabular-nums text-muted-foreground">
                               {evt.allDay
                                 ? "All day"
                                 : `${new Date(evt.startsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} – ${new Date(evt.endsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
@@ -4201,7 +4229,27 @@ export function CalendarMeetingsView({
           {/* AGENDA LIST VIEW */}
           {calendarView === "agenda" && (
             <div className="space-y-3">
-              {mergedEvents.length === 0 ? (
+              {calendarLoading && mergedEvents.length === 0 ? (
+                <div role="status" className="space-y-3">
+                  <span className="sr-only">Loading scheduled events…</span>
+                  {[0, 1, 2].map((idx) => (
+                    <Card
+                      key={idx}
+                      aria-hidden="true"
+                      className="flex flex-wrap items-center justify-between gap-4 p-4"
+                    >
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="h-4 w-48 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                        <div className="h-3 w-64 max-w-full animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="h-11 w-20 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+                        <div className="size-11 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+                      </div>
+                    </Card>
+                  ))}
+                </div>
+              ) : mergedEvents.length === 0 ? (
                 <EmptyState
                   icon={<Calendar className="size-5" />}
                   title="No scheduled events"
@@ -4238,7 +4286,7 @@ export function CalendarMeetingsView({
                             <Badge tone="neutral">{evt.privacy}</Badge>
                           )}
                         </div>
-                        <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <p className="mt-1 flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
                           <Clock className="size-3.5 shrink-0" aria-hidden="true" />
                           <span>
                             {evt.allDay
@@ -4345,6 +4393,7 @@ export function CalendarMeetingsView({
                 >
                   <div className="md:col-span-5">
                     <Input
+                      id="new-calendar-task-input"
                       label="New task"
                       required
                       maxLength={300}
@@ -4416,7 +4465,7 @@ export function CalendarMeetingsView({
                       type="button"
                       onClick={() => setTaskStatusFilter(tab.id)}
                       className={cn(
-                        "inline-flex min-h-11 cursor-pointer items-center rounded-lg border px-3 text-xs font-medium transition-colors duration-150",
+                        "inline-flex min-h-11 cursor-pointer items-center rounded-lg border px-3 text-xs font-medium tabular-nums transition-colors duration-150",
                         taskStatusFilter === tab.id
                           ? "border-primary/40 bg-accent text-primary"
                           : "border-border bg-background text-muted-foreground hover:text-foreground",
@@ -4429,9 +4478,25 @@ export function CalendarMeetingsView({
               </Card>
 
               {tasksLoading && tasks.length === 0 ? (
-                <Card className="p-6 text-center text-xs text-muted-foreground">
-                  Loading CalDAV VTODO tasks…
-                </Card>
+                <div role="status" className="space-y-2.5">
+                  <span className="sr-only">Loading CalDAV VTODO tasks…</span>
+                  {[0, 1, 2].map((idx) => (
+                    <Card
+                      key={idx}
+                      aria-hidden="true"
+                      className="flex items-center justify-between gap-3 p-3.5"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <div className="size-6 shrink-0 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="h-4 w-52 max-w-full animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                          <div className="h-3 w-36 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                        </div>
+                      </div>
+                      <div className="size-11 shrink-0 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+                    </Card>
+                  ))}
+                </div>
               ) : filteredTasks.length === 0 ? (
                 <EmptyState
                   icon={<ListTodo className="size-5" />}
@@ -4439,6 +4504,17 @@ export function CalendarMeetingsView({
                     tasks.length === 0 ? "No tasks or reminders yet" : "No tasks match this filter"
                   }
                   description="Tasks created here sync live as CalDAV VTODO items with Apple Reminders, Thunderbird, and DAVx5."
+                  action={
+                    tasks.length > 0 && taskStatusFilter !== "all" ? (
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => setTaskStatusFilter("all")}
+                      >
+                        Show All Tasks
+                      </Button>
+                    ) : undefined
+                  }
                 />
               ) : (
                 <div className="space-y-2.5">
@@ -4501,7 +4577,7 @@ export function CalendarMeetingsView({
                               {task.dueAt && (
                                 <span
                                   className={cn(
-                                    "inline-flex items-center gap-1",
+                                    "inline-flex items-center gap-1 tabular-nums",
                                     isOverdue && "font-medium text-destructive",
                                   )}
                                 >
@@ -4554,6 +4630,19 @@ export function CalendarMeetingsView({
             </div>
           )}
         </div>
+      ) : mergedMeetings.length === 0 ? (
+        /* MEETINGS MODE EMPTY STATE */
+        <EmptyState
+          icon={<Video className="size-5" />}
+          title="No video meetings yet"
+          description="Start an edge-native Cloudflare Realtime video room with waiting-room controls, guest join links, and optional passcode protection."
+          action={
+            <Button variant="primary" size="touch" onClick={openCreateMeetingModal}>
+              <Plus className="size-4" aria-hidden="true" />
+              <span>New Video Meeting</span>
+            </Button>
+          }
+        />
       ) : (
         /* MEETINGS MODE */
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -4611,7 +4700,7 @@ export function CalendarMeetingsView({
                       </div>
                     </div>
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                      <span className="flex items-center gap-1">
+                      <span className="flex items-center gap-1 tabular-nums">
                         <Users className="size-3.5" aria-hidden="true" />
                         {room.participants.length}{" "}
                         {room.participants.length === 1 ? "participant" : "participants"}
@@ -5222,8 +5311,8 @@ export function CalendarMeetingsView({
                             grantType === "group"
                               ? workspaceGroupsLoading
                                 ? "Loading groups…"
-                                : "grp_..."
-                              : "usr_..."
+                                : "grp_…"
+                              : "usr_…"
                           }
                           value={grantTarget}
                           onChange={(e) => setGrantTarget(e.target.value)}
@@ -5254,7 +5343,22 @@ export function CalendarMeetingsView({
                       Active Grants
                     </h4>
                     {grantsLoading ? (
-                      <p className="text-xs text-muted-foreground">Loading grants…</p>
+                      <div role="status" className="space-y-2">
+                        <span className="sr-only">Loading grants…</span>
+                        {[0, 1].map((idx) => (
+                          <div
+                            key={idx}
+                            aria-hidden="true"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2.5"
+                          >
+                            <div className="flex items-center gap-2">
+                              <div className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+                              <div className="h-4 w-36 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+                            </div>
+                            <div className="h-9 w-20 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+                          </div>
+                        ))}
+                      </div>
                     ) : grants.length === 0 ? (
                       <p className="text-xs text-muted-foreground">
                         No active grants on this calendar.
@@ -5385,7 +5489,7 @@ export function CalendarMeetingsView({
                           </Badge>
                         </div>
                         {item.busy.length > 0 && (
-                          <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+                          <ul className="mt-2 space-y-1 text-xs tabular-nums text-muted-foreground">
                             {item.busy.map((slot) => (
                               <li key={`${slot.startsAt}-${slot.endsAt}`}>
                                 {new Date(slot.startsAt).toLocaleString()} –{" "}
@@ -5443,9 +5547,21 @@ export function CalendarMeetingsView({
         }
       >
         {transcriptModal?.loading ? (
-          <p className="py-6 text-center text-xs text-muted-foreground">
-            Decrypting recording transcript…
-          </p>
+          <div role="status" className="space-y-2.5 py-2">
+            <span className="sr-only">Decrypting recording transcript…</span>
+            <div
+              aria-hidden="true"
+              className="h-4 w-3/4 animate-pulse rounded bg-muted motion-reduce:animate-none"
+            />
+            <div
+              aria-hidden="true"
+              className="h-4 w-full animate-pulse rounded bg-muted motion-reduce:animate-none"
+            />
+            <div
+              aria-hidden="true"
+              className="h-4 w-5/6 animate-pulse rounded bg-muted motion-reduce:animate-none"
+            />
+          </div>
         ) : transcriptModal?.error ? (
           <div
             role="alert"

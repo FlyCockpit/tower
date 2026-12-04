@@ -2294,7 +2294,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       {/* Top Application Header */}
       <header
         data-app-header=""
-        className="flex min-w-0 items-center justify-between gap-3 border-b border-border bg-card px-4 py-2"
+        className="flex min-w-0 items-center justify-between gap-3 border-b border-border bg-card px-3 py-1.5 sm:px-4"
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <img
@@ -2327,18 +2327,19 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <div className="hidden sm:block">
             <Button
-              variant="outline"
+              variant="ghost"
               size="touch"
               onClick={() => setCmdOpen(true)}
               aria-label="Open command palette"
+              className="border border-border bg-muted/45 px-3 text-muted-foreground hover:bg-muted/80 hover:text-foreground"
             >
               <Search className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              <span className="text-muted-foreground">Jump or search…</span>
-              <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                ⌘K
+              <span>Jump or search…</span>
+              <kbd className="ms-1 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+                ⌘{"\u00A0"}K
               </kbd>
             </Button>
           </div>
@@ -2387,10 +2388,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             aria-label="Open settings and account preferences"
             title="Open Settings & Connections"
             className={cn(
-              "hidden min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex",
+              "hidden min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex",
               section === "settings"
-                ? "border-primary/40 bg-accent text-foreground"
-                : "border-border bg-muted/40 text-foreground hover:bg-accent",
+                ? "bg-accent text-foreground"
+                : "text-foreground hover:bg-muted/70",
             )}
           >
             <div className="flex size-6 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
@@ -2406,10 +2407,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             onClick={() => void handleSignOut()}
             aria-label="Sign out"
             title="Sign out"
-            className="hidden min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:inline-flex"
+            className="hidden min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:inline-flex"
           >
             <LogOut className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">{signingOut ? "Signing out…" : "Sign Out"}</span>
+            <span className="hidden lg:inline">{signingOut ? "Signing out…" : "Sign Out"}</span>
           </button>
         </div>
       </header>
@@ -2429,73 +2430,105 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             data-collapsed={sidebarCollapsed ? "true" : "false"}
             className={cn(
               "hidden overflow-x-hidden overflow-y-auto overscroll-contain border-e border-sidebar-border bg-sidebar md:sticky md:top-0 md:flex md:h-[100cqh] md:max-h-[100cqh] md:shrink-0 md:flex-col md:self-start",
-              sidebarCollapsed ? "w-16" : "w-60",
+              sidebarCollapsed ? "w-16" : "w-56",
             )}
           >
-            <div className={cn("flex p-2", sidebarCollapsed ? "justify-center" : "justify-end")}>
+            {/* Compact Sidebar Header: Mailbox Switcher + Collapse Toggle */}
+            <div
+              className={cn(
+                "flex items-center gap-1 px-2 pt-2 pb-1.5",
+                sidebarCollapsed ? "justify-center" : "justify-between",
+              )}
+            >
+              {!sidebarCollapsed && liveMailboxes.length > 0 ? (
+                <div className="min-w-0 flex-1">
+                  {liveMailboxes.length > 1 ? (
+                    <select
+                      aria-label="Active mailbox"
+                      value={resolvedMailboxId}
+                      onChange={(e) => handleSelectMailbox(e.target.value)}
+                      className="min-h-9 w-full rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      {liveMailboxes.map((mbx) => (
+                        <option key={mbx.id} value={mbx.id}>
+                          {mbx.primaryAddress} ({mbx.kind})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p
+                      title={activeMailbox?.primaryAddress}
+                      className="truncate ps-1.5 text-xs font-medium text-foreground"
+                    >
+                      {activeMailbox?.primaryAddress}
+                    </p>
+                  )}
+                </div>
+              ) : null}
               <Button
                 variant="ghost"
                 size="icon-touch"
                 aria-pressed={sidebarCollapsed}
                 aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
                 onClick={() => setSidebarCollapsed((v) => !v)}
+                className="text-muted-foreground hover:text-foreground"
               >
                 <PanelLeft className="size-4" aria-hidden="true" />
               </Button>
             </div>
 
-            {/* Live Mailbox Switcher & Storage Quota Badge */}
-            {!sidebarCollapsed && liveMailboxes.length > 0 && (
-              <div className="mx-2 mb-2 space-y-1.5 rounded-lg border border-sidebar-border bg-card/70 p-2">
-                {liveMailboxes.length > 1 ? (
-                  <select
-                    aria-label="Active mailbox"
-                    value={resolvedMailboxId}
-                    onChange={(e) => handleSelectMailbox(e.target.value)}
-                    className="min-h-9 w-full rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground"
-                  >
-                    {liveMailboxes.map((mbx) => (
-                      <option key={mbx.id} value={mbx.id}>
-                        {mbx.primaryAddress} ({mbx.kind})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <p className="truncate px-1 text-xs font-medium text-foreground">
-                    {activeMailbox?.primaryAddress}
-                  </p>
-                )}
-                {activeMailbox && (
-                  <div className="flex items-center justify-between gap-1.5 px-1 text-[11px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1 truncate">
-                      <HardDrive className="size-3 shrink-0" aria-hidden="true" />
-                      <span>
-                        {formatStorageBytes(activeMailbox.usedBytes)}
-                        {activeMailbox.quotaBytes
-                          ? ` / ${formatStorageBytes(activeMailbox.quotaBytes)}`
-                          : ""}
-                      </span>
+            {/* Quiet Storage Meter */}
+            {!sidebarCollapsed && activeMailbox && (
+              <div className="mx-3 mb-2 space-y-1">
+                <div className="flex items-center justify-between gap-1.5 text-[11px] tabular-nums text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <HardDrive className="size-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {formatStorageBytes(activeMailbox.usedBytes)}
+                      {activeMailbox.quotaBytes
+                        ? ` / ${formatStorageBytes(activeMailbox.quotaBytes)}`
+                        : ""}
                     </span>
-                    {quotaPct !== null && (
-                      <Badge
-                        tone={
-                          quotaPct >= 90 ? "destructive" : quotaPct >= 75 ? "warning" : "neutral"
-                        }
-                      >
-                        {quotaPct}%
-                      </Badge>
-                    )}
+                  </span>
+                  {quotaPct !== null && (
+                    <span
+                      className={cn(
+                        "font-medium",
+                        quotaPct >= 90
+                          ? "text-destructive"
+                          : quotaPct >= 75
+                            ? "text-state-warning"
+                            : "text-muted-foreground",
+                      )}
+                    >
+                      {quotaPct}%
+                    </span>
+                  )}
+                </div>
+                {quotaPct !== null && (
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-border/80">
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-[width] duration-200",
+                        quotaPct >= 90
+                          ? "bg-destructive"
+                          : quotaPct >= 75
+                            ? "bg-state-warning"
+                            : "bg-primary/65",
+                      )}
+                      style={{ width: `${Math.min(100, Math.max(2, quotaPct))}%` }}
+                    />
                   </div>
                 )}
               </div>
             )}
 
-            <nav className="flex flex-1 flex-col gap-1 px-2 pb-4" aria-label="Workspace sections">
+            <nav className="flex flex-1 flex-col gap-0.5 px-2 pb-3" aria-label="Workspace sections">
               {(["main", "footer"] as const).map((group) => (
                 <div
                   key={group}
                   className={cn(
-                    "flex flex-col gap-1",
+                    "flex flex-col gap-0.5",
                     sidebarCollapsed && "items-center",
                     group === "footer" && "mt-auto border-t border-sidebar-border pt-2",
                   )}
@@ -2543,7 +2576,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                             <>
                               <span className="min-w-0 truncate">{item.label}</span>
                               {item.badge && item.badge > 0 ? (
-                                <span className="ms-auto rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-semibold text-primary-foreground">
+                                <span className="ms-auto rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary-foreground">
                                   {item.badge}
                                 </span>
                               ) : null}
@@ -2561,8 +2594,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col">
             <div
               className={cn(
-                "mx-auto flex w-full max-w-7xl min-w-0 flex-1 flex-col px-3 pt-3 sm:px-5 sm:pt-4 [--app-page-height:calc(100cqh-2rem)]",
-                mobileKeyboardOpen ? "pb-2 md:pb-4" : "pb-8 md:pb-4",
+                "mx-auto flex w-full min-w-0 flex-1 flex-col px-3 pt-3 sm:px-5 sm:pt-3.5 [--app-page-height:calc(100cqh-1.75rem)]",
+                section === "mail" || section === "chat" || section === "calendar"
+                  ? "max-w-[1600px]"
+                  : "max-w-7xl",
+                mobileKeyboardOpen ? "pb-2 md:pb-3.5" : "pb-8 md:pb-3.5",
               )}
             >
               {/* Docked Active Video Call Banner when minimized */}
@@ -2639,15 +2675,17 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {workspace && mailSetupBanner && !mailSetupBannerDismissed && (
                 <div
                   role="status"
-                  className="mb-3 grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2.5 rounded-xl border border-state-info/40 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-4"
+                  className="mb-2.5 grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border border-state-info/25 bg-state-info-bg px-3 py-2 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-3.5"
                 >
                   <div className="flex min-w-0 items-start gap-2 md:flex-1 md:items-center">
                     <Info
                       className="mt-0.5 size-4 shrink-0 text-state-info md:mt-0"
                       aria-hidden="true"
                     />
-                    <span className="min-w-0 break-words leading-relaxed">
-                      <strong>Mail setup incomplete for {mailSetupBanner.primaryDomain}:</strong>{" "}
+                    <span className="min-w-0 break-words leading-snug">
+                      <strong className="font-medium">
+                        Mail setup incomplete for {mailSetupBanner.primaryDomain}:
+                      </strong>{" "}
                       {mailSetupBanner.missingTransport && mailSetupBanner.unverifiedDns
                         ? "No outbound mail transport is configured and primary domain DNS (MX/SPF/DMARC) is not yet verified."
                         : mailSetupBanner.missingTransport
@@ -2659,7 +2697,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     type="button"
                     aria-label="Dismiss mail setup notice"
                     onClick={() => setMailSetupBannerDismissed(true)}
-                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-3 md:m-0"
+                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-background/60 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-3 md:m-0 md:min-h-8 md:min-w-8"
                   >
                     <X className="size-4" aria-hidden="true" />
                   </button>
@@ -2670,9 +2708,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       e.preventDefault();
                       navigateWorkspace({ section: "admin", adminTab: "domains" });
                     }}
-                    className="col-span-2 inline-flex min-h-11 items-center justify-center rounded-lg border border-primary/30 bg-card px-3 py-1.5 text-center text-xs font-semibold text-primary no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-2 md:min-h-9 md:shrink-0 md:py-1"
+                    className="col-span-2 inline-flex min-h-11 items-center justify-center rounded-md border border-primary/25 bg-card/90 px-3 py-1 text-center text-xs font-medium text-primary no-underline transition-colors duration-150 hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-2 md:min-h-8 md:shrink-0"
                   >
-                    Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport →
+                    Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport
                   </a>
                 </div>
               )}
@@ -2747,8 +2785,44 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     </div>
                   </div>
                 ) : (
-                  <div className="flex flex-1 items-center justify-center py-20 text-sm text-muted-foreground">
-                    Loading Cockpit Tower workspace…
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex min-h-[520px] flex-1 flex-col gap-3 md:h-[var(--app-page-height)]"
+                  >
+                    <span className="sr-only">Loading Cockpit Tower workspace…</span>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <div className="h-9 w-20 animate-pulse rounded-lg bg-muted" />
+                        <div className="h-9 w-20 animate-pulse rounded-lg bg-muted" />
+                        <div className="hidden h-9 w-20 animate-pulse rounded-lg bg-muted sm:block" />
+                      </div>
+                      <div className="h-9 w-28 animate-pulse rounded-lg bg-muted" />
+                    </div>
+                    <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-[340px_1fr]">
+                      <div className="space-y-3 border-border p-3.5 lg:border-e">
+                        <div className="h-10 w-full animate-pulse rounded-lg bg-muted" />
+                        {[0, 1, 2, 3, 4].map((row) => (
+                          <div key={row} className="space-y-2 border-t border-border/60 pt-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="h-3.5 w-32 animate-pulse rounded bg-muted" />
+                              <div className="h-3 w-12 animate-pulse rounded bg-muted/70" />
+                            </div>
+                            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/80" />
+                            <div className="h-3 w-3/5 animate-pulse rounded bg-muted/50" />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="hidden flex-col gap-4 p-6 lg:flex">
+                        <div className="h-6 w-2/5 animate-pulse rounded bg-muted" />
+                        <div className="h-4 w-1/3 animate-pulse rounded bg-muted/70" />
+                        <div className="mt-2 space-y-2.5 border-t border-border/60 pt-4">
+                          <div className="h-3.5 w-full animate-pulse rounded bg-muted/60" />
+                          <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/60" />
+                          <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/50" />
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )
               ) : section === "mail" ? (
