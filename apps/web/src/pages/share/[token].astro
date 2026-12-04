@@ -1,0 +1,21 @@
+---
+export const prerender = false;
+
+import ShareDownloadView from "../../islands/ShareDownloadView.tsx";
+import Layout from "../../layouts/Layout.astro";
+
+Astro.response.headers.set("Cache-Control", "no-store");
+Astro.response.headers.set("X-Robots-Tag", "noindex, nofollow");
+
+const token = Astro.params.token ?? "";
+---
+
+<Layout title="Shared File — Cockpit Tower">
+  <main
+    id="main-content"
+    data-scroll-restoration-id="share-main"
+    class="h-svh overflow-y-auto overscroll-contain bg-muted/25 text-foreground dark:bg-background"
+  >
+    <ShareDownloadView client:load token={token} />
+  </main>
+</Layout>

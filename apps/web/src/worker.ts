@@ -1,7 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { handle } from "@astrojs/cloudflare/handler";
 import { isReservedBackendPath } from "@tower/api";
-import { isSafeWebhookUrl, MAIL_LIMITS, type PushSubscriptionInput } from "@tower/contracts";
+import {
+  CHAT_MEDIA_LIMITS,
+  isSafeWebhookUrl,
+  MAIL_LIMITS,
+  type PushSubscriptionInput,
+} from "@tower/contracts";
 import {
   type AwsSesV2Config,
   assertTransition,
@@ -66,9 +71,11 @@ import {
 import {
   AuthRepository,
   CalendarMeetingRepository,
+  ChatAgentRepository,
   createId,
   createTowerObjectStores,
   type DomainRuleRecord,
+  FileShareRepository,
   generateStorageDek,
   IdpOpsRepository,
   MailRepository,
@@ -6437,6 +6444,73 @@ export default {
           error: err instanceof Error ? err.message.slice(0, 200) : "Outbox drain failed",
         }),
       );
+    }
+
+    // 5c. Sweep up to 50 orphaned staged chat attachments (>24h) and up to 50 expired Mail Drop
+    // file shares (`expires_at IS NOT NULL AND expires_at <= now AND r2_deleted_at IS NULL`).
+    // NEVER delete shares with `expires_at IS NULL` ("never" expiry).
+    if (runtimeEnv.MAIL_BUCKET) {
+      try {
+        const chatRepo = new ChatAgentRepository(db);
+        const fileShareRepo = new FileShareRepository(db);
+        const orphanCutoffIso = new Date(nowMs - CHAT_MEDIA_LIMITS.stagedOrphanTtlMs).toISOString();
+        const orphanedAttachments = await chatRepo.listOrphanedStagedChatAttachments(
+          orphanCutoffIso,
+          50,
+        );
+        let cleanedOrphans = 0;
+        for (const att of orphanedAttachments) {
+          try {
+            await runtimeEnv.MAIL_BUCKET.delete(att.r2Key);
+          } catch {
+            await idpOpsRepo.enqueueR2CleanupOutbox([
+              { bucket: "mail", r2Key: att.r2Key, reason: "chat_attachment_orphan" },
+            ]);
+          }
+          await chatRepo.deleteChatAttachmentRow(att.id);
+          cleanedOrphans += 1;
+        }
+
+        const expiredShares = await fileShareRepo.listExpiredSharesForCleanup(cutoffIso, 50);
+        let cleanedShares = 0;
+        for (const share of expiredShares) {
+          if (share.expiresAt === null) continue;
+          try {
+            await runtimeEnv.MAIL_BUCKET.delete(share.r2Key);
+            await fileShareRepo.markShareR2Deleted(share.id);
+            cleanedShares += 1;
+          } catch (shareDelErr) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled.file_shares.delete_error",
+                shareId: share.id,
+                error:
+                  shareDelErr instanceof Error
+                    ? shareDelErr.message.slice(0, 200)
+                    : "R2 delete failed",
+              }),
+            );
+          }
+        }
+
+        if (cleanedOrphans > 0 || cleanedShares > 0) {
+          console.info(
+            JSON.stringify({
+              event: "scheduled.media_and_shares.swept",
+              cleanedOrphans,
+              cleanedShares,
+            }),
+          );
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "scheduled.media_and_shares.error",
+            error:
+              err instanceof Error ? err.message.slice(0, 200) : "Media and share sweep failed",
+          }),
+        );
+      }
     }
 
     const kekRing = await resolveDeploymentKekRing(runtimeEnv);

@@ -1,16 +1,19 @@
-import type {
-  AgentIdentityView,
-  AgentVisibilityMode,
-  CalendarEventView,
-  ChatChannelView,
-  ChatMessageView,
-  EmailTemplateView,
-  IdpAppView,
-  MailFolderSummary,
-  MailMessageView,
-  MeetingRoomView,
+import {
+  type AgentIdentityView,
+  type AgentVisibilityMode,
+  type CalendarEventView,
+  type ChatChannelView,
+  type ChatMessageView,
+  type EmailTemplateView,
+  FILE_SHARE_LIMITS,
+  type FileShareExpiryOption,
+  type FileShareView,
+  type IdpAppView,
+  type MailFolderSummary,
+  type MailMessageView,
+  type MeetingRoomView,
 } from "@tower/contracts";
-import { Badge, Button, cn, Toaster, towerToast } from "@tower/ui";
+import { Badge, Button, cn, Input, Modal, Select, Toaster, towerToast } from "@tower/ui";
 import {
   AlertTriangle,
   Bell,
@@ -23,6 +26,7 @@ import {
   Grid,
   HardDrive,
   Info,
+  Link2,
   Loader2,
   LogOut,
   Mail,
@@ -47,6 +51,7 @@ import {
   type ChangeEvent,
   lazy,
   Suspense,
+  type SyntheticEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -103,7 +108,6 @@ const ADMIN_OVERVIEW_ROLES = new Set([
 const MAIL_SETUP_BANNER_ROLES = new Set(["owner", "admin", "super_admin", "mail_admin"]);
 const TRANSPORT_READ_ROLES = new Set(["owner", "admin", "super_admin"]);
 
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function canFetchAdminOverview(role: string | undefined): boolean {
@@ -434,6 +438,13 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     null,
   );
   const [composeSending, setComposeSending] = useState(false);
+
+  // Mail Drop Large Attachment Expiring Link Dialog State
+  const [pendingLargeMailFiles, setPendingLargeMailFiles] = useState<File[]>([]);
+  const [largeMailExpiry, setLargeMailExpiry] = useState<FileShareExpiryOption>("7d");
+  const [largeMailPasscode, setLargeMailPasscode] = useState("");
+  const [largeMailUploading, setLargeMailUploading] = useState(false);
+  const [largeMailError, setLargeMailError] = useState<string | null>(null);
 
   // Active Video Call & Docked PiP State
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
@@ -1290,6 +1301,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     setComposeScheduleOpen(false);
     setComposeScheduledAt("");
     setComposeSelectedTemplateId("");
+    setPendingLargeMailFiles([]);
+    setLargeMailExpiry("7d");
+    setLargeMailPasscode("");
+    setLargeMailUploading(false);
+    setLargeMailError(null);
     signatureAppliedForSessionRef.current = false;
   }, []);
 
@@ -1676,12 +1692,30 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     e.target.value = "";
     if (files.length === 0) return;
 
+    let runningAttachmentBytes = composeAttachments
+      .filter((att) => att.status !== "error")
+      .reduce((sum, att) => sum + (att.sizeBytes ?? 0), 0);
+    const oversizedQueue: File[] = [];
+
     for (const file of files) {
-      const clientId = `att-${crypto.randomUUID()}`;
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        notify(`"${file.name}" exceeds the 10 MiB attachment limit.`, "error");
+      if (file.size > FILE_SHARE_LIMITS.maxShareBytes) {
+        notify(
+          `"${file.name}" (${formatStorageBytes(file.size)}) exceeds the 100 MB maximum shared link size.`,
+          "error",
+        );
         continue;
       }
+
+      if (
+        file.size > FILE_SHARE_LIMITS.mailDropSingleThresholdBytes ||
+        runningAttachmentBytes + file.size > FILE_SHARE_LIMITS.mailDropTotalThresholdBytes
+      ) {
+        oversizedQueue.push(file);
+        continue;
+      }
+
+      runningAttachmentBytes += file.size;
+      const clientId = `att-${crypto.randomUUID()}`;
 
       setComposeAttachments((prev) => [
         ...prev,
@@ -1734,6 +1768,128 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         );
         notify(`Failed to attach "${file.name}": ${message}`, "error");
       }
+    }
+
+    if (oversizedQueue.length > 0) {
+      setPendingLargeMailFiles((prev) => {
+        if (prev.length === 0) {
+          setLargeMailExpiry("7d");
+          setLargeMailPasscode("");
+          setLargeMailError(null);
+        }
+        return [...prev, ...oversizedQueue];
+      });
+    }
+  }
+
+  function handleSkipLargeMailFile() {
+    if (largeMailUploading) return;
+    setPendingLargeMailFiles((prev) => prev.slice(1));
+    setLargeMailPasscode("");
+    setLargeMailExpiry("7d");
+    setLargeMailError(null);
+  }
+
+  function handleCloseLargeMailModal() {
+    if (largeMailUploading) return;
+    setPendingLargeMailFiles([]);
+    setLargeMailPasscode("");
+    setLargeMailExpiry("7d");
+    setLargeMailError(null);
+  }
+
+  async function handleUploadLargeMailShare(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const currentFile = pendingLargeMailFiles[0];
+    if (!currentFile || largeMailUploading) return;
+
+    const trimmedPasscode = largeMailPasscode.trim();
+    if (trimmedPasscode.length > FILE_SHARE_LIMITS.maxPasscodeLength) {
+      setLargeMailError(
+        `Passcode cannot exceed ${FILE_SHARE_LIMITS.maxPasscodeLength} characters.`,
+      );
+      return;
+    }
+
+    setLargeMailUploading(true);
+    setLargeMailError(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", currentFile);
+      formData.append("expiresIn", largeMailExpiry);
+      if (trimmedPasscode.length > 0) {
+        formData.append("passcode", trimmedPasscode);
+      }
+      if (resolvedMailboxId) {
+        formData.append("mailboxId", resolvedMailboxId);
+      }
+
+      const res = await fetch("/api/v1/shares", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        body: formData,
+      });
+
+      const data = (await res.json().catch(() => null)) as {
+        share?: FileShareView;
+        shareUrl?: string;
+        token?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.share || !data.shareUrl) {
+        const message = data?.error ?? "Unable to upload file and create download link.";
+        setLargeMailError(message);
+        notify(message, "error");
+        return;
+      }
+
+      const uploadedShare = data.share;
+      const filename = uploadedShare.filename || currentFile.name;
+      const resolvedShareUrl = data.shareUrl.startsWith("http")
+        ? data.shareUrl
+        : `${window.location.origin}${data.shareUrl.startsWith("/") ? data.shareUrl : `/${data.shareUrl}`}`;
+      const sizeText = formatStorageBytes(uploadedShare.sizeBytes || currentFile.size);
+      const expiryLabel = uploadedShare.expiresAt
+        ? ` · expires ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(
+            new Date(uploadedShare.expiresAt),
+          )}`
+        : " · never expires";
+      const passcodeNote = uploadedShare.hasPasscode ? " · passcode required" : "";
+
+      const htmlBlock = `<p><strong>Shared file:</strong> <a href="${escapeHtmlText(resolvedShareUrl)}">${escapeHtmlText(filename)}</a> (${escapeHtmlText(sizeText)}${escapeHtmlText(expiryLabel)}${escapeHtmlText(passcodeNote)})</p>`;
+      const plainBlock = `Shared file: ${filename} (${sizeText}${expiryLabel}${passcodeNote})\nDownload: ${resolvedShareUrl}`;
+
+      const nextBody = composeBody.trimEnd()
+        ? `${composeBody.trimEnd()}\n\n${plainBlock}\n`
+        : `${plainBlock}\n`;
+      const existingHtml = composeHtml.trim()
+        ? composeHtml
+        : composeBody.trim()
+          ? composeBody
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .map((line) => (line.length > 0 ? `<p>${escapeHtmlText(line)}</p>` : "<p></p>"))
+              .join("")
+          : "";
+      const nextHtml = existingHtml ? `${existingHtml}${htmlBlock}` : htmlBlock;
+
+      setComposeBody(nextBody);
+      setComposeHtml(nextHtml);
+      setComposeDirty(true);
+      notify(`Uploaded ${filename} and inserted download link.`, "success");
+
+      setPendingLargeMailFiles((prev) => prev.slice(1));
+      setLargeMailPasscode("");
+      setLargeMailExpiry("7d");
+      setLargeMailError(null);
+    } catch {
+      const message = "Network error while uploading shared file. Please try again.";
+      setLargeMailError(message);
+      notify(message, "error");
+    } finally {
+      setLargeMailUploading(false);
     }
   }
 
@@ -3603,6 +3759,15 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     <Clock className="size-3.5" aria-hidden="true" />
                     <span>Schedule</span>
                   </Button>
+                  <a
+                    href={buildWorkspacePath({ section: "settings", settingsTab: "links" })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground no-underline transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <Link2 className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>Manage shared links</span>
+                  </a>
                   {composeTemplates.length === 0 && (
                     <span className="hidden items-center gap-1 text-[11px] text-muted-foreground sm:inline-flex">
                       <FileText className="size-3" aria-hidden="true" />
@@ -3621,6 +3786,93 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           )}
         </div>
       )}
+
+      {/* Mail Drop Large-Attachment Expiring Download Link Modal */}
+      <Modal
+        open={pendingLargeMailFiles.length > 0}
+        onClose={handleCloseLargeMailModal}
+        title="Attachment Too Large — Send Download Link?"
+        size="sm"
+      >
+        {pendingLargeMailFiles[0] ? (
+          <form onSubmit={(e) => void handleUploadLargeMailShare(e)} className="space-y-4">
+            <div className="space-y-2">
+              {pendingLargeMailFiles.length > 1 ? (
+                <Badge tone="primary" className="tabular-nums">
+                  1 of {pendingLargeMailFiles.length} large files queued
+                </Badge>
+              ) : null}
+              <p className="break-words text-sm text-foreground">
+                <span className="font-medium">{pendingLargeMailFiles[0].name}</span>{" "}
+                <span className="tabular-nums text-muted-foreground">
+                  ({formatStorageBytes(pendingLargeMailFiles[0].size)})
+                </span>{" "}
+                {pendingLargeMailFiles[0].size > FILE_SHARE_LIMITS.mailDropSingleThresholdBytes
+                  ? "exceeds the 10 MB email attachment limit."
+                  : "would exceed the 18 MB total email attachment limit."}{" "}
+                Upload it to Tower R2 and insert a secure download link into your email instead?
+              </p>
+            </div>
+
+            {largeMailError ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span className="break-words">{largeMailError}</span>
+              </div>
+            ) : null}
+
+            <Select
+              label="Link expiration"
+              value={largeMailExpiry}
+              disabled={largeMailUploading}
+              onChange={(e) => setLargeMailExpiry(e.target.value as FileShareExpiryOption)}
+            >
+              <option value="24h">24 hours</option>
+              <option value="7d">7 days (recommended)</option>
+              <option value="30d">30 days</option>
+              <option value="90d">90 days</option>
+              <option value="never">Never expire</option>
+            </Select>
+
+            <Input
+              label="Passcode (optional)"
+              type="password"
+              value={largeMailPasscode}
+              onChange={(e) => setLargeMailPasscode(e.target.value)}
+              placeholder="Leave blank for link-only access"
+              autoComplete="new-password"
+              maxLength={FILE_SHARE_LIMITS.maxPasscodeLength}
+              disabled={largeMailUploading}
+              className="text-base md:text-sm"
+            />
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="touch"
+                disabled={largeMailUploading}
+                onClick={handleSkipLargeMailFile}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="touch" disabled={largeMailUploading}>
+                {largeMailUploading ? (
+                  <>
+                    <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                    <span>Uploading…</span>
+                  </>
+                ) : (
+                  <span>Upload &amp; Insert Link</span>
+                )}
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
 
       {/* Command Palette (Cmd/Ctrl+K) */}
       {cmdOpen && (
@@ -3684,6 +3936,22 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   </a>
                 );
               })}
+              <a
+                href={buildWorkspacePath({ section: "settings", settingsTab: "links" })}
+                onClick={(e) => {
+                  if (isModifiedLinkClick(e)) {
+                    setCmdOpen(false);
+                    return;
+                  }
+                  e.preventDefault();
+                  navigateWorkspace({ section: "settings", settingsTab: "links" });
+                  setCmdOpen(false);
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
+              >
+                <Link2 className="size-4 text-primary" aria-hidden="true" />
+                <span>Settings: Shared Links</span>
+              </a>
               <a
                 href={buildWorkspacePath({ section: "admin", adminTab: "mailboxes" })}
                 onClick={(e) => {

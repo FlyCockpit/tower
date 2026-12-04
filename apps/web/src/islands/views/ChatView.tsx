@@ -1,9 +1,11 @@
-import type {
-  AgentIdentityView,
-  AgentVisibilityMode,
-  ChatChannelKind,
-  ChatChannelView,
-  ChatMessageView,
+import {
+  type AgentIdentityView,
+  type AgentVisibilityMode,
+  CHAT_MEDIA_LIMITS,
+  type ChatAttachmentView,
+  type ChatChannelKind,
+  type ChatChannelView,
+  type ChatMessageView,
 } from "@tower/contracts";
 import { Badge, Button, cn, Input, Modal, Select, Switch, Textarea } from "@tower/ui";
 import {
@@ -11,11 +13,13 @@ import {
   ArrowDown,
   Bot,
   Check,
+  CornerDownRight,
   Edit3,
   Hash,
   Headphones,
   Lock,
   MessageSquare,
+  Paperclip,
   Pin,
   Plus,
   Radio,
@@ -23,11 +27,14 @@ import {
   Settings2,
   SmilePlus,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
 import {
+  type ClipboardEvent,
+  type DragEvent,
   lazy,
   Suspense,
   type SyntheticEvent,
@@ -39,6 +46,15 @@ import {
 } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import {
+  ChatImageLightbox,
+  formatBytes,
+  MessageAttachments,
+  probeImageDimensions,
+  StagedAttachmentTray,
+  type StagedChatAttachment,
+} from "./ChatAttachments.tsx";
+import { EmojiPickerPopover } from "./EmojiPickerPopover.tsx";
 import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
 const LazyChatMarkdown = lazy(() =>
@@ -65,11 +81,15 @@ function resizeAutoTextarea(el: HTMLTextAreaElement | null, maxHeightPx = 144) {
   el.style.height = `${Math.min(el.scrollHeight, maxHeightPx)}px`;
 }
 
-const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 const ADMIN_ROLES = new Set(["owner", "admin", "super_admin"]);
 
 type ReactionItem = ChatMessageView["reactions"][number];
-type ChatMessageExtended = ChatMessageView & { pinned?: boolean; editedAt?: string | null };
+type ChatMessageExtended = ChatMessageView & {
+  pinned?: boolean;
+  editedAt?: string | null;
+  attachments?: ChatAttachmentView[];
+  alsoSendToChannel?: boolean;
+};
 type ChatChannelExtended = ChatChannelView & {
   description?: string;
   archived?: boolean;
@@ -96,6 +116,30 @@ interface DirectoryUserOption {
 interface CurrentUserIdentity {
   id: string;
   role: string;
+}
+
+function revokePreviewUrls(items: StagedChatAttachment[]) {
+  if (typeof URL === "undefined") return;
+  for (const item of items) {
+    if (item.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+}
+
+function getMessagePreviewSnippet(msg: ChatMessageExtended): string {
+  const trimmed = msg.body.trim();
+  if (trimmed.length > 0) {
+    return trimmed.length > 80 ? `${trimmed.slice(0, 80)}…` : trimmed;
+  }
+  const count = msg.attachments?.length ?? 0;
+  if (count === 1) {
+    return msg.attachments?.[0]?.filename ?? "1 attachment";
+  }
+  if (count > 1) {
+    return `${count} attachments`;
+  }
+  return "Thread message";
 }
 
 function isMessagePinned(msg: ChatMessageExtended, overrides: Record<string, boolean>): boolean {
@@ -239,6 +283,31 @@ export function ChatView({
   const [scrolledUp, setScrolledUp] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const threadComposerRef = useRef<HTMLTextAreaElement | null>(null);
+  const mainFileInputRef = useRef<HTMLInputElement | null>(null);
+  const threadFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Staged media attachments, drag-and-drop overlay, and image lightbox state
+  const [stagedAttachments, setStagedAttachments] = useState<StagedChatAttachment[]>([]);
+  const [threadStagedAttachments, setThreadStagedAttachments] = useState<StagedChatAttachment[]>(
+    [],
+  );
+  const [lightboxAttachment, setLightboxAttachment] = useState<ChatAttachmentView | null>(null);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const stagedAttachmentsRef = useRef<StagedChatAttachment[]>(stagedAttachments);
+  stagedAttachmentsRef.current = stagedAttachments;
+  const threadStagedAttachmentsRef = useRef<StagedChatAttachment[]>(threadStagedAttachments);
+  threadStagedAttachmentsRef.current = threadStagedAttachments;
+  const activeChannelIdRef = useRef<string>(activeChannelId);
+  activeChannelIdRef.current = activeChannelId;
+
+  // Revoke any object URLs on unmount
+  useEffect(() => {
+    return () => {
+      revokePreviewUrls(stagedAttachmentsRef.current);
+      revokePreviewUrls(threadStagedAttachmentsRef.current);
+    };
+  }, []);
 
   // Preload the lazy Markdown renderer chunk as soon as Chat mounts
   useEffect(() => {
@@ -259,10 +328,17 @@ export function ChatView({
     if (matched && matched.id !== activeChannelId) {
       setActiveChannelId(matched.id);
       setActiveThreadRootId(null);
+      setThreadAlsoSendToChannel(false);
       setMembersOpen(false);
       setMembersError(null);
       setPickerMessageId(null);
       setShowPinnedOnly(false);
+      setIsDragActive(false);
+      dragDepthRef.current = 0;
+      revokePreviewUrls(stagedAttachmentsRef.current);
+      revokePreviewUrls(threadStagedAttachmentsRef.current);
+      setStagedAttachments([]);
+      setThreadStagedAttachments([]);
     }
   }, [activeChannelSlug, mergedChannels, activeChannelId]);
 
@@ -328,6 +404,7 @@ export function ChatView({
   // Thread Panel state
   const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
   const [threadDraft, setThreadDraft] = useState("");
+  const [threadAlsoSendToChannel, setThreadAlsoSendToChannel] = useState(false);
   const [threadSending, setThreadSending] = useState(false);
   const [threadRepliesByRoot, setThreadRepliesByRoot] = useState<
     Record<string, ChatMessageExtended[]>
@@ -378,6 +455,7 @@ export function ChatView({
 
   const activeChannel = mergedChannels.find((c) => c.id === activeChannelId) ?? mergedChannels[0];
   const activeChannelKey = activeChannel?.id ?? null;
+  activeChannelIdRef.current = activeChannelKey ?? activeChannelId;
   const hasWorkspaceChannelMessages =
     activeChannelKey !== null && Object.hasOwn(messagesByChannel, activeChannelKey);
 
@@ -544,6 +622,16 @@ export function ChatView({
             );
             return { ...prev, [rootId]: next };
           });
+          if (incoming.alsoSendToChannel) {
+            setLoadedMessagesByChannel((prev) => {
+              const existing = prev[channelId] ?? [];
+              if (existing.some((m) => m.id === incoming.id)) return prev;
+              const next = [...existing, incoming].sort(
+                (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+              );
+              return { ...prev, [channelId]: next };
+            });
+          }
         } else {
           setLoadedMessagesByChannel((prev) => {
             const existing = prev[channelId] ?? [];
@@ -806,16 +894,31 @@ export function ChatView({
   }
   baselineReactionsByMsgIdRef.current = nextBaselineReactions;
 
-  const streamMessages = rawChannelMessages.filter((m) => !m.threadRootId);
+  const streamMessages = rawChannelMessages.filter(
+    (m) => !m.threadRootId || Boolean(m.alsoSendToChannel),
+  );
+  const rawMessagesById = new Map<string, ChatMessageExtended>();
+  for (const m of rawChannelMessages) {
+    rawMessagesById.set(m.id, m);
+  }
   const pinnedCount = streamMessages.filter((m) => isMessagePinned(m, pinnedMessageIds)).length;
   const visibleMessages = showPinnedOnly
     ? streamMessages.filter((m) => isMessagePinned(m, pinnedMessageIds))
     : streamMessages;
 
   const activeThreadRoot =
-    activeThreadRootId !== null
-      ? (streamMessages.find((m) => m.id === activeThreadRootId) ?? null)
-      : null;
+    activeThreadRootId !== null ? (rawMessagesById.get(activeThreadRootId) ?? null) : null;
+
+  // Reset thread composer toggle and staged thread attachments when switching threads
+  const prevThreadRootIdRef = useRef<string | null>(activeThreadRootId);
+  useEffect(() => {
+    if (prevThreadRootIdRef.current !== activeThreadRootId) {
+      prevThreadRootIdRef.current = activeThreadRootId;
+      setThreadAlsoSendToChannel(false);
+      revokePreviewUrls(threadStagedAttachmentsRef.current);
+      setThreadStagedAttachments([]);
+    }
+  }, [activeThreadRootId]);
 
   // Hydrate server-persisted thread replies when opening a thread
   useEffect(() => {
@@ -1130,15 +1233,236 @@ export function ChatView({
   function handleSelectChannel(channelId: string, explicitSlug?: string) {
     setActiveChannelId(channelId);
     setActiveThreadRootId(null);
+    setThreadAlsoSendToChannel(false);
     setMembersOpen(false);
     setMembersError(null);
     setPickerMessageId(null);
     setShowPinnedOnly(false);
+    setIsDragActive(false);
+    dragDepthRef.current = 0;
+    revokePreviewUrls(stagedAttachmentsRef.current);
+    revokePreviewUrls(threadStagedAttachmentsRef.current);
+    setStagedAttachments([]);
+    setThreadStagedAttachments([]);
     cancelEditMessage();
     const matched = mergedChannels.find((c) => c.id === channelId);
     const nextSlug = explicitSlug || matched?.slug || channelId;
     if (nextSlug) {
       onSelectChannelSlug?.(nextSlug);
+    }
+  }
+
+  // ---- Chat Media Attachment Staging & Upload ----
+  const uploadSingleStagedFile = useCallback(
+    async (channelId: string, target: "main" | "thread", localId: string, file: File) => {
+      const setTarget = target === "main" ? setStagedAttachments : setThreadStagedAttachments;
+      try {
+        const dims = await probeImageDimensions(file);
+        const formData = new FormData();
+        formData.append("file", file, file.name || "attachment");
+        if (dims) {
+          formData.append("width", String(dims.width));
+          formData.append("height", String(dims.height));
+        }
+
+        const res = await fetch(
+          `/api/v1/chat/channels/${encodeURIComponent(channelId)}/attachments`,
+          {
+            method: "POST",
+            body: formData,
+          },
+        );
+        const data = (await res.json().catch(() => null)) as {
+          attachment?: ChatAttachmentView;
+          error?: string;
+        } | null;
+
+        if (activeChannelIdRef.current !== channelId) return;
+
+        if (!res.ok || !data?.attachment) {
+          const message = data?.error ?? "Unable to upload attachment.";
+          setTarget((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: "error", error: message } : item,
+            ),
+          );
+          onNotify?.(message, "error");
+          return;
+        }
+
+        const uploaded = data.attachment;
+        setTarget((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: "ready", error: undefined, attachment: uploaded }
+              : item,
+          ),
+        );
+      } catch {
+        if (activeChannelIdRef.current !== channelId) return;
+        const message = "Network error while uploading attachment.";
+        setTarget((prev) =>
+          prev.map((item) =>
+            item.localId === localId ? { ...item, status: "error", error: message } : item,
+          ),
+        );
+        onNotify?.(message, "error");
+      }
+    },
+    [onNotify],
+  );
+
+  const uploadChatFiles = useCallback(
+    (incomingFiles: File[], target: "main" | "thread") => {
+      if (!activeChannel || activeChannel.archived || incomingFiles.length === 0) return;
+      const channelId = activeChannel.id;
+      const currentList =
+        target === "main" ? stagedAttachmentsRef.current : threadStagedAttachmentsRef.current;
+      const remainingSlots = Math.max(
+        0,
+        CHAT_MEDIA_LIMITS.maxAttachmentsPerMessage - currentList.length,
+      );
+
+      if (remainingSlots <= 0) {
+        onNotify?.(
+          `You can attach up to ${CHAT_MEDIA_LIMITS.maxAttachmentsPerMessage} files per message.`,
+          "warning",
+        );
+        return;
+      }
+
+      if (incomingFiles.length > remainingSlots) {
+        onNotify?.(
+          `Only the first ${remainingSlots} ${remainingSlots === 1 ? "file was" : "files were"} added (max ${CHAT_MEDIA_LIMITS.maxAttachmentsPerMessage} per message).`,
+          "warning",
+        );
+      }
+
+      const accepted: StagedChatAttachment[] = [];
+      for (const file of incomingFiles.slice(0, remainingSlots)) {
+        if (file.size <= 0) {
+          onNotify?.(`"${file.name || "File"}" is empty and cannot be uploaded.`, "error");
+          continue;
+        }
+        if (file.size > CHAT_MEDIA_LIMITS.maxAttachmentBytes) {
+          onNotify?.(
+            `"${file.name || "File"}" exceeds the ${formatBytes(CHAT_MEDIA_LIMITS.maxAttachmentBytes)} limit.`,
+            "error",
+          );
+          continue;
+        }
+        const localId = `staged_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const previewUrl =
+          file.type.startsWith("image/") &&
+          file.type !== "image/svg+xml" &&
+          typeof URL !== "undefined"
+            ? URL.createObjectURL(file)
+            : null;
+        accepted.push({
+          localId,
+          file,
+          filename: file.name || "attachment",
+          sizeBytes: file.size,
+          previewUrl,
+          status: "uploading",
+        });
+      }
+
+      if (accepted.length === 0) return;
+
+      const setTarget = target === "main" ? setStagedAttachments : setThreadStagedAttachments;
+      setTarget((prev) => [...prev, ...accepted]);
+      for (const item of accepted) {
+        void uploadSingleStagedFile(channelId, target, item.localId, item.file);
+      }
+    },
+    [activeChannel, onNotify, uploadSingleStagedFile],
+  );
+
+  function handleRemoveStaged(target: "main" | "thread", localId: string) {
+    const setTarget = target === "main" ? setStagedAttachments : setThreadStagedAttachments;
+    setTarget((prev) => {
+      const targetItem = prev.find((item) => item.localId === localId);
+      if (targetItem?.previewUrl && typeof URL !== "undefined") {
+        URL.revokeObjectURL(targetItem.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }
+
+  function handleRetryStaged(target: "main" | "thread", localId: string) {
+    if (!activeChannel) return;
+    const list =
+      target === "main" ? stagedAttachmentsRef.current : threadStagedAttachmentsRef.current;
+    const item = list.find((entry) => entry.localId === localId);
+    if (!item) return;
+    const setTarget = target === "main" ? setStagedAttachments : setThreadStagedAttachments;
+    setTarget((prev) =>
+      prev.map((entry) =>
+        entry.localId === localId ? { ...entry, status: "uploading", error: undefined } : entry,
+      ),
+    );
+    void uploadSingleStagedFile(activeChannel.id, target, localId, item.file);
+  }
+
+  function handleComposerPaste(e: ClipboardEvent<HTMLTextAreaElement>, target: "main" | "thread") {
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+    const files: File[] = [];
+    if (clipboard.files && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        files.push(file);
+      }
+    } else if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      uploadChatFiles(files, target);
+    }
+  }
+
+  function hasDraggedFiles(e: DragEvent<HTMLElement>): boolean {
+    const types = e.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  }
+
+  function handleConversationDragEnter(e: DragEvent<HTMLElement>) {
+    if (!activeChannel || activeChannel.archived || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragActive(true);
+  }
+
+  function handleConversationDragOver(e: DragEvent<HTMLElement>) {
+    if (!activeChannel || activeChannel.archived || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleConversationDragLeave(e: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+    }
+  }
+
+  function handleConversationDrop(e: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragActive(false);
+    if (!activeChannel || activeChannel.archived) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      uploadChatFiles(files, "main");
     }
   }
 
@@ -1276,14 +1600,39 @@ export function ChatView({
     }
   }
 
+  const readyMainAttachments = stagedAttachments.filter(
+    (item): item is StagedChatAttachment & { attachment: ChatAttachmentView } =>
+      item.status === "ready" && Boolean(item.attachment),
+  );
+  const hasMainUploading = stagedAttachments.some((item) => item.status === "uploading");
+  const canSubmitMain =
+    !sending && !hasMainUploading && (draft.trim().length > 0 || readyMainAttachments.length > 0);
+
+  const readyThreadAttachments = threadStagedAttachments.filter(
+    (item): item is StagedChatAttachment & { attachment: ChatAttachmentView } =>
+      item.status === "ready" && Boolean(item.attachment),
+  );
+  const hasThreadUploading = threadStagedAttachments.some((item) => item.status === "uploading");
+  const canSubmitThread =
+    !threadSending &&
+    !hasThreadUploading &&
+    (threadDraft.trim().length > 0 || readyThreadAttachments.length > 0);
+
   async function handleSubmit(e: SyntheticEvent) {
     e.preventDefault();
-    if (!activeChannel || !draft.trim() || sending) return;
-    const channelId = activeChannel.id;
+    if (!activeChannel || sending || hasMainUploading) return;
     const body = draft.trim();
+    const attachmentIds = readyMainAttachments.map((item) => item.attachment.id);
+    if (!body && attachmentIds.length === 0) return;
+
+    const channelId = activeChannel.id;
     setSending(true);
     try {
-      const data = await towerRpc.chat.messages.send({ channelId, body });
+      const data = await towerRpc.chat.messages.send({
+        channelId,
+        body,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+      });
       const persisted = data.message as unknown as ChatMessageExtended | undefined;
       if (persisted && typeof persisted.id === "string") {
         setLoadedMessagesByChannel((prev) => {
@@ -1310,6 +1659,8 @@ export function ChatView({
         );
       }
       setDraft("");
+      revokePreviewUrls(stagedAttachmentsRef.current);
+      setStagedAttachments([]);
       isNearBottomRef.current = true;
       setScrolledUp(false);
       requestAnimationFrame(() => {
@@ -1317,7 +1668,7 @@ export function ChatView({
         if (el) el.scrollTop = el.scrollHeight;
       });
     } catch (err) {
-      if (!(err instanceof Error && "status" in err)) {
+      if (attachmentIds.length === 0 && !(err instanceof Error && "status" in err)) {
         try {
           await onSendMessage(channelId, body);
           setDraft("");
@@ -1340,45 +1691,97 @@ export function ChatView({
 
   async function handleThreadSubmit(e: SyntheticEvent) {
     e.preventDefault();
-    if (!activeChannel || !activeThreadRoot || !threadDraft.trim() || threadSending) return;
+    if (!activeChannel || !activeThreadRoot || threadSending || hasThreadUploading) return;
     const body = threadDraft.trim();
+    const attachmentIds = readyThreadAttachments.map((item) => item.attachment.id);
+    const attachments = readyThreadAttachments.map((item) => item.attachment);
+    if (!body && attachmentIds.length === 0) return;
+
+    const channelId = activeChannel.id;
     const rootId = activeThreadRoot.id;
+    const alsoSend = threadAlsoSendToChannel;
     const optimisticId = `local_reply_${Date.now()}`;
     const optimisticReply: ChatMessageExtended = {
       id: optimisticId,
-      channelId: activeChannel.id,
+      channelId,
       threadRootId: rootId,
       authorId: currentUser?.id ?? "self",
       authorName: "You",
       authorHandle: "you",
       authorType: "human",
       body,
+      attachments,
+      alsoSendToChannel: alsoSend,
       reactions: [],
       replyCount: 0,
       createdAt: new Date().toISOString(),
     };
 
     setThreadDraft("");
+    setThreadAlsoSendToChannel(false);
+    revokePreviewUrls(threadStagedAttachmentsRef.current);
+    setThreadStagedAttachments([]);
     setThreadSending(true);
     setThreadRepliesByRoot((prev) => ({
       ...prev,
       [rootId]: [...(prev[rootId] ?? []), optimisticReply],
     }));
+    if (alsoSend) {
+      setLoadedMessagesByChannel((prev) => ({
+        ...prev,
+        [channelId]: [...(prev[channelId] ?? []), optimisticReply].sort(
+          (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+        ),
+      }));
+    }
 
     try {
       const data = await towerRpc.chat.messages.send({
-        channelId: activeChannel.id,
+        channelId,
         body,
         parentMessageId: rootId,
+        alsoSendToChannel: alsoSend,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
       });
       const persisted = data.message as unknown as ChatMessageExtended | undefined;
       if (persisted && typeof persisted.id === "string") {
-        setThreadRepliesByRoot((prev) => ({
-          ...prev,
-          [rootId]: (prev[rootId] ?? []).map((item) =>
-            item.id === optimisticId ? persisted : item,
-          ),
-        }));
+        setThreadRepliesByRoot((prev) => {
+          const withoutOptimistic = (prev[rootId] ?? []).filter(
+            (item) => item.id !== optimisticId && item.id !== persisted.id,
+          );
+          const next = [...withoutOptimistic, persisted].sort(
+            (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+          );
+          return { ...prev, [rootId]: next };
+        });
+
+        if (alsoSend || persisted.alsoSendToChannel) {
+          setLoadedMessagesByChannel((prev) => {
+            const withoutOptimistic = (prev[channelId] ?? []).filter(
+              (item) => item.id !== optimisticId && item.id !== persisted.id,
+            );
+            const next = [...withoutOptimistic, persisted].sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+            );
+            return { ...prev, [channelId]: next };
+          });
+          const mergedById = new Map<string, ChatMessageView>();
+          for (const item of [
+            ...(messagesByChannel[channelId] ?? []),
+            ...(loadedMessagesByChannel[channelId] ?? []).filter(
+              (entry) => entry.id !== optimisticId,
+            ),
+            persisted,
+          ]) {
+            mergedById.set(item.id, item);
+          }
+          onChannelMessagesLoadedRef.current?.(
+            channelId,
+            [...mergedById.values()].sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+            ),
+          );
+        }
       }
     } catch {
       // Optimistic local reply remains visible cleanly
@@ -1567,8 +1970,27 @@ export function ChatView({
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <section
             aria-label="Conversation"
+            onDragEnter={handleConversationDragEnter}
+            onDragOver={handleConversationDragOver}
+            onDragLeave={handleConversationDragLeave}
+            onDrop={handleConversationDrop}
             className="relative flex min-h-0 min-w-0 flex-1 flex-col"
           >
+            {isDragActive && !activeChannel.archived && (
+              <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-background/90 p-6 text-center backdrop-blur-xs">
+                <div className="flex size-12 items-center justify-center rounded-full bg-accent text-primary">
+                  <Upload className="size-6" aria-hidden="true" />
+                </div>
+                <p className="text-sm font-semibold text-foreground">
+                  Drop files to upload to{" "}
+                  {activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}
+                </p>
+                <p className="text-xs tabular-nums text-muted-foreground">
+                  Up to {formatBytes(CHAT_MEDIA_LIMITS.maxAttachmentBytes)} each · Max{" "}
+                  {CHAT_MEDIA_LIMITS.maxAttachmentsPerMessage} files per message
+                </p>
+              </div>
+            )}
             {/* Room Header */}
             <div className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
               <div className="min-w-0">
@@ -1784,13 +2206,20 @@ export function ChatView({
                 ) : (
                   visibleMessages.map((msg) => {
                     const reactions = getMessageReactions(msg);
-                    const replyCount = getDisplayedReplyCount(msg);
+                    const replyCount = msg.threadRootId ? 0 : getDisplayedReplyCount(msg);
                     const isPinned = isMessagePinned(msg, pinnedMessageIds);
-                    const isThreadOpen = activeThreadRootId === msg.id;
+                    const isThreadOpen = activeThreadRootId === (msg.threadRootId ?? msg.id);
                     const isPickerOpen = pickerMessageId === msg.id;
                     const isEditing = editingMessageId === msg.id;
                     const allowEdit = canEditMessage(msg);
                     const allowDelete = canDeleteMessage(msg);
+                    const broadcastThreadRootId =
+                      msg.threadRootId && msg.alsoSendToChannel ? msg.threadRootId : null;
+                    const broadcastParent = broadcastThreadRootId
+                      ? rawMessagesById.get(broadcastThreadRootId)
+                      : undefined;
+                    const hasBodyText = msg.body.trim().length > 0;
+                    const msgAttachments = msg.attachments ?? [];
 
                     return (
                       <article
@@ -1845,6 +2274,31 @@ export function ChatView({
                             )}
                           </div>
 
+                          {broadcastThreadRootId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMembersOpen(false);
+                                setActiveThreadRootId(broadcastThreadRootId);
+                              }}
+                              className="mt-1 inline-flex min-h-11 max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-muted/45 px-2.5 py-1 text-start text-xs text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-8"
+                            >
+                              <CornerDownRight
+                                className="size-3.5 shrink-0 text-primary"
+                                aria-hidden="true"
+                              />
+                              <span className="shrink-0 font-medium text-primary">
+                                Replied to a thread
+                              </span>
+                              {broadcastParent && (
+                                <span className="truncate">
+                                  · {broadcastParent.authorName}:{" "}
+                                  {getMessagePreviewSnippet(broadcastParent)}
+                                </span>
+                              )}
+                            </button>
+                          )}
+
                           {isEditing ? (
                             <div className="mt-2 space-y-2">
                               <textarea
@@ -1894,28 +2348,22 @@ export function ChatView({
                               </div>
                             </div>
                           ) : (
-                            <ChatMessageBody content={msg.body} />
+                            hasBodyText && <ChatMessageBody content={msg.body} />
                           )}
 
-                          {/* Quick Emoji Picker */}
+                          {msgAttachments.length > 0 && (
+                            <MessageAttachments
+                              attachments={msgAttachments}
+                              onOpenLightbox={setLightboxAttachment}
+                            />
+                          )}
+
+                          {/* Any-Emoji Reaction Picker Popover */}
                           {isPickerOpen && (
-                            <div
-                              role="toolbar"
-                              aria-label="Quick reactions"
-                              className="mt-2 inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1 shadow-xs"
-                            >
-                              {QUICK_REACTIONS.map((emoji) => (
-                                <button
-                                  key={emoji}
-                                  type="button"
-                                  aria-label={`React with ${emoji}`}
-                                  onClick={() => void handleToggleReaction(msg, emoji)}
-                                  className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent"
-                                >
-                                  {emoji}
-                                </button>
-                              ))}
-                            </div>
+                            <EmojiPickerPopover
+                              onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
+                              onClose={() => setPickerMessageId(null)}
+                            />
                           )}
 
                           {/* Reaction Chips & Thread Reply Count */}
@@ -1979,7 +2427,7 @@ export function ChatView({
                               type="button"
                               onClick={() => {
                                 setMembersOpen(false);
-                                setActiveThreadRootId(msg.id);
+                                setActiveThreadRootId(msg.threadRootId ?? msg.id);
                               }}
                               className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
                             >
@@ -2063,7 +2511,35 @@ export function ChatView({
                 </div>
               ) : (
                 <div>
+                  <StagedAttachmentTray
+                    items={stagedAttachments}
+                    onRemove={(localId) => handleRemoveStaged("main", localId)}
+                    onRetry={(localId) => handleRetryStaged("main", localId)}
+                  />
+                  <input
+                    ref={mainFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      e.target.value = "";
+                      if (files.length > 0) {
+                        uploadChatFiles(files, "main");
+                      }
+                    }}
+                  />
                   <div className="flex items-end gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-touch"
+                      aria-label="Attach files"
+                      title="Attach files"
+                      onClick={() => mainFileInputRef.current?.click()}
+                    >
+                      <Paperclip className="size-4" aria-hidden="true" />
+                    </Button>
                     <textarea
                       ref={composerRef}
                       rows={1}
@@ -2072,6 +2548,7 @@ export function ChatView({
                         setDraft(e.target.value);
                         resizeAutoTextarea(e.currentTarget);
                       }}
+                      onPaste={(e) => handleComposerPaste(e, "main")}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
@@ -2087,14 +2564,15 @@ export function ChatView({
                       variant="primary"
                       size="touch"
                       className="shrink-0"
-                      disabled={!draft.trim() || sending}
+                      disabled={!canSubmitMain}
                     >
                       <Send className="size-4" aria-hidden="true" />
                       <span>Send</span>
                     </Button>
                   </div>
                   <p className="mt-1 hidden text-[11px] text-muted-foreground sm:block">
-                    Markdown supported · <kbd className="font-mono">Enter</kbd> to send ·{" "}
+                    Markdown supported · Paste or drop files ·{" "}
+                    <kbd className="font-mono">Enter</kbd> to send ·{" "}
                     <kbd className="font-mono">Shift+Enter</kbd> for newline
                   </p>
                 </div>
@@ -2150,7 +2628,15 @@ export function ChatView({
                         {activeThreadRoot.editedAt ? " (edited)" : ""}
                       </span>
                     </div>
-                    <ChatMessageBody content={activeThreadRoot.body} />
+                    {activeThreadRoot.body.trim().length > 0 && (
+                      <ChatMessageBody content={activeThreadRoot.body} />
+                    )}
+                    {(activeThreadRoot.attachments?.length ?? 0) > 0 && (
+                      <MessageAttachments
+                        attachments={activeThreadRoot.attachments ?? []}
+                        onOpenLightbox={setLightboxAttachment}
+                      />
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -2172,6 +2658,8 @@ export function ChatView({
                       {activeThreadReplies.map((reply) => {
                         const replyReactions = getMessageReactions(reply);
                         const isReplyEditing = editingMessageId === reply.id;
+                        const isReplyPickerOpen = pickerMessageId === reply.id;
+                        const replyAttachments = reply.attachments ?? [];
                         return (
                           <article key={reply.id} className="flex items-start gap-2.5">
                             <div
@@ -2194,7 +2682,7 @@ export function ChatView({
                                   <span className="text-xs font-semibold text-foreground">
                                     {reply.authorName}
                                   </span>
-                                  <span className="text-[11px] text-muted-foreground">
+                                  <span className="text-[11px] tabular-nums text-muted-foreground">
                                     {new Date(reply.createdAt).toLocaleTimeString([], {
                                       hour: "numeric",
                                       minute: "2-digit",
@@ -2205,14 +2693,30 @@ export function ChatView({
                                       (edited)
                                     </span>
                                   )}
+                                  {reply.alsoSendToChannel && (
+                                    <Badge tone="neutral">Also sent to channel</Badge>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label="Add reaction to reply"
+                                    aria-expanded={isReplyPickerOpen}
+                                    onClick={() =>
+                                      setPickerMessageId((current) =>
+                                        current === reply.id ? null : reply.id,
+                                      )
+                                    }
+                                    className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground sm:min-h-7 sm:min-w-7"
+                                  >
+                                    <SmilePlus className="size-3.5" aria-hidden="true" />
+                                  </button>
                                   {canEditMessage(reply) && (
                                     <button
                                       type="button"
                                       aria-label="Edit thread reply"
                                       onClick={() => startEditMessage(reply)}
-                                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                                      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground sm:min-h-7 sm:min-w-7"
                                     >
                                       <Edit3 className="size-3" aria-hidden="true" />
                                     </button>
@@ -2223,7 +2727,7 @@ export function ChatView({
                                       aria-label="Delete thread reply"
                                       disabled={deletingMessageId === reply.id}
                                       onClick={() => void handleDeleteMessage(reply)}
-                                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-destructive hover:bg-destructive/10"
+                                      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-destructive transition-colors duration-150 hover:bg-destructive/10 sm:min-h-7 sm:min-w-7"
                                     >
                                       <Trash2 className="size-3" aria-hidden="true" />
                                     </button>
@@ -2275,7 +2779,23 @@ export function ChatView({
                                   </div>
                                 </div>
                               ) : (
-                                <ChatMessageBody content={reply.body} />
+                                reply.body.trim().length > 0 && (
+                                  <ChatMessageBody content={reply.body} />
+                                )
+                              )}
+
+                              {replyAttachments.length > 0 && (
+                                <MessageAttachments
+                                  attachments={replyAttachments}
+                                  onOpenLightbox={setLightboxAttachment}
+                                />
+                              )}
+
+                              {isReplyPickerOpen && (
+                                <EmojiPickerPopover
+                                  onSelect={(emoji) => void handleToggleReaction(reply, emoji)}
+                                  onClose={() => setPickerMessageId(null)}
+                                />
                               )}
 
                               {replyReactions.length > 0 && (
@@ -2287,14 +2807,14 @@ export function ChatView({
                                       aria-pressed={r.reactedByMe}
                                       onClick={() => void handleToggleReaction(reply, r.emoji)}
                                       className={cn(
-                                        "inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-xs transition-colors duration-150",
+                                        "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-xs transition-colors duration-150 sm:min-h-8",
                                         r.reactedByMe
                                           ? "border-primary/40 bg-accent text-primary"
                                           : "border-border bg-muted/60 text-foreground",
                                       )}
                                     >
                                       <span>{r.emoji}</span>
-                                      <span>{r.count}</span>
+                                      <span className="tabular-nums">{r.count}</span>
                                     </button>
                                   ))}
                                 </div>
@@ -2311,7 +2831,35 @@ export function ChatView({
                   onSubmit={handleThreadSubmit}
                   className="shrink-0 border-t border-border bg-card p-3"
                 >
+                  <StagedAttachmentTray
+                    items={threadStagedAttachments}
+                    onRemove={(localId) => handleRemoveStaged("thread", localId)}
+                    onRetry={(localId) => handleRetryStaged("thread", localId)}
+                  />
+                  <input
+                    ref={threadFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      e.target.value = "";
+                      if (files.length > 0) {
+                        uploadChatFiles(files, "thread");
+                      }
+                    }}
+                  />
                   <div className="flex items-end gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-touch"
+                      aria-label="Attach files to thread reply"
+                      title="Attach files"
+                      onClick={() => threadFileInputRef.current?.click()}
+                    >
+                      <Paperclip className="size-4" aria-hidden="true" />
+                    </Button>
                     <textarea
                       ref={threadComposerRef}
                       rows={1}
@@ -2320,6 +2868,7 @@ export function ChatView({
                         setThreadDraft(e.target.value);
                         resizeAutoTextarea(e.currentTarget, 120);
                       }}
+                      onPaste={(e) => handleComposerPaste(e, "thread")}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
@@ -2335,12 +2884,25 @@ export function ChatView({
                       variant="primary"
                       size="touch"
                       className="shrink-0"
-                      disabled={!threadDraft.trim() || threadSending}
+                      disabled={!canSubmitThread}
                     >
                       <Send className="size-4" aria-hidden="true" />
                       <span>Reply</span>
                     </Button>
                   </div>
+                  <label className="mt-1.5 inline-flex min-h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none hover:text-foreground sm:min-h-8">
+                    <input
+                      type="checkbox"
+                      checked={threadAlsoSendToChannel}
+                      onChange={(e) => setThreadAlsoSendToChannel(e.target.checked)}
+                      className="size-4 rounded border-input accent-primary"
+                    />
+                    <span>
+                      {activeChannel.kind === "dm"
+                        ? "Also send to conversation"
+                        : `Also send to #${activeChannel.name}`}
+                    </span>
+                  </label>
                 </form>
               </aside>
             </div>
@@ -2710,6 +3272,12 @@ export function ChatView({
           />
         </form>
       </Modal>
+
+      {/* Image Lightbox Modal */}
+      <ChatImageLightbox
+        attachment={lightboxAttachment}
+        onClose={() => setLightboxAttachment(null)}
+      />
     </div>
   );
 }

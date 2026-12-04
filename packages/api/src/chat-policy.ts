@@ -166,6 +166,7 @@ export async function enforceAgentPostingPolicy(
   channel: ChatChannelWithAgents,
   body: string,
   threadRootId?: string | null,
+  hasAttachments = false,
 ): Promise<{ ok: true } | { ok: false; status: 400 | 403 | 429; error: string }> {
   // SEC-06: Validate same-channel thread root for both human and agent replies.
   const rootMessage = threadRootId
@@ -188,7 +189,7 @@ export async function enforceAgentPostingPolicy(
     return { ok: false, status: 403, error: "Missing agent identity" };
   }
 
-  if (body.trim().length === 0) {
+  if (body.trim().length === 0 && !hasAttachments) {
     return { ok: false, status: 403, error: "Message body cannot be empty" };
   }
 

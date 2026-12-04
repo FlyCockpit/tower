@@ -1,5 +1,6 @@
 import { implement } from "@orpc/server";
 import {
+  type ChatAttachmentView,
   type DomainDnsStatusView,
   isSafeWebhookUrl,
   type MailMessageView,
@@ -78,6 +79,7 @@ import {
   type TowerRuntime,
   VALID_SCOPE_SET,
 } from "../context.ts";
+import { validateStagedChatAttachments } from "../routes/media-utils.ts";
 
 export interface TowerOrpcContext {
   request: Request;
@@ -3155,50 +3157,68 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
           }
 
           const viewerId = actor.kind === "agent" && actor.agentId ? actor.agentId : actor.user.id;
-          let messages = await repos.chat.listMessages(input.channelId, { limit: input.limit });
+          const threadRootId = input.threadRootId || undefined;
+          let messages = await repos.chat.listMessages(input.channelId, {
+            threadRootId,
+            limit: input.limit,
+          });
 
           if (actor.kind === "agent" && actor.agentId) {
             const agentMembership = authz.channel.agents.find((a) => a.agentId === actor.agentId);
             if (agentMembership?.visibility === "mention-only") {
               const handle = agentMembership.handle;
-              const candidateMessages =
-                input.limit < 200
-                  ? await repos.chat.listMessages(input.channelId, { limit: 200 })
-                  : messages;
-
-              const { results: threadRows } = await repos.db
-                .prepare(
-                  `SELECT id, thread_root_id, author_id, body
-                   FROM chat_messages
-                   WHERE channel_id = ? AND deleted_at IS NULL`,
-                )
-                .bind(input.channelId)
-                .all<{
-                  id: string;
-                  thread_root_id: string | null;
-                  author_id: string;
-                  body: string;
-                }>();
-
-              const mentionedThreadRoots = new Set<string>();
-              for (const row of threadRows) {
-                if (
-                  row.author_id === actor.agentId ||
-                  containsAgentHandleMention(row.body, handle)
-                ) {
-                  mentionedThreadRoots.add(row.thread_root_id ?? row.id);
+              if (threadRootId) {
+                const rootMsg = await repos.chat.getMessageInChannel(input.channelId, threadRootId);
+                const rootMentions =
+                  rootMsg !== null &&
+                  (rootMsg.authorId === actor.agentId ||
+                    containsAgentHandleMention(rootMsg.body, handle));
+                const anyReplyMentions = messages.some(
+                  (m) => m.authorId === actor.agentId || containsAgentHandleMention(m.body, handle),
+                );
+                if (!rootMentions && !anyReplyMentions) {
+                  messages = [];
                 }
-              }
+              } else {
+                const candidateMessages =
+                  input.limit < 200
+                    ? await repos.chat.listMessages(input.channelId, { limit: 200 })
+                    : messages;
 
-              messages = candidateMessages
-                .filter(
-                  (m) =>
-                    m.authorId === actor.agentId ||
-                    containsAgentHandleMention(m.body, handle) ||
-                    mentionedThreadRoots.has(m.id) ||
-                    (m.threadRootId !== null && mentionedThreadRoots.has(m.threadRootId)),
-                )
-                .slice(-input.limit);
+                const { results: threadRows } = await repos.db
+                  .prepare(
+                    `SELECT id, thread_root_id, author_id, body
+                     FROM chat_messages
+                     WHERE channel_id = ? AND deleted_at IS NULL`,
+                  )
+                  .bind(input.channelId)
+                  .all<{
+                    id: string;
+                    thread_root_id: string | null;
+                    author_id: string;
+                    body: string;
+                  }>();
+
+                const mentionedThreadRoots = new Set<string>();
+                for (const row of threadRows) {
+                  if (
+                    row.author_id === actor.agentId ||
+                    containsAgentHandleMention(row.body, handle)
+                  ) {
+                    mentionedThreadRoots.add(row.thread_root_id ?? row.id);
+                  }
+                }
+
+                messages = candidateMessages
+                  .filter(
+                    (m) =>
+                      m.authorId === actor.agentId ||
+                      containsAgentHandleMention(m.body, handle) ||
+                      mentionedThreadRoots.has(m.id) ||
+                      (m.threadRootId !== null && mentionedThreadRoots.has(m.threadRootId)),
+                  )
+                  .slice(-input.limit);
+              }
             }
           }
 
@@ -3222,7 +3242,7 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             throw errors.FORBIDDEN({ message: authz.error });
           }
 
-          const threadRootId = input.parentMessageId ?? null;
+          const threadRootId = input.threadRootId ?? input.parentMessageId ?? null;
           if (threadRootId !== null) {
             const rootMessage = await repos.chat.getMessageInChannel(input.channelId, threadRootId);
             if (!rootMessage) {
@@ -3232,7 +3252,16 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             }
           }
 
-          const mentionedAgentIds = extractMentionedAgentIds(input.body, authz.channel.agents);
+          const body = input.body ?? "";
+          const alsoSendToChannel = Boolean(input.alsoSendToChannel);
+          const attachmentIds = input.attachmentIds ?? [];
+          if (body.trim().length === 0 && attachmentIds.length === 0) {
+            throw errors.BAD_REQUEST({
+              message: "Message body or at least one attachment is required",
+            });
+          }
+
+          const mentionedAgentIds = extractMentionedAgentIds(body, authz.channel.agents);
 
           if (actor.kind === "agent") {
             if (!actor.agentId) {
@@ -3243,8 +3272,9 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
               repos,
               actor,
               authz.channel,
-              input.body,
+              body,
               threadRootId,
+              attachmentIds.length > 0,
             );
             if (!policy.ok) {
               await runtime.appendAudit(
@@ -3269,6 +3299,17 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
               throw errors.NOT_FOUND({ message: "Agent identity not found" });
             }
 
+            if (attachmentIds.length > 0) {
+              const preCheck = await validateStagedChatAttachments(repos, {
+                attachmentIds,
+                channelId: input.channelId,
+                uploadedById: agent.id,
+              });
+              if (!preCheck.ok) {
+                throw errors.BAD_REQUEST({ message: preCheck.error });
+              }
+            }
+
             const created = await repos.chat.postMessage({
               channelId: input.channelId,
               threadRootId,
@@ -3276,8 +3317,24 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
               authorName: agent.displayName,
               authorHandle: agent.handle,
               authorType: "agent",
-              body: input.body,
+              body,
+              alsoSendToChannel,
             });
+
+            let boundAttachments: ChatAttachmentView[] = [];
+            if (attachmentIds.length > 0) {
+              const bindRes = await repos.chat.bindChatAttachmentsToMessage({
+                attachmentIds,
+                channelId: input.channelId,
+                uploadedById: agent.id,
+                messageId: created.id,
+              });
+              if (!bindRes.ok) {
+                await repos.chat.deleteMessage(input.channelId, created.id, agent.id, true);
+                throw errors.BAD_REQUEST({ message: bindRes.error });
+              }
+              boundAttachments = bindRes.attachments;
+            }
 
             await runtime.appendAudit(
               repos,
@@ -3285,11 +3342,15 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
               "chat.messages.post",
               `channel:${input.channelId}`,
               "ok",
-              { mentionedAgentIds },
+              {
+                mentionedAgentIds,
+                attachmentCount: boundAttachments.length,
+                alsoSendToChannel,
+              },
             );
 
             const agentMessageView = mapChatMessageToView(
-              { ...created, reactions: [], replyCount: 0 },
+              { ...created, attachments: boundAttachments, reactions: [], replyCount: 0 },
               agent.id,
             );
             broadcastToChatRoomHub(runtime.getEnv(), input.channelId, {
@@ -3304,6 +3365,17 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             };
           }
 
+          if (attachmentIds.length > 0) {
+            const preCheck = await validateStagedChatAttachments(repos, {
+              attachmentIds,
+              channelId: input.channelId,
+              uploadedById: actor.user.id,
+            });
+            if (!preCheck.ok) {
+              throw errors.BAD_REQUEST({ message: preCheck.error });
+            }
+          }
+
           const handle = actor.user.email.split("@")[0] ?? actor.user.id;
           const created = await repos.chat.postMessage({
             channelId: input.channelId,
@@ -3312,8 +3384,24 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             authorName: actor.user.displayName,
             authorHandle: handle,
             authorType: "human",
-            body: input.body,
+            body,
+            alsoSendToChannel,
           });
+
+          let boundAttachments: ChatAttachmentView[] = [];
+          if (attachmentIds.length > 0) {
+            const bindRes = await repos.chat.bindChatAttachmentsToMessage({
+              attachmentIds,
+              channelId: input.channelId,
+              uploadedById: actor.user.id,
+              messageId: created.id,
+            });
+            if (!bindRes.ok) {
+              await repos.chat.deleteMessage(input.channelId, created.id, actor.user.id, true);
+              throw errors.BAD_REQUEST({ message: bindRes.error });
+            }
+            boundAttachments = bindRes.attachments;
+          }
 
           await runtime.appendAudit(
             repos,
@@ -3321,10 +3409,14 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             "chat.messages.post",
             `channel:${input.channelId}`,
             "ok",
-            { mentionedAgentIds },
+            {
+              mentionedAgentIds,
+              attachmentCount: boundAttachments.length,
+              alsoSendToChannel,
+            },
           );
           const humanMessageView = mapChatMessageToView(
-            { ...created, reactions: [], replyCount: 0 },
+            { ...created, attachments: boundAttachments, reactions: [], replyCount: 0 },
             actor.user.id,
           );
           broadcastToChatRoomHub(runtime.getEnv(), input.channelId, {

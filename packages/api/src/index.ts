@@ -11,6 +11,7 @@ import {
 import { createTowerOrpcHandlers } from "./orpc/handler.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerChatAgentRoutes } from "./routes/chat-agents.ts";
+import { registerFileShareRoutes } from "./routes/file-shares.ts";
 import { registerIdpScimRoutes } from "./routes/idp-scim.ts";
 import { registerMailRoutes } from "./routes/mail.ts";
 import { registerOpsComplianceRoutes } from "./routes/ops-compliance.ts";
@@ -269,6 +270,7 @@ export function createTowerApi(
   registerIdpScimRoutes(app, runtime);
   registerMailRoutes(app, runtime);
   registerChatAgentRoutes(app, runtime);
+  registerFileShareRoutes(app, runtime);
   registerProtocolRoutes(app, runtime);
   registerOpsComplianceRoutes(app, runtime);
 

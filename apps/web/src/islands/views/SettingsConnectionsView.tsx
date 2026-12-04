@@ -38,6 +38,7 @@ import {
   ImagePlus,
   KeyRound,
   Laptop,
+  Link2,
   Lock,
   Mail,
   MailCheck,
@@ -66,12 +67,17 @@ import {
   useMemo,
   useState,
 } from "react";
-import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
+import {
+  buildWorkspacePath,
+  isModifiedLinkClick,
+  type SettingsTabId,
+} from "../../lib/workspace-routes.ts";
 import { towerRpc } from "../lib/orpc-client.ts";
 import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
+import { SharedLinksView } from "./SharedLinksView.tsx";
 import { TotpSetupCard } from "./TotpSetupCard.tsx";
 
-export type SettingsTab = "security" | "connections" | "mail";
+export type SettingsTab = SettingsTabId;
 
 const SETTINGS_TAB_LINK_BASE_CLASS =
   "inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 text-sm font-medium no-underline transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
@@ -4102,6 +4108,25 @@ export function SettingsConnectionsView({
           <Mail className="size-4" aria-hidden="true" />
           <span>Mail &amp; Notifications</span>
         </a>
+        <a
+          role="tab"
+          aria-selected={activeTab === "links"}
+          href={buildWorkspacePath({ section: "settings", settingsTab: "links" })}
+          onClick={(e) => {
+            if (isModifiedLinkClick(e)) return;
+            e.preventDefault();
+            selectTab("links");
+          }}
+          className={cn(
+            SETTINGS_TAB_LINK_BASE_CLASS,
+            activeTab === "links"
+              ? SETTINGS_TAB_LINK_ACTIVE_CLASS
+              : SETTINGS_TAB_LINK_INACTIVE_CLASS,
+          )}
+        >
+          <Link2 className="size-4" aria-hidden="true" />
+          <span>Shared Links</span>
+        </a>
       </Tabs>
 
       {/* One-time secret reveal banner */}
@@ -6732,6 +6757,11 @@ export function SettingsConnectionsView({
           </Card>
         </div>
       ) : null}
+
+      {/* ================================================================= */}
+      {/* TAB 4: SHARED LINKS (MAIL DROP)                                   */}
+      {/* ================================================================= */}
+      {activeTab === "links" ? <SharedLinksView onNotify={emitNotice} /> : null}
 
       {/* ================================================================= */}
       {/* MODALS                                                            */}

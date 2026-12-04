@@ -1374,6 +1374,7 @@ describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Harden
         authorHandle: "alice",
         authorType: "human",
         body: "edited hello",
+        attachments: [],
         pinned: false,
         alsoSendToChannel: false,
         editedAt: "2026-12-01T10:05:00.000Z",

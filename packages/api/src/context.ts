@@ -37,6 +37,7 @@ import {
   createId,
   createLocalD1Database,
   createTowerObjectStores,
+  FileShareRepository,
   generateStorageDek,
   type IdpApplicationRecord,
   IdpOpsRepository,
@@ -96,6 +97,7 @@ export interface TowerRepositories {
   chat: ChatAgentRepository;
   cal: CalendarMeetingRepository;
   ops: IdpOpsRepository;
+  fileShares: FileShareRepository;
 }
 
 export interface ActorContext {
@@ -410,6 +412,7 @@ export class TowerRuntime {
   readonly #options: CreateTowerApiOptions;
   #cachedReposPromise: Promise<TowerRepositories | null> | null = null;
   #cachedObjectStores: TowerObjectStorageSet | null = null;
+  #fallbackMailBucket: MemoryR2Bucket | null = null;
   #mailboxDeks = new Map<string, string>();
   #mailboxPreferencesFallback = new Map<string, MailSettingsPreferences>();
   #hasMailboxPreferencesColumn: boolean | null = null;
@@ -562,11 +565,20 @@ export class TowerRuntime {
     return this.#hasMailboxPreferencesColumn;
   }
 
+  getRawMailBucket(): R2Bucket {
+    const env = this.getEnv();
+    const configured = this.#options.buckets?.MAIL_BUCKET ?? env.MAIL_BUCKET;
+    if (configured) return configured;
+    if (!this.#fallbackMailBucket) {
+      this.#fallbackMailBucket = new MemoryR2Bucket();
+    }
+    return this.#fallbackMailBucket;
+  }
+
   getObjectStores(): TowerObjectStorageSet {
     if (!this.#cachedObjectStores) {
       const env = this.getEnv();
-      const MAIL_BUCKET =
-        this.#options.buckets?.MAIL_BUCKET ?? env.MAIL_BUCKET ?? new MemoryR2Bucket();
+      const MAIL_BUCKET = this.getRawMailBucket();
       const ARCHIVE_BUCKET =
         this.#options.buckets?.ARCHIVE_BUCKET ?? env.ARCHIVE_BUCKET ?? new MemoryR2Bucket();
       const BACKUP_BUCKET =
@@ -713,6 +725,7 @@ export class TowerRuntime {
       chat: new ChatAgentRepository(db),
       cal: new CalendarMeetingRepository(db),
       ops: new IdpOpsRepository(db),
+      fileShares: new FileShareRepository(db),
     };
   }
 
@@ -1979,6 +1992,8 @@ export function mapChatMessageToView(
     authorHandle: msg.authorHandle,
     authorType: msg.authorType,
     body: msg.body,
+    attachments: msg.attachments ?? [],
+    alsoSendToChannel: Boolean(msg.alsoSendToChannel),
     pinned: msg.pinned,
     reactions: msg.reactions.map((r) => ({
       emoji: r.emoji,

@@ -1,4 +1,6 @@
 import {
+  CHAT_MEDIA_LIMITS,
+  type ChatAttachmentView,
   createAgentIdentityCredentialSchema,
   createAgentIdentitySchema,
   createChatChannelSchema,
@@ -18,6 +20,7 @@ import {
   normalizeCollisionKey,
   nowIso,
   type TowerEnvBindings,
+  toChatAttachmentView,
 } from "@tower/db";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -39,6 +42,15 @@ import {
   unauthorizedResponse,
   VALID_SCOPE_SET,
 } from "../context.ts";
+import {
+  getRawMediaBucket,
+  INLINE_SAFE_MIME_TYPES,
+  sanitizeDownloadFilename,
+  sha256HexBytes,
+  sniffMediaMime,
+  streamR2MediaResponse,
+  validateStagedChatAttachments,
+} from "./media-utils.ts";
 
 const DEFAULT_AGENT_CREDENTIAL_SCOPES: readonly TowerScope[] = [
   "chat:read",
@@ -452,7 +464,189 @@ function extractMentionedAgentIds(
   return Array.from(matched);
 }
 
+function parseOptionalPositiveIntDimension(raw: FormDataEntryValue | null): number | null {
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > 16_384) {
+    return null;
+  }
+  return parsed;
+}
+
+function isUploadedBlob(value: unknown): value is Blob & { name?: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as Blob).arrayBuffer === "function" &&
+    typeof (value as Blob).size === "number"
+  );
+}
+
 export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void {
+  // POST /api/v1/chat/channels/:id/attachments
+  app.post("/api/v1/chat/channels/:id/attachments", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "chat:write")) return c.json({ error: "Missing chat:write scope" }, 403);
+
+    const channelId = c.req.param("id");
+    const authz = await authorizeChannelAccess(repos, actor, channelId, "write");
+    if (!authz.ok) return c.json({ error: authz.error }, authz.status);
+
+    if (actor.kind === "agent" || actor.agentId) {
+      const pauseCheck = await assertAgentNotPaused(repos, actor);
+      if (!pauseCheck.ok) return c.json({ error: pauseCheck.error }, pauseCheck.status);
+
+      const agentId = actor.agentId;
+      if (!agentId) {
+        return c.json({ error: "Authenticated agent identity is missing" }, 403);
+      }
+      const membership = await repos.chat.getAgentChannelMembership(channelId, agentId);
+      if (!membership?.canUploadFiles) {
+        return c.json({ error: "Agent does not have file upload permission in this channel" }, 403);
+      }
+    }
+
+    const contentLengthHeader = c.req.header("content-length");
+    if (contentLengthHeader) {
+      const declaredLen = Number.parseInt(contentLengthHeader, 10);
+      if (
+        Number.isFinite(declaredLen) &&
+        declaredLen > CHAT_MEDIA_LIMITS.maxAttachmentBytes + 1024 * 1024
+      ) {
+        return c.json(
+          {
+            error: `Attachment exceeds maximum size of ${CHAT_MEDIA_LIMITS.maxAttachmentBytes} bytes`,
+            maxBytes: CHAT_MEDIA_LIMITS.maxAttachmentBytes,
+          },
+          413,
+        );
+      }
+    }
+
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) {
+      return c.json({ error: "Expected multipart/form-data upload" }, 400);
+    }
+
+    const fileEntry = formData.get("file");
+    if (!isUploadedBlob(fileEntry)) {
+      return c.json({ error: "Missing required file field" }, 400);
+    }
+
+    if (fileEntry.size <= 0) {
+      return c.json({ error: "Attachment file cannot be empty" }, 400);
+    }
+    if (fileEntry.size > CHAT_MEDIA_LIMITS.maxAttachmentBytes) {
+      return c.json(
+        {
+          error: `Attachment exceeds maximum size of ${CHAT_MEDIA_LIMITS.maxAttachmentBytes} bytes`,
+          maxBytes: CHAT_MEDIA_LIMITS.maxAttachmentBytes,
+        },
+        413,
+      );
+    }
+
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    if (bytes.byteLength <= 0) {
+      return c.json({ error: "Attachment file cannot be empty" }, 400);
+    }
+    if (bytes.byteLength > CHAT_MEDIA_LIMITS.maxAttachmentBytes) {
+      return c.json(
+        {
+          error: `Attachment exceeds maximum size of ${CHAT_MEDIA_LIMITS.maxAttachmentBytes} bytes`,
+          maxBytes: CHAT_MEDIA_LIMITS.maxAttachmentBytes,
+        },
+        413,
+      );
+    }
+
+    const rawName =
+      typeof fileEntry.name === "string" && fileEntry.name.trim().length > 0
+        ? fileEntry.name
+        : "attachment";
+    const safeFilename = sanitizeDownloadFilename(rawName);
+    const width = parseOptionalPositiveIntDimension(formData.get("width"));
+    const height = parseOptionalPositiveIntDimension(formData.get("height"));
+
+    const { mimeType, kind } = sniffMediaMime(bytes, fileEntry.type || "", safeFilename);
+    const sha256 = await sha256HexBytes(bytes);
+
+    const attachmentId = createId("catt");
+    const r2Key = `chat/${channelId}/${attachmentId}`;
+    const bucket = getRawMediaBucket(runtime);
+    await bucket.put(r2Key, bytes, {
+      httpMetadata: { contentType: mimeType },
+    });
+
+    const isAgent = actor.kind === "agent" || Boolean(actor.agentId);
+    const uploadedById = isAgent && actor.agentId ? actor.agentId : actor.user.id;
+    const uploadedByType: "human" | "agent" = isAgent ? "agent" : "human";
+
+    const record = await repos.chat.createChatAttachment({
+      id: attachmentId,
+      channelId,
+      uploadedById,
+      uploadedByType,
+      r2Key,
+      filename: safeFilename,
+      mimeType,
+      kind,
+      sizeBytes: bytes.byteLength,
+      width,
+      height,
+      sha256,
+    });
+
+    await runtime.appendAudit(
+      repos,
+      actor,
+      "chat.attachments.upload",
+      `channel:${channelId}`,
+      "ok",
+      {
+        attachmentId: record.id,
+        kind: record.kind,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+      },
+    );
+
+    return c.json({ attachment: toChatAttachmentView(record) }, 201);
+  });
+
+  // GET /api/v1/chat/attachments/:id
+  app.get("/api/v1/chat/attachments/:id", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const actor = await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+    if (!actor) return unauthorizedResponse(c);
+    if (!hasScope(actor, "chat:read")) return c.json({ error: "Missing chat:read scope" }, 403);
+
+    const attachmentId = c.req.param("id");
+    const record = await repos.chat.getChatAttachmentById(attachmentId);
+    if (!record || record.deletedAt !== null) {
+      return c.json({ error: "Attachment not found" }, 404);
+    }
+
+    const authz = await authorizeChannelAccess(repos, actor, record.channelId, "read");
+    if (!authz.ok) return c.json({ error: authz.error }, authz.status);
+
+    const downloadQuery = c.req.query("download");
+    const forceDownload = downloadQuery === "1" || downloadQuery === "true";
+
+    return streamR2MediaResponse(getRawMediaBucket(runtime), record.r2Key, c.req.raw, {
+      filename: record.filename,
+      mimeType: record.mimeType,
+      inline: !forceDownload && INLINE_SAFE_MIME_TYPES.has(record.mimeType),
+      cacheControl: "private, max-age=31536000, immutable",
+    });
+  });
+
   // GET /api/v1/chat/channels
   app.get("/api/v1/chat/channels", async (c) => {
     const repos = await runtime.getRepos();
@@ -826,6 +1020,7 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
       }
     }
     const mentionedAgentIds = extractMentionedAgentIds(parsed.data.body, authz.channel.agents);
+    const attachmentIds = parsed.data.attachmentIds ?? [];
 
     // Bind authorship strictly to the authenticated actor
     if (actor.kind === "agent") {
@@ -839,6 +1034,7 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
         authz.channel,
         parsed.data.body,
         threadRootId,
+        attachmentIds.length > 0,
       );
       if (!policy.ok) {
         await runtime.appendAudit(
@@ -858,6 +1054,17 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
       const agent = await repos.chat.getAgentById(actor.agentId);
       if (!agent) return c.json({ error: "Agent identity not found" }, 404);
 
+      if (attachmentIds.length > 0) {
+        const preCheck = await validateStagedChatAttachments(repos, {
+          attachmentIds,
+          channelId,
+          uploadedById: agent.id,
+        });
+        if (!preCheck.ok) {
+          return c.json({ error: preCheck.error }, 400);
+        }
+      }
+
       const created = await repos.chat.postMessage({
         channelId,
         threadRootId,
@@ -869,12 +1076,30 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
         alsoSendToChannel: parsed.data.alsoSendToChannel,
       });
 
+      let boundAttachments: ChatAttachmentView[] = [];
+      if (attachmentIds.length > 0) {
+        const bindRes = await repos.chat.bindChatAttachmentsToMessage({
+          attachmentIds,
+          channelId,
+          uploadedById: agent.id,
+          messageId: created.id,
+        });
+        if (!bindRes.ok) {
+          await repos.chat.deleteMessage(channelId, created.id, agent.id, true);
+          return c.json({ error: bindRes.error }, 400);
+        }
+        boundAttachments = bindRes.attachments;
+      }
+
       await runtime.appendAudit(repos, actor, "chat.messages.post", `channel:${channelId}`, "ok", {
         mentionedAgentIds,
+        attachmentCount: boundAttachments.length,
+        alsoSendToChannel: parsed.data.alsoSendToChannel,
       });
 
+      const createdWithAttachments = { ...created, attachments: boundAttachments };
       const agentMessageView = mapChatMessageToView(
-        { ...created, reactions: [], replyCount: 0 },
+        { ...createdWithAttachments, reactions: [], replyCount: 0 },
         agent.id,
       );
       broadcastToChatRoomHub(runtime.getEnv(), channelId, {
@@ -883,7 +1108,13 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
         message: agentMessageView,
         mentionedAgentIds,
       });
-      await dispatchAgentMentionWebhooks(repos, runtime, authz.channel, created, mentionedAgentIds);
+      await dispatchAgentMentionWebhooks(
+        repos,
+        runtime,
+        authz.channel,
+        createdWithAttachments,
+        mentionedAgentIds,
+      );
 
       return c.json(
         {
@@ -892,6 +1123,17 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
         },
         201,
       );
+    }
+
+    if (attachmentIds.length > 0) {
+      const preCheck = await validateStagedChatAttachments(repos, {
+        attachmentIds,
+        channelId,
+        uploadedById: actor.user.id,
+      });
+      if (!preCheck.ok) {
+        return c.json({ error: preCheck.error }, 400);
+      }
     }
 
     const handle = actor.user.email.split("@")[0] ?? actor.user.id;
@@ -906,11 +1148,29 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
       alsoSendToChannel: parsed.data.alsoSendToChannel,
     });
 
+    let boundAttachments: ChatAttachmentView[] = [];
+    if (attachmentIds.length > 0) {
+      const bindRes = await repos.chat.bindChatAttachmentsToMessage({
+        attachmentIds,
+        channelId,
+        uploadedById: actor.user.id,
+        messageId: created.id,
+      });
+      if (!bindRes.ok) {
+        await repos.chat.deleteMessage(channelId, created.id, actor.user.id, true);
+        return c.json({ error: bindRes.error }, 400);
+      }
+      boundAttachments = bindRes.attachments;
+    }
+
     await runtime.appendAudit(repos, actor, "chat.messages.post", `channel:${channelId}`, "ok", {
       mentionedAgentIds,
+      attachmentCount: boundAttachments.length,
+      alsoSendToChannel: parsed.data.alsoSendToChannel,
     });
+    const createdWithAttachments = { ...created, attachments: boundAttachments };
     const humanMessageView = mapChatMessageToView(
-      { ...created, reactions: [], replyCount: 0 },
+      { ...createdWithAttachments, reactions: [], replyCount: 0 },
       actor.user.id,
     );
     broadcastToChatRoomHub(runtime.getEnv(), channelId, {
@@ -919,7 +1179,13 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
       message: humanMessageView,
       mentionedAgentIds,
     });
-    await dispatchAgentMentionWebhooks(repos, runtime, authz.channel, created, mentionedAgentIds);
+    await dispatchAgentMentionWebhooks(
+      repos,
+      runtime,
+      authz.channel,
+      createdWithAttachments,
+      mentionedAgentIds,
+    );
     return c.json(
       {
         message: humanMessageView,
@@ -1008,8 +1274,23 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
     const deleted = await repos.chat.deleteMessage(channelId, messageId, actorId, isHumanAdmin);
     if (!deleted) return c.json({ error: "Chat message not found" }, 404);
 
+    const deletedAttachments = await repos.chat.markChatAttachmentsDeletedByMessage(messageId);
+    if (deletedAttachments.length > 0) {
+      const bucket = getRawMediaBucket(runtime);
+      for (const att of deletedAttachments) {
+        try {
+          await bucket.delete(att.r2Key);
+        } catch {
+          await repos.ops.enqueueR2CleanupOutbox([
+            { bucket: "mail", r2Key: att.r2Key, reason: "chat_message_delete" },
+          ]);
+        }
+      }
+    }
+
     await runtime.appendAudit(repos, actor, "chat.messages.delete", `message:${messageId}`, "ok", {
       channelId,
+      deletedAttachmentCount: deletedAttachments.length,
     });
     broadcastToChatRoomHub(runtime.getEnv(), channelId, {
       type: "message.deleted",

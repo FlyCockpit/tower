@@ -1,4 +1,9 @@
-import type { AgentVisibilityMode, TowerScope } from "@tower/contracts";
+import type {
+  AgentVisibilityMode,
+  ChatAttachmentKind,
+  ChatAttachmentView,
+  TowerScope,
+} from "@tower/contracts";
 import { createId, fromBool, nowIso, parseJson, toBool } from "../utils.ts";
 
 export interface ChatChannelRecord {
@@ -30,6 +35,24 @@ export interface ChatChannelWithAgents extends ChatChannelRecord {
   agents: ChatChannelAgentSummary[];
 }
 
+export interface ChatAttachmentRecord {
+  id: string;
+  channelId: string;
+  messageId: string | null;
+  uploadedById: string;
+  uploadedByType: "human" | "agent";
+  r2Key: string;
+  filename: string;
+  mimeType: string;
+  kind: ChatAttachmentKind;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  sha256: string;
+  createdAt: string;
+  deletedAt: string | null;
+}
+
 export interface ChatMessageRecord {
   id: string;
   channelId: string;
@@ -39,6 +62,7 @@ export interface ChatMessageRecord {
   authorHandle: string;
   authorType: "human" | "agent";
   body: string;
+  attachments: ChatAttachmentView[];
   pinned: boolean;
   alsoSendToChannel: boolean;
   editedAt: string | null;
@@ -138,11 +162,30 @@ interface RawChatMessageRow {
   author_handle: string;
   author_type: "human" | "agent";
   body: string;
+  attachments_json?: string;
   pinned: number;
   also_send_to_channel: number;
   edited_at: string | null;
   deleted_at: string | null;
   created_at: string;
+}
+
+interface RawChatAttachmentRow {
+  id: string;
+  channel_id: string;
+  message_id: string | null;
+  uploaded_by_id: string;
+  uploaded_by_type: "human" | "agent";
+  r2_key: string;
+  filename: string;
+  mime_type: string;
+  kind: ChatAttachmentKind;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  sha256: string;
+  created_at: string;
+  deleted_at: string | null;
 }
 
 interface RawAgentRow {
@@ -207,6 +250,76 @@ function mapChannel(row: RawChannelRow): ChatChannelRecord {
   };
 }
 
+const VALID_ATTACHMENT_KINDS = new Set<ChatAttachmentKind>(["image", "video", "audio", "file"]);
+
+function parseChatAttachments(raw: string | null | undefined): ChatAttachmentView[] {
+  const parsed = parseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const out: ChatAttachmentView[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.id !== "string" ||
+      typeof obj.channelId !== "string" ||
+      typeof obj.filename !== "string" ||
+      typeof obj.mimeType !== "string" ||
+      typeof obj.kind !== "string" ||
+      !VALID_ATTACHMENT_KINDS.has(obj.kind as ChatAttachmentKind) ||
+      typeof obj.sizeBytes !== "number" ||
+      typeof obj.url !== "string"
+    ) {
+      continue;
+    }
+    out.push({
+      id: obj.id,
+      channelId: obj.channelId,
+      filename: obj.filename,
+      mimeType: obj.mimeType,
+      kind: obj.kind as ChatAttachmentKind,
+      sizeBytes: obj.sizeBytes,
+      width: typeof obj.width === "number" ? obj.width : null,
+      height: typeof obj.height === "number" ? obj.height : null,
+      url: obj.url,
+    });
+  }
+  return out;
+}
+
+function mapChatAttachment(row: RawChatAttachmentRow): ChatAttachmentRecord {
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    messageId: row.message_id,
+    uploadedById: row.uploaded_by_id,
+    uploadedByType: row.uploaded_by_type,
+    r2Key: row.r2_key,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    kind: row.kind,
+    sizeBytes: row.size_bytes,
+    width: row.width,
+    height: row.height,
+    sha256: row.sha256,
+    createdAt: row.created_at,
+    deletedAt: row.deleted_at,
+  };
+}
+
+export function toChatAttachmentView(record: ChatAttachmentRecord): ChatAttachmentView {
+  return {
+    id: record.id,
+    channelId: record.channelId,
+    filename: record.filename,
+    mimeType: record.mimeType,
+    kind: record.kind,
+    sizeBytes: record.sizeBytes,
+    width: record.width,
+    height: record.height,
+    url: `/api/v1/chat/attachments/${encodeURIComponent(record.id)}`,
+  };
+}
+
 function mapChatMessage(row: RawChatMessageRow): ChatMessageRecord {
   return {
     id: row.id,
@@ -217,6 +330,7 @@ function mapChatMessage(row: RawChatMessageRow): ChatMessageRecord {
     authorHandle: row.author_handle,
     authorType: row.author_type,
     body: row.body,
+    attachments: parseChatAttachments(row.attachments_json),
     pinned: toBool(row.pinned),
     alsoSendToChannel: toBool(row.also_send_to_channel),
     editedAt: row.edited_at,
@@ -533,17 +647,19 @@ export class ChatAgentRepository {
     authorHandle: string;
     authorType: "human" | "agent";
     body: string;
+    attachments?: ChatAttachmentView[];
     alsoSendToChannel?: boolean;
     createdAt?: string;
   }): Promise<ChatMessageRecord> {
     const id = input.id ?? createId("cmsg");
     const createdAt = input.createdAt ?? nowIso();
+    const attachmentsJson = JSON.stringify(input.attachments ?? []);
     await this.#db
       .prepare(
         `INSERT INTO chat_messages (
           id, channel_id, thread_root_id, author_id, author_name, author_handle,
-          author_type, body, pinned, also_send_to_channel, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          author_type, body, attachments_json, pinned, also_send_to_channel, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .bind(
         id,
@@ -554,6 +670,7 @@ export class ChatAgentRepository {
         input.authorHandle,
         input.authorType,
         input.body,
+        attachmentsJson,
         fromBool(Boolean(input.alsoSendToChannel)),
         createdAt,
       )
@@ -789,6 +906,187 @@ export class ChatAgentRepository {
     } = {},
   ): Promise<ChatMessageWithMeta[]> {
     return this.listChannelMessages(channelId, options);
+  }
+
+  // ---- Chat Media / File Attachments ----
+
+  async createChatAttachment(input: {
+    id?: string;
+    channelId: string;
+    uploadedById: string;
+    uploadedByType: "human" | "agent";
+    r2Key: string;
+    filename: string;
+    mimeType: string;
+    kind: ChatAttachmentKind;
+    sizeBytes: number;
+    width?: number | null;
+    height?: number | null;
+    sha256: string;
+    createdAt?: string;
+  }): Promise<ChatAttachmentRecord> {
+    const id = input.id ?? createId("catt");
+    const createdAt = input.createdAt ?? nowIso();
+    await this.#db
+      .prepare(
+        `INSERT INTO chat_attachments (
+          id, channel_id, message_id, uploaded_by_id, uploaded_by_type,
+          r2_key, filename, mime_type, kind, size_bytes, width, height, sha256,
+          created_at, deleted_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .bind(
+        id,
+        input.channelId,
+        input.uploadedById,
+        input.uploadedByType,
+        input.r2Key,
+        input.filename,
+        input.mimeType,
+        input.kind,
+        input.sizeBytes,
+        input.width ?? null,
+        input.height ?? null,
+        input.sha256,
+        createdAt,
+      )
+      .run();
+    const record = await this.getChatAttachmentById(id);
+    if (!record) throw new Error("Failed to load created chat attachment.");
+    return record;
+  }
+
+  async getChatAttachmentById(id: string): Promise<ChatAttachmentRecord | null> {
+    const row = await this.#db
+      .prepare("SELECT * FROM chat_attachments WHERE id = ?")
+      .bind(id)
+      .first<RawChatAttachmentRow>();
+    return row ? mapChatAttachment(row) : null;
+  }
+
+  async bindChatAttachmentsToMessage(params: {
+    attachmentIds: string[];
+    channelId: string;
+    uploadedById: string;
+    messageId: string;
+  }): Promise<{ ok: true; attachments: ChatAttachmentView[] } | { ok: false; error: string }> {
+    const uniqueIds = Array.from(new Set(params.attachmentIds));
+    if (uniqueIds.length === 0) {
+      return { ok: true, attachments: [] };
+    }
+
+    const placeholders = uniqueIds.map(() => "?").join(",");
+    const { results } = await this.#db
+      .prepare(`SELECT * FROM chat_attachments WHERE id IN (${placeholders})`)
+      .bind(...uniqueIds)
+      .all<RawChatAttachmentRow>();
+
+    const byId = new Map<string, ChatAttachmentRecord>();
+    for (const row of results) {
+      byId.set(row.id, mapChatAttachment(row));
+    }
+
+    const orderedRecords: ChatAttachmentRecord[] = [];
+    for (const id of uniqueIds) {
+      const rec = byId.get(id);
+      if (!rec) {
+        return { ok: false, error: `Attachment not found: ${id}` };
+      }
+      if (rec.deletedAt !== null) {
+        return { ok: false, error: `Attachment has been deleted: ${id}` };
+      }
+      if (rec.channelId !== params.channelId) {
+        return { ok: false, error: `Attachment does not belong to channel: ${id}` };
+      }
+      if (rec.uploadedById !== params.uploadedById) {
+        return { ok: false, error: `Attachment was uploaded by another actor: ${id}` };
+      }
+      if (rec.messageId !== null) {
+        return { ok: false, error: `Attachment is already bound to a message: ${id}` };
+      }
+      orderedRecords.push(rec);
+    }
+
+    const updateRes = await this.#db
+      .prepare(
+        `UPDATE chat_attachments
+         SET message_id = ?
+         WHERE id IN (${placeholders})
+           AND channel_id = ?
+           AND uploaded_by_id = ?
+           AND message_id IS NULL
+           AND deleted_at IS NULL`,
+      )
+      .bind(params.messageId, ...uniqueIds, params.channelId, params.uploadedById)
+      .run();
+
+    if ((updateRes.meta.changes ?? 0) !== uniqueIds.length) {
+      await this.#db
+        .prepare(
+          `UPDATE chat_attachments
+           SET message_id = NULL
+           WHERE message_id = ? AND id IN (${placeholders})`,
+        )
+        .bind(params.messageId, ...uniqueIds)
+        .run();
+      return { ok: false, error: "One or more attachments could not be bound to message" };
+    }
+
+    const attachments = orderedRecords.map(toChatAttachmentView);
+    await this.#db
+      .prepare("UPDATE chat_messages SET attachments_json = ? WHERE id = ? AND channel_id = ?")
+      .bind(JSON.stringify(attachments), params.messageId, params.channelId)
+      .run();
+
+    return { ok: true, attachments };
+  }
+
+  async listChatAttachmentsByMessage(messageId: string): Promise<ChatAttachmentRecord[]> {
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM chat_attachments
+         WHERE message_id = ? AND deleted_at IS NULL
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .bind(messageId)
+      .all<RawChatAttachmentRow>();
+    return results.map(mapChatAttachment);
+  }
+
+  async markChatAttachmentsDeletedByMessage(messageId: string): Promise<ChatAttachmentRecord[]> {
+    const rows = await this.listChatAttachmentsByMessage(messageId);
+    if (rows.length === 0) return [];
+    const deletedAt = nowIso();
+    await this.#db
+      .prepare(
+        `UPDATE chat_attachments
+         SET deleted_at = ?
+         WHERE message_id = ? AND deleted_at IS NULL`,
+      )
+      .bind(deletedAt, messageId)
+      .run();
+    return rows.map((row) => ({ ...row, deletedAt }));
+  }
+
+  async listOrphanedStagedChatAttachments(
+    olderThanIso: string,
+    limit = 100,
+  ): Promise<ChatAttachmentRecord[]> {
+    const safeLimit = Math.min(Math.max(limit, 1), 500);
+    const { results } = await this.#db
+      .prepare(
+        `SELECT * FROM chat_attachments
+         WHERE message_id IS NULL AND deleted_at IS NULL AND created_at < ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+      .bind(olderThanIso, safeLimit)
+      .all<RawChatAttachmentRow>();
+    return results.map(mapChatAttachment);
+  }
+
+  async deleteChatAttachmentRow(id: string): Promise<void> {
+    await this.#db.prepare("DELETE FROM chat_attachments WHERE id = ?").bind(id).run();
   }
 
   async toggleReaction(

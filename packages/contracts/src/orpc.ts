@@ -1041,6 +1041,7 @@ export const towerContract = {
         .input(
           z.object({
             channelId: z.string().min(1),
+            threadRootId: z.string().min(1).optional(),
             limit: z.coerce.number().int().min(1).max(200).default(50),
           }),
         )
@@ -1059,11 +1060,22 @@ export const towerContract = {
           tags: ["chat"],
         })
         .input(
-          z.object({
-            channelId: z.string().min(1),
-            body: z.string().trim().min(1).max(8000),
-            parentMessageId: z.string().min(1).optional(),
-          }),
+          z
+            .object({
+              channelId: z.string().min(1),
+              body: z.string().max(16_000).default(""),
+              parentMessageId: z.string().min(1).optional(),
+              threadRootId: z.string().min(1).optional(),
+              alsoSendToChannel: z.boolean().optional(),
+              attachmentIds: z.array(z.string().min(1).max(64)).max(10).optional(),
+            })
+            .refine(
+              (data) => data.body.trim().length > 0 || (data.attachmentIds?.length ?? 0) > 0,
+              {
+                message: "Message body or at least one attachment is required",
+                path: ["body"],
+              },
+            ),
         )
         .output(
           z.object({

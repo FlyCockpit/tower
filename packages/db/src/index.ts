@@ -59,11 +59,13 @@ export {
 export * from "./repositories/auth-repo.ts";
 export * from "./repositories/calendar-meeting-repo.ts";
 export * from "./repositories/chat-agent-repo.ts";
+export * from "./repositories/file-share-repo.ts";
 export * from "./repositories/idp-ops-repo.ts";
 export * from "./repositories/mail-repo.ts";
 export { type DemoWorkspaceSeedResult, seedDemoWorkspace } from "./repositories/seed.ts";
 export {
   applyInitialMigration,
+  CHAT_MEDIA_AND_FILE_SHARES_MIGRATION_SQL,
   CORE_MIGRATIONS,
   DAV_SYNC_AND_RAW_ICS_MIGRATION_SQL,
   GROUPS_TEAMS_AND_APP_ACCESS_MIGRATION_SQL,
@@ -109,6 +111,13 @@ export const TOWER_MIGRATIONS = [
     filename: "0005_groups_teams_and_app_access.sql",
     description:
       "Additive first-class workspace groups/teams metadata & linked distribution-list/chat-channel columns on scim_groups, plus explicit OIDC/SAML access_policy on idp_applications",
+  },
+  {
+    id: "core:0006_chat_media_and_file_shares.sql",
+    track: "core",
+    filename: "0006_chat_media_and_file_shares.sql",
+    description:
+      "Additive chat media/file attachments (chat_attachments) and Mail Drop expiring file shares (file_shares)",
   },
 ] as const;
 

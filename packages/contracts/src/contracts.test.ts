@@ -8,6 +8,8 @@ import {
   bootstrapAdminSetupSchema,
   buildOpenApiSpec,
   bulkMailActionSchema,
+  CHAT_MEDIA_LIMITS,
+  chatAttachmentKindSchema,
   chatReactionSchema,
   createAccountInviteSchema,
   createAddressBookSchema,
@@ -37,6 +39,9 @@ import {
   editChatMessageSchema,
   emailOtpRequestSchema,
   emailOtpVerifySchema,
+  FILE_SHARE_LIMITS,
+  fileShareExpiryOptionSchema,
+  fileShareStatusSchema,
   freeBusyQuerySchema,
   grantMailboxDelegationSchema,
   inviteAgentToChannelSchema,
@@ -614,6 +619,18 @@ describe("workspace: chat, agent identities, calendar, address books & meetings"
       true,
     );
     expect(postChatMessageSchema.safeParse({ body: "Hello @triage-bot" }).success).toBe(true);
+    expect(postChatMessageSchema.safeParse({ body: "", attachmentIds: ["catt_1"] }).success).toBe(
+      true,
+    );
+    expect(postChatMessageSchema.safeParse({ body: "   ", attachmentIds: [] }).success).toBe(false);
+    expect(postChatMessageSchema.safeParse({}).success).toBe(false);
+    expect(chatAttachmentKindSchema.safeParse("image").success).toBe(true);
+    expect(chatAttachmentKindSchema.safeParse("executable").success).toBe(false);
+    expect(fileShareExpiryOptionSchema.safeParse("never").success).toBe(true);
+    expect(fileShareExpiryOptionSchema.safeParse("1y").success).toBe(false);
+    expect(fileShareStatusSchema.safeParse("active").success).toBe(true);
+    expect(CHAT_MEDIA_LIMITS.maxAttachmentsPerMessage).toBe(10);
+    expect(FILE_SHARE_LIMITS.maxShareBytes).toBe(100 * 1024 * 1024);
     expect(editChatMessageSchema.safeParse({ body: "Updated body" }).success).toBe(true);
     expect(chatReactionSchema.safeParse({ emoji: "thumbs_up" }).success).toBe(true);
 

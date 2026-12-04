@@ -12,6 +12,34 @@ import {
 
 // Chat Channels & Messages
 
+export const CHAT_MEDIA_LIMITS = {
+  maxAttachmentBytes: 25 * 1024 * 1024,
+  maxAttachmentsPerMessage: 10,
+  stagedOrphanTtlMs: 24 * 60 * 60 * 1000,
+} as const;
+
+export const FILE_SHARE_LIMITS = {
+  maxShareBytes: 100 * 1024 * 1024,
+  mailDropSingleThresholdBytes: 10 * 1024 * 1024,
+  mailDropTotalThresholdBytes: 18 * 1024 * 1024,
+  maxPasscodeLength: 128,
+} as const;
+
+export const chatAttachmentKindSchema = z.enum(["image", "video", "audio", "file"]);
+export type ChatAttachmentKind = z.infer<typeof chatAttachmentKindSchema>;
+
+export interface ChatAttachmentView {
+  id: string;
+  channelId: string;
+  filename: string;
+  mimeType: string;
+  kind: ChatAttachmentKind;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  url: string;
+}
+
 export const chatChannelKindSchema = z.enum(["public", "private", "dm"]);
 export type ChatChannelKind = z.infer<typeof chatChannelKindSchema>;
 
@@ -39,11 +67,17 @@ export const archiveChatChannelSchema = z.object({
 
 export type ArchiveChatChannelInput = z.infer<typeof archiveChatChannelSchema>;
 
-export const postChatMessageSchema = z.object({
-  body: z.string().min(1).max(16_000),
-  threadRootId: z.string().min(1).max(64).optional(),
-  alsoSendToChannel: z.boolean().default(false),
-});
+export const postChatMessageSchema = z
+  .object({
+    body: z.string().max(16_000).default(""),
+    threadRootId: z.string().min(1).max(64).optional(),
+    alsoSendToChannel: z.boolean().default(false),
+    attachmentIds: z.array(z.string().min(1).max(64)).max(10).default([]),
+  })
+  .refine((data) => data.body.trim().length > 0 || data.attachmentIds.length > 0, {
+    message: "Message body or at least one attachment is required",
+    path: ["body"],
+  });
 
 export type PostChatMessageInput = z.infer<typeof postChatMessageSchema>;
 
@@ -413,10 +447,46 @@ export interface ChatMessageView {
   authorHandle: string;
   authorType: "human" | "agent";
   body: string;
+  attachments?: ChatAttachmentView[];
+  alsoSendToChannel?: boolean;
   reactions: Array<{ emoji: string; count: number; reactedByMe: boolean }>;
   replyCount: number;
   editedAt?: string | null;
   createdAt: string;
+}
+
+// Mail Drop Expiring File Shares
+
+export const fileShareExpiryOptionSchema = z.enum(["24h", "7d", "30d", "90d", "never"]);
+export type FileShareExpiryOption = z.infer<typeof fileShareExpiryOptionSchema>;
+
+export const fileShareStatusSchema = z.enum(["active", "expired", "revoked"]);
+export type FileShareStatus = z.infer<typeof fileShareStatusSchema>;
+
+export interface FileShareView {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  hasPasscode: boolean;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  r2DeletedAt: string | null;
+  downloadCount: number;
+  lastDownloadedAt: string | null;
+  createdAt: string;
+  status: FileShareStatus;
+}
+
+export interface FileSharePublicMetadataView {
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  hasPasscode: boolean;
+  expiresAt: string | null;
+  status: FileShareStatus;
 }
 
 export interface AgentIdentityView {
