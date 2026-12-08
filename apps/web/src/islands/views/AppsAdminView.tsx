@@ -12,6 +12,7 @@ import {
   Button,
   Card,
   cn,
+  Disclosure,
   EmptyState,
   Input,
   Modal,
@@ -61,7 +62,6 @@ import {
   Trash2,
   Upload,
   Users,
-  Webhook,
   X,
   XCircle,
 } from "lucide-react";
@@ -836,6 +836,109 @@ const MAILBOX_PERMISSIONS = [
   "manage",
 ] as const;
 
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  user: "Member",
+  helpdesk: "Helpdesk",
+  mail_admin: "Mail Admin",
+  super_admin: "Super Admin",
+  compliance_manager: "Compliance Manager",
+  hold_manager: "Legal Hold Manager",
+  dsar_operator: "DSAR Operator",
+  dlp_reviewer: "DLP Reviewer",
+};
+
+function formatRoleLabel(role: string): string {
+  return ROLE_LABELS[role] ?? role.replace(/_/g, " ");
+}
+
+const HIGH_PRIVILEGE_ROLES = new Set(["super_admin", "compliance_manager", "mail_admin"]);
+
+const MAILBOX_PERMISSION_LABELS: Record<string, string> = {
+  read: "Read",
+  write: "Read & Write",
+  send_as: "Send As",
+  send_on_behalf: "Send on Behalf",
+  full_access: "Full Access",
+  manage: "Manage Access",
+};
+
+function formatMailboxPermission(perm: string): string {
+  return MAILBOX_PERMISSION_LABELS[perm] ?? perm.replace(/_/g, " ");
+}
+
+const DLP_MATCHER_LABELS: Record<string, string> = {
+  luhn_credit_card: "Credit card number (Luhn)",
+  iban: "IBAN bank account",
+  literal: "Exact text match",
+  bounded_regex: "Regex pattern",
+  recipient_domain: "Recipient domain",
+};
+
+const DLP_VERDICT_LABELS: Record<string, string> = {
+  "require-approval": "Require approval",
+  block: "Block",
+  warn: "Warn",
+  allow: "Allow",
+};
+
+const ANOMALY_METRIC_LABELS: Record<string, string> = {
+  failed_logins_ip: "Failed sign-ins (per IP)",
+  failed_logins_global: "Failed sign-ins (workspace)",
+  send_volume_spike: "Outbound volume spike",
+  off_hours_api_key: "Off-hours API key use",
+  bulk_export: "Bulk data export",
+};
+
+const SUPPRESSION_REASON_LABELS: Record<string, string> = {
+  manual_admin: "Added by admin",
+  hard_bounce: "Hard bounce",
+  complaint: "Spam complaint",
+  soft_bounce_threshold: "Repeated soft bounces",
+};
+
+const DOMAIN_OPERATOR_LABELS: Record<string, string> = {
+  exact: "Exact match",
+  contains: "Contains",
+  starts_with: "Starts with",
+  ends_with: "Ends with",
+  wildcard: "Wildcard (*)",
+  regex: "Regex pattern",
+};
+
+const RETENTION_TARGET_LABELS: Record<string, string> = {
+  general: "All mailboxes (min 30 days)",
+  spam_trash: "Spam & Trash",
+};
+
+const SCIM_TARGET_TYPE_LABELS: Record<string, string> = {
+  role: "Workspace role",
+  mailbox: "Mailbox",
+  channel: "Chat channel",
+  idp_app: "SSO application",
+  calendar: "Calendar",
+  address_book: "Address book",
+};
+
+const MFA_POLICY_LABELS: Record<string, string> = {
+  "passkey-required": "Passkey required",
+  "mfa-required": "MFA required",
+  optional: "Optional MFA",
+};
+
+const CLIENT_TYPE_LABELS: Record<string, string> = {
+  confidential: "Confidential",
+  public: "Public (PKCE)",
+};
+
+const STEP_UP_ACTION_LABELS: Record<string, string> = {
+  emergency_revoke_all: "emergency workspace credential revocation",
+  "backups.download": "encrypted backup download",
+};
+
 async function apiJson<T>(
   url: string,
   init?: RequestInit,
@@ -867,9 +970,9 @@ async function apiJson<T>(
 function formatBytes(bytes: number | null | undefined): string {
   const n = typeof bytes === "number" && Number.isFinite(bytes) ? bytes : 0;
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function shortTimestamp(iso: string | null | undefined): string {
@@ -1038,22 +1141,42 @@ function OneTimeSecretBanner({
   onDismiss: () => void;
   onNotify: NotifyFn;
 }) {
+  const [hasCopied, setHasCopied] = useState(false);
+  const [confirmingDismiss, setConfirmingDismiss] = useState(false);
+
+  async function handleCopy(text: string, label: string) {
+    await copyToClipboard(text, label, onNotify);
+    setHasCopied(true);
+    setConfirmingDismiss(false);
+  }
+
+  function handleDismissClick() {
+    if (hasCopied || confirmingDismiss) {
+      onDismiss();
+    } else {
+      setConfirmingDismiss(true);
+    }
+  }
+
   return (
     <div className="rounded-xl border border-state-warning/40 bg-state-warning-bg p-3.5 text-xs">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1 space-y-1.5">
-          <p className="font-semibold text-foreground">{title} (shown once)</p>
+          <p className="font-semibold text-foreground">{title} — copy now, shown once</p>
+          <p className="text-[11px] text-muted-foreground">
+            Save this secret securely now — it cannot be viewed again after closing this banner.
+          </p>
           <div className="flex flex-wrap items-center gap-2">
             <code className="max-w-full break-all rounded bg-background px-2 py-1 font-mono text-[11px] text-foreground">
               {value}
             </code>
-            <Button
-              variant="outline"
-              size="touch"
-              onClick={() => void copyToClipboard(value, title, onNotify)}
-            >
-              <Copy className="size-3.5" aria-hidden="true" />
-              <span>Copy</span>
+            <Button variant="outline" size="touch" onClick={() => void handleCopy(value, title)}>
+              {hasCopied ? (
+                <Check className="size-3.5 text-state-success" aria-hidden="true" />
+              ) : (
+                <Copy className="size-3.5" aria-hidden="true" />
+              )}
+              <span>{hasCopied ? "Copied" : "Copy"}</span>
             </Button>
           </div>
           {secondaryLabel && secondaryValue ? (
@@ -1065,7 +1188,7 @@ function OneTimeSecretBanner({
               <Button
                 variant="outline"
                 size="touch"
-                onClick={() => void copyToClipboard(secondaryValue, secondaryLabel, onNotify)}
+                onClick={() => void handleCopy(secondaryValue, secondaryLabel)}
               >
                 <Copy className="size-3.5" aria-hidden="true" />
                 <span>Copy</span>
@@ -1073,11 +1196,139 @@ function OneTimeSecretBanner({
             </div>
           ) : null}
         </div>
-        <Button variant="ghost" size="touch" onClick={onDismiss}>
-          Dismiss
+        <Button
+          variant={confirmingDismiss ? "destructive" : "ghost"}
+          size="touch"
+          onClick={handleDismissClick}
+        >
+          {hasCopied ? "I've Saved It" : confirmingDismiss ? "Dismiss without copying?" : "Dismiss"}
         </Button>
       </div>
     </div>
+  );
+}
+
+// ==================== REUSABLE CONFIRMATION MODAL ====================
+
+interface ConfirmActionRequest {
+  title: string;
+  description: string;
+  consequences?: string[];
+  confirmLabel: string;
+  confirmVariant?: "destructive" | "primary";
+  requireReason?: {
+    label: string;
+    placeholder?: string;
+    hint?: string;
+    minLength?: number;
+  };
+  onConfirm: (reason?: string) => Promise<void> | void;
+}
+
+function ConfirmActionModal({
+  request,
+  onClose,
+}: {
+  request: ConfirmActionRequest | null;
+  onClose: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReason("");
+    setSubmitting(false);
+    setErrorMsg(null);
+  }, [request]);
+
+  const minLen = request?.requireReason?.minLength ?? 3;
+  const reasonInvalid = Boolean(request?.requireReason && reason.trim().length < minLen);
+
+  async function handleConfirmSubmit(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!request || submitting) return;
+    if (reasonInvalid) {
+      setErrorMsg(`Please enter at least ${minLen} characters.`);
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      await request.onConfirm(request.requireReason ? reason.trim() : undefined);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Action failed. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={Boolean(request)}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      title={request?.title ?? "Confirm action"}
+      description={request?.description}
+      size="sm"
+    >
+      {request ? (
+        <form onSubmit={handleConfirmSubmit} className="space-y-4">
+          {request.consequences && request.consequences.length > 0 ? (
+            <ul className="list-disc space-y-1 rounded-lg border border-border bg-muted/30 py-2.5 pe-3 ps-7 text-xs text-muted-foreground">
+              {request.consequences.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          ) : null}
+
+          {request.requireReason ? (
+            <Input
+              label={request.requireReason.label}
+              required
+              placeholder={request.requireReason.placeholder}
+              hint={request.requireReason.hint}
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setErrorMsg(null);
+              }}
+            />
+          ) : null}
+
+          {errorMsg ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {errorMsg}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              disabled={submitting}
+              onClick={onClose}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant={request.confirmVariant ?? "destructive"}
+              size="touch"
+              disabled={submitting || reasonInvalid}
+            >
+              <span>{submitting ? "Working…" : request.confirmLabel}</span>
+            </Button>
+          </div>
+        </form>
+      ) : null}
+    </Modal>
   );
 }
 
@@ -1356,8 +1607,11 @@ function StepUpVerificationModal({
             {method === "passkey" ? (
               <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3 text-xs">
                 <p className="text-muted-foreground">
-                  Use your enrolled FIDO2 security key or platform passkey to authorize{" "}
-                  <code className="font-mono text-foreground">{action}</code>.
+                  Use your enrolled security key or platform passkey to authorize{" "}
+                  <span className="font-medium text-foreground">
+                    {STEP_UP_ACTION_LABELS[action] ?? action.replace(/[._]/g, " ")}
+                  </span>
+                  .
                 </p>
                 <div className="flex flex-wrap justify-end gap-2">
                   <Button type="button" variant="outline" size="touch" onClick={onClose}>
@@ -1454,8 +1708,8 @@ function normalizeChatChannelList(raw: unknown): LinkableChatChannelItem[] {
 }
 
 const APP_ACCESS_ROLE_OPTIONS = [
-  { selector: "role:admin", label: "Admins" },
-  { selector: "role:member", label: "Members" },
+  { selector: "role:admin", label: "Workspace Admins" },
+  { selector: "role:member", label: "All Members" },
 ] as const;
 
 function resolveEffectiveAppAccessPolicy(
@@ -1627,7 +1881,7 @@ function AppAccessPolicyPicker({
                   return (
                     <span
                       key={sel}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-foreground"
+                      className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 pe-0.5 ps-2.5 text-xs font-medium text-foreground"
                     >
                       <span className="text-[10px] font-semibold uppercase text-primary">
                         {prefix}
@@ -1637,9 +1891,9 @@ function AppAccessPolicyPicker({
                         type="button"
                         aria-label={`Remove ${prefix} ${formatted.label}`}
                         onClick={() => removeSelector(sel)}
-                        className="rounded p-0.5 text-muted-foreground transition-colors duration-150 hover:bg-primary/20 hover:text-foreground"
+                        className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-primary/20 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                       >
-                        <X className="size-3" aria-hidden="true" />
+                        <X className="size-3.5" aria-hidden="true" />
                       </button>
                     </span>
                   );
@@ -1655,7 +1909,7 @@ function AppAccessPolicyPicker({
             </p>
             {workspaceGroups.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                No workspace groups yet — create groups in Admin → Users &amp; Mailboxes.
+                No workspace groups yet — create groups in Admin → Users &amp; Groups.
               </p>
             ) : (
               <div className="flex flex-wrap gap-1.5">
@@ -1669,13 +1923,13 @@ function AppAccessPolicyPicker({
                       aria-pressed={active}
                       onClick={() => toggleSelector(selector)}
                       className={cn(
-                        "inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150",
+                        "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-colors duration-150",
                         active
                           ? "border-primary bg-primary/15 text-primary"
                           : "border-border bg-background text-foreground hover:bg-accent",
                       )}
                     >
-                      {active ? <Check className="size-3" aria-hidden="true" /> : null}
+                      {active ? <Check className="size-3.5" aria-hidden="true" /> : null}
                       <span>{group.displayName}</span>
                       <span className="text-[10px] text-muted-foreground">
                         ({group.memberCount})
@@ -1702,17 +1956,14 @@ function AppAccessPolicyPicker({
                     aria-pressed={active}
                     onClick={() => toggleSelector(roleOpt.selector)}
                     className={cn(
-                      "inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150",
+                      "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-colors duration-150",
                       active
                         ? "border-primary bg-primary/15 text-primary"
                         : "border-border bg-background text-foreground hover:bg-accent",
                     )}
                   >
-                    {active ? <Check className="size-3" aria-hidden="true" /> : null}
+                    {active ? <Check className="size-3.5" aria-hidden="true" /> : null}
                     <span>{roleOpt.label}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      {roleOpt.selector}
-                    </span>
                   </button>
                 );
               })}
@@ -1787,6 +2038,7 @@ function IdpAppsManager({
   const [appAssignedSelectors, setAppAssignedSelectors] = useState<string[]>([]);
   const [registerSubmitting, setRegisterSubmitting] = useState(false);
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
   const [createdCreds, setCreatedCreds] = useState<{
     title: string;
     clientId: string;
@@ -2151,11 +2403,15 @@ function IdpAppsManager({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone="primary">{app.protocol.toUpperCase()}</Badge>
                       {app.protocol === "oidc" && app.clientType ? (
-                        <Badge tone="neutral">{app.clientType}</Badge>
+                        <Badge tone="neutral">
+                          {CLIENT_TYPE_LABELS[app.clientType] ?? app.clientType}
+                        </Badge>
                       ) : null}
-                      <Badge tone={isDisabled ? "warning" : "success"}>{app.status}</Badge>
+                      <Badge tone={isDisabled ? "warning" : "success"}>
+                        {isDisabled ? "Disabled" : "Active"}
+                      </Badge>
                       <Badge tone={app.mfaPolicy === "passkey-required" ? "info" : "neutral"}>
-                        {app.mfaPolicy}
+                        {MFA_POLICY_LABELS[app.mfaPolicy] ?? app.mfaPolicy}
                       </Badge>
                       {isAllUsers ? (
                         <Badge tone="info">All users</Badge>
@@ -2169,6 +2425,11 @@ function IdpAppsManager({
                   <p className="mt-1.5 text-xs text-muted-foreground">
                     {app.description || "Registered SSO application."}
                   </p>
+                  {app.protocol === "oidc" && !isConfidentialOidc ? (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      Public PKCE app — no client secret is issued or rotated.
+                    </p>
+                  ) : null}
                   {!isAllUsers ? (
                     app.assignedGroups.length > 0 ? (
                       <div className="mt-2 flex flex-wrap gap-1">
@@ -2212,7 +2473,7 @@ function IdpAppsManager({
                         target="_blank"
                         rel="noopener noreferrer"
                         aria-label={`Launch ${app.name}`}
-                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-sm font-medium text-primary-foreground no-underline transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                       >
                         <span>Launch</span>
                         <ExternalLink className="size-3.5" aria-hidden="true" />
@@ -2233,18 +2494,25 @@ function IdpAppsManager({
                       <Pencil className="size-3.5" aria-hidden="true" />
                       <span>Edit</span>
                     </Button>
-                    {app.protocol === "oidc" ? (
+                    {isConfidentialOidc ? (
                       <Button
                         variant="outline"
                         size="touch"
-                        disabled={isBusy || !isConfidentialOidc}
-                        title={
-                          isConfidentialOidc
-                            ? "Rotate OIDC client secret"
-                            : "Public PKCE clients do not use a client secret"
-                        }
+                        disabled={isBusy}
                         aria-label={`Rotate client secret for ${app.name}`}
-                        onClick={() => void handleRotateAppSecret(app)}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Rotate client secret for ${app.name}?`,
+                            description:
+                              "Rotating generates a new one-time client secret and immediately invalidates the current one.",
+                            consequences: [
+                              `Any running service using the current secret for ${app.name} will fail to authenticate until updated.`,
+                            ],
+                            confirmLabel: "Rotate Client Secret",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleRotateAppSecret(app),
+                          })
+                        }
                       >
                         <RotateCw className="size-3.5" aria-hidden="true" />
                         <span>Rotate Secret</span>
@@ -2255,7 +2523,20 @@ function IdpAppsManager({
                       size="touch"
                       disabled={isBusy}
                       aria-label={`${isDisabled ? "Enable" : "Disable"} ${app.name}`}
-                      onClick={() => void handleToggleDisable(app)}
+                      onClick={() => {
+                        if (isDisabled) {
+                          void handleToggleDisable(app);
+                        } else {
+                          setConfirmRequest({
+                            title: `Disable ${app.name}?`,
+                            description:
+                              "Users will no longer be able to sign in to this application through Cockpit Tower until re-enabled.",
+                            confirmLabel: "Disable Application",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleToggleDisable(app),
+                          });
+                        }
+                      }}
                     >
                       <Power className="size-3.5" aria-hidden="true" />
                       <span>{isDisabled ? "Enable" : "Disable"}</span>
@@ -2265,7 +2546,20 @@ function IdpAppsManager({
                       size="touch"
                       disabled={isBusy}
                       aria-label={`Delete ${app.name}`}
-                      onClick={() => void handleDeleteApp(app)}
+                      onClick={() =>
+                        setConfirmRequest({
+                          title: `Delete ${app.name}?`,
+                          description:
+                            "This permanently removes the application registration, OAuth/SAML configuration, and client credentials.",
+                          consequences: [
+                            `Users will lose single sign-on access to ${app.name}.`,
+                            "Client ID and secret cannot be recovered after deletion.",
+                          ],
+                          confirmLabel: "Delete Application",
+                          confirmVariant: "destructive",
+                          onConfirm: () => handleDeleteApp(app),
+                        })
+                      }
                     >
                       <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>Delete</span>
@@ -2282,18 +2576,18 @@ function IdpAppsManager({
         open={registerModalOpen}
         onClose={() => setRegisterModalOpen(false)}
         title="Register OIDC / SAML 2.0 Application"
-        description="Add a downstream app to Cockpit Tower's Identity Provider with per-app client type, allowed scopes, MFA policy, and explicit access policy."
+        description="Connect an application to Cockpit Tower single sign-on and choose who can access it."
         size="md"
       >
         <form onSubmit={handleRegisterApp} className="space-y-3.5">
-          <Input
-            label="Application name"
-            required
-            placeholder="e.g. Grafana Observability"
-            value={appName}
-            onChange={(e) => setAppName(e.target.value)}
-          />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Input
+              label="Application name"
+              required
+              placeholder="e.g. Grafana Observability"
+              value={appName}
+              onChange={(e) => setAppName(e.target.value)}
+            />
             <Select
               label="Federation protocol"
               value={appProtocol}
@@ -2302,74 +2596,31 @@ function IdpAppsManager({
               <option value="oidc">OIDC (OAuth 2.1 + PKCE)</option>
               <option value="saml2">SAML 2.0 (Signed Assertions)</option>
             </Select>
-            <Select
-              label="MFA policy"
-              value={appMfaPolicy}
-              onChange={(e) => setAppMfaPolicy(e.target.value as MfaPolicy)}
-            >
-              <option value="passkey-required">Passkey required (phishing-resistant)</option>
-              <option value="mfa-required">MFA required (Passkey / TOTP / Email OTP)</option>
-              <option value="optional">Optional MFA</option>
-            </Select>
           </div>
-          {appProtocol === "oidc" ? (
-            <Select
-              label="OIDC client type"
-              value={appClientType}
-              onChange={(e) => setAppClientType(e.target.value as "confidential" | "public")}
-            >
-              <option value="confidential">confidential (server-side with client secret)</option>
-              <option value="public">public (SPA / mobile PKCE only, no secret)</option>
-            </Select>
-          ) : null}
-          <Input
-            label={appProtocol === "oidc" ? "Launch URL (HTTPS)" : "ACS / Launch URL (HTTPS)"}
-            type="url"
-            required
-            placeholder="https://app.example.com"
-            value={appLaunchUrl}
-            onChange={(e) => setAppLaunchUrl(e.target.value)}
-          />
-          <Input
-            label={
-              appProtocol === "oidc"
-                ? "Redirect URI (HTTPS or RFC 8252 loopback)"
-                : "Service Provider Entity ID"
-            }
-            placeholder={
-              appProtocol === "oidc"
-                ? "https://app.example.com/oauth/callback"
-                : "urn:example:sp:grafana"
-            }
-            value={appRedirectOrEntity}
-            onChange={(e) => setAppRedirectOrEntity(e.target.value)}
-          />
-          <div className="space-y-1.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Input
-              label="Allowed scopes (comma-separated)"
-              placeholder="openid, profile, email, offline_access"
-              value={appAllowedScopes}
-              onChange={(e) => setAppAllowedScopes(e.target.value)}
+              label={appProtocol === "oidc" ? "Launch URL (HTTPS)" : "ACS / Launch URL (HTTPS)"}
+              type="url"
+              required
+              placeholder="https://app.example.com"
+              value={appLaunchUrl}
+              onChange={(e) => setAppLaunchUrl(e.target.value)}
             />
-            <div className="flex flex-wrap gap-1">
-              {IDP_SCOPE_PRESETS.map((sc) => {
-                const active = parseScopesCsv(appAllowedScopes).includes(sc);
-                return (
-                  <button
-                    key={sc}
-                    type="button"
-                    onClick={() => setAppAllowedScopes((prev) => toggleScopeInCsv(prev, sc))}
-                    className={`rounded-md border px-2 py-1 font-mono text-[11px] transition-colors duration-150 ${
-                      active
-                        ? "border-primary bg-primary/15 text-primary"
-                        : "border-border bg-muted/40 text-muted-foreground hover:bg-accent"
-                    }`}
-                  >
-                    {sc}
-                  </button>
-                );
-              })}
-            </div>
+            <Input
+              label={appProtocol === "oidc" ? "Redirect URI" : "Service Provider Entity ID"}
+              placeholder={
+                appProtocol === "oidc"
+                  ? "https://app.example.com/oauth/callback"
+                  : "urn:example:sp:grafana"
+              }
+              hint={
+                appProtocol === "oidc"
+                  ? "Sign-in callback URL (HTTPS or localhost loopback). Defaults to <launchUrl>/callback."
+                  : "Unique SAML identifier from your app. Defaults to Launch URL if blank."
+              }
+              value={appRedirectOrEntity}
+              onChange={(e) => setAppRedirectOrEntity(e.target.value)}
+            />
           </div>
           <AppAccessPolicyPicker
             accessPolicy={appAccessPolicy}
@@ -2379,13 +2630,71 @@ function IdpAppsManager({
             workspaceGroups={workspaceGroups}
             workspaceUsers={workspaceUsers}
           />
-          <Textarea
-            label="Description"
-            rows={3}
-            placeholder="Briefly describe who uses this app and its access scope."
-            value={appDescription}
-            onChange={(e) => setAppDescription(e.target.value)}
-          />
+          <Disclosure
+            label="MFA policy, client type & scopes"
+            summary={`${MFA_POLICY_LABELS[appMfaPolicy] ?? appMfaPolicy}${appProtocol === "oidc" ? ` · ${CLIENT_TYPE_LABELS[appClientType] ?? appClientType}` : ""} · ${pluralize(parseScopesCsv(appAllowedScopes).length, "scope")}`}
+          >
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Select
+                  label="MFA policy"
+                  value={appMfaPolicy}
+                  onChange={(e) => setAppMfaPolicy(e.target.value as MfaPolicy)}
+                >
+                  <option value="passkey-required">Passkey required</option>
+                  <option value="mfa-required">MFA required (any factor)</option>
+                  <option value="optional">Optional MFA</option>
+                </Select>
+                {appProtocol === "oidc" ? (
+                  <Select
+                    label="OIDC client type"
+                    value={appClientType}
+                    onChange={(e) => setAppClientType(e.target.value as "confidential" | "public")}
+                  >
+                    <option value="confidential">Confidential (server-side with secret)</option>
+                    <option value="public">Public (browser or mobile, PKCE only)</option>
+                  </Select>
+                ) : null}
+              </div>
+              <div className="space-y-2">
+                <Input
+                  label="Allowed scopes (comma-separated)"
+                  placeholder="openid, profile, email, offline_access"
+                  value={appAllowedScopes}
+                  onChange={(e) => setAppAllowedScopes(e.target.value)}
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {IDP_SCOPE_PRESETS.map((sc) => {
+                    const active = parseScopesCsv(appAllowedScopes).includes(sc);
+                    return (
+                      <button
+                        key={sc}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setAppAllowedScopes((prev) => toggleScopeInCsv(prev, sc))}
+                        className={cn(
+                          "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md border px-3 font-mono text-xs transition-colors duration-150",
+                          active
+                            ? "border-primary bg-primary/15 font-semibold text-primary"
+                            : "border-border bg-muted/40 text-muted-foreground hover:bg-accent",
+                        )}
+                      >
+                        {active ? <Check className="size-3.5" aria-hidden="true" /> : null}
+                        <span>{sc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <Textarea
+                label="Description (optional)"
+                rows={2}
+                placeholder="Briefly describe who uses this app and its access scope."
+                value={appDescription}
+                onChange={(e) => setAppDescription(e.target.value)}
+              />
+            </div>
+          </Disclosure>
           <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
             <Button
               type="button"
@@ -2407,7 +2716,7 @@ function IdpAppsManager({
         open={Boolean(editingApp)}
         onClose={() => setEditingApp(null)}
         title={editingApp ? `Edit ${editingApp.name}` : "Edit IdP Application"}
-        description="Update application settings, client type, allowed scopes, access policy, redirect URIs, and MFA policy."
+        description="Update launch URL, access policy, MFA requirements, and OAuth/SAML settings."
         size="md"
       >
         {editingApp ? (
@@ -2418,27 +2727,6 @@ function IdpAppsManager({
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
             />
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Select
-                label="MFA policy"
-                value={editMfaPolicy}
-                onChange={(e) => setEditMfaPolicy(e.target.value as MfaPolicy)}
-              >
-                <option value="passkey-required">Passkey required</option>
-                <option value="mfa-required">MFA required</option>
-                <option value="optional">Optional MFA</option>
-              </Select>
-              {editingApp.protocol === "oidc" ? (
-                <Select
-                  label="OIDC client type"
-                  value={editClientType}
-                  onChange={(e) => setEditClientType(e.target.value as "confidential" | "public")}
-                >
-                  <option value="confidential">confidential</option>
-                  <option value="public">public</option>
-                </Select>
-              ) : null}
-            </div>
             <Input
               label="Launch URL (HTTPS)"
               type="url"
@@ -2448,8 +2736,9 @@ function IdpAppsManager({
             />
             {editingApp.protocol === "oidc" ? (
               <Input
-                label="Redirect URIs (comma-separated, leave blank to keep existing)"
+                label="Redirect URIs (comma-separated)"
                 placeholder="https://app.example.com/oauth/callback"
+                hint="Leave blank to keep existing callback URLs."
                 value={editRedirectUrisInput}
                 onChange={(e) => setEditRedirectUrisInput(e.target.value)}
               />
@@ -2470,32 +2759,6 @@ function IdpAppsManager({
                 />
               </div>
             )}
-            <div className="space-y-1.5">
-              <Input
-                label="Allowed scopes (comma-separated)"
-                value={editAllowedScopes}
-                onChange={(e) => setEditAllowedScopes(e.target.value)}
-              />
-              <div className="flex flex-wrap gap-1">
-                {IDP_SCOPE_PRESETS.map((sc) => {
-                  const active = parseScopesCsv(editAllowedScopes).includes(sc);
-                  return (
-                    <button
-                      key={sc}
-                      type="button"
-                      onClick={() => setEditAllowedScopes((prev) => toggleScopeInCsv(prev, sc))}
-                      className={`rounded-md border px-2 py-1 font-mono text-[11px] transition-colors duration-150 ${
-                        active
-                          ? "border-primary bg-primary/15 text-primary"
-                          : "border-border bg-muted/40 text-muted-foreground hover:bg-accent"
-                      }`}
-                    >
-                      {sc}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
             <AppAccessPolicyPicker
               accessPolicy={editAccessPolicy}
               onAccessPolicyChange={setEditAccessPolicy}
@@ -2504,12 +2767,71 @@ function IdpAppsManager({
               workspaceGroups={workspaceGroups}
               workspaceUsers={workspaceUsers}
             />
-            <Textarea
-              label="Description"
-              rows={3}
-              value={editDescription}
-              onChange={(e) => setEditDescription(e.target.value)}
-            />
+            <Disclosure
+              label="MFA policy, client type & scopes"
+              summary={`${MFA_POLICY_LABELS[editMfaPolicy] ?? editMfaPolicy}${editingApp.protocol === "oidc" ? ` · ${CLIENT_TYPE_LABELS[editClientType] ?? editClientType}` : ""} · ${pluralize(parseScopesCsv(editAllowedScopes).length, "scope")}`}
+            >
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Select
+                    label="MFA policy"
+                    value={editMfaPolicy}
+                    onChange={(e) => setEditMfaPolicy(e.target.value as MfaPolicy)}
+                  >
+                    <option value="passkey-required">Passkey required</option>
+                    <option value="mfa-required">MFA required (any factor)</option>
+                    <option value="optional">Optional MFA</option>
+                  </Select>
+                  {editingApp.protocol === "oidc" ? (
+                    <Select
+                      label="OIDC client type"
+                      value={editClientType}
+                      onChange={(e) =>
+                        setEditClientType(e.target.value as "confidential" | "public")
+                      }
+                    >
+                      <option value="confidential">Confidential (server-side with secret)</option>
+                      <option value="public">Public (browser or mobile, PKCE only)</option>
+                    </Select>
+                  ) : null}
+                </div>
+                <div className="space-y-2">
+                  <Input
+                    label="Allowed scopes (comma-separated)"
+                    value={editAllowedScopes}
+                    onChange={(e) => setEditAllowedScopes(e.target.value)}
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {IDP_SCOPE_PRESETS.map((sc) => {
+                      const active = parseScopesCsv(editAllowedScopes).includes(sc);
+                      return (
+                        <button
+                          key={sc}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setEditAllowedScopes((prev) => toggleScopeInCsv(prev, sc))}
+                          className={cn(
+                            "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md border px-3 font-mono text-xs transition-colors duration-150",
+                            active
+                              ? "border-primary bg-primary/15 font-semibold text-primary"
+                              : "border-border bg-muted/40 text-muted-foreground hover:bg-accent",
+                          )}
+                        >
+                          {active ? <Check className="size-3.5" aria-hidden="true" /> : null}
+                          <span>{sc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <Textarea
+                  label="Description (optional)"
+                  rows={2}
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                />
+              </div>
+            </Disclosure>
             <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
               <Button
                 type="button"
@@ -2527,6 +2849,8 @@ function IdpAppsManager({
           </form>
         ) : null}
       </Modal>
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -2549,13 +2873,9 @@ interface OverviewAdminTabProps {
 function OverviewAdminTab({
   initialChecks,
   apps,
-  workspaceGroups,
-  workspaceUsers,
   onAppsChange,
   push,
   optionalGateways,
-  onRefresh,
-  onRefreshDirectory,
   onNotify,
 }: OverviewAdminTabProps) {
   const [checks, setChecks] = useState<AdminCheckItem[]>(initialChecks);
@@ -2564,6 +2884,7 @@ function OverviewAdminTab({
   const [evidenceNotes, setEvidenceNotes] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [copiedCommand, setCopiedCommand] = useState(false);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
 
   useEffect(() => {
     if (initialChecks.length > 0) {
@@ -2661,16 +2982,22 @@ function OverviewAdminTab({
   }
 
   const pendingDlqCount = dlqJobs.filter((j) => j.status === "pending").length;
+  const activeAppsCount = apps.filter((a) => a.status !== "disabled").length;
+  const unassignedAppsCount = apps.filter(
+    (a) => resolveEffectiveAppAccessPolicy(a) === "restricted" && a.assignedGroups.length === 0,
+  ).length;
 
   return (
     <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone={loading ? "info" : "success"}>
-            {loading ? "Syncing runtime health…" : `${checks.length} health checks live`}
+            {loading
+              ? "Syncing runtime health…"
+              : `${pluralize(checks.length, "health check")} live`}
           </Badge>
           {unknownSends.length > 0 ? (
-            <Badge tone="warning">{unknownSends.length} unknown send(s)</Badge>
+            <Badge tone="warning">{pluralize(unknownSends.length, "unknown send")}</Badge>
           ) : null}
           {pendingDlqCount > 0 ? (
             <Badge tone="destructive">{pendingDlqCount} pending DLQ</Badge>
@@ -2689,209 +3016,269 @@ function OverviewAdminTab({
 
       {/* Live Cloudflare Bindings & Services */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {checks.map((chk) => (
-          <Card key={chk.id} className="min-w-0 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
-                <Server className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <span className="truncate">{chk.label}</span>
-              </span>
-              <Badge tone={chk.status === "ok" ? "success" : "warning"}>{chk.status}</Badge>
-            </div>
-            <p className="mt-1.5 break-words text-xs text-muted-foreground">{chk.detail}</p>
-          </Card>
-        ))}
+        {checks.map((chk) => {
+          const isOptionalUnconfigured =
+            chk.status !== "ok" &&
+            (chk.detail.toLowerCase().includes("optional") ||
+              (chk.label.toLowerCase().includes("video") &&
+                chk.detail.toLowerCase().includes("configure")));
+          return (
+            <Card key={chk.id} className="min-w-0 p-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+                  <Server className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <span className="break-words">{chk.label}</span>
+                </span>
+                <Badge
+                  tone={
+                    chk.status === "ok" ? "success" : isOptionalUnconfigured ? "neutral" : "warning"
+                  }
+                >
+                  {isOptionalUnconfigured ? "Optional · Not configured" : chk.status}
+                </Badge>
+              </div>
+              <p className="mt-1.5 break-words text-xs text-muted-foreground">{chk.detail}</p>
+            </Card>
+          );
+        })}
       </div>
 
-      {/* App Launcher & IdP App Lifecycle */}
-      <Card className="min-w-0 p-4">
-        <IdpAppsManager
-          apps={apps}
-          workspaceGroups={workspaceGroups}
-          workspaceUsers={workspaceUsers}
-          onAppsChange={onAppsChange}
-          onRefresh={onRefresh}
-          onRefreshDirectory={onRefreshDirectory}
-          onNotify={onNotify}
-          compact
-        />
+      {/* Concise SSO Applications Summary (full manager lives on /apps) */}
+      <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <KeyRound className="size-4 text-primary" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-foreground">Single Sign-On Applications</h3>
+            <Badge tone="neutral">{pluralize(apps.length, "registered app")}</Badge>
+            {apps.length > 0 ? <Badge tone="success">{activeAppsCount} active</Badge> : null}
+            {unassignedAppsCount > 0 ? (
+              <Badge tone="warning">
+                {pluralize(unassignedAppsCount, "app")} missing access assignment
+              </Badge>
+            ) : null}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Register OIDC and SAML 2.0 applications, rotate client secrets, and configure group
+            access policies in Apps &amp; SSO.
+          </p>
+        </div>
+        <a
+          href={buildWorkspacePath({ section: "apps" })}
+          className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <KeyRound className="size-4 text-primary" aria-hidden="true" />
+          <span>Open Apps &amp; SSO</span>
+        </a>
       </Card>
 
       {/* Unknown Sends & Dead-Letter Queue */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <AlertTriangle className="size-4 text-primary" aria-hidden="true" />
-                Unknown Sends Console
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Outbound jobs whose transport timed out after submission. Confirm outcome with
-                provider logs before resolving.
-              </p>
+      {unknownSends.length > 0 || dlqJobs.length > 0 ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <Card className="p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <AlertTriangle className="size-4 text-primary" aria-hidden="true" />
+                  Unknown Sends Console
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Outbound jobs whose transport timed out after submission. Confirm outcome with
+                  provider logs before resolving.
+                </p>
+              </div>
+              <Badge tone={unknownSends.length > 0 ? "warning" : "success"}>
+                {unknownSends.length} open
+              </Badge>
             </div>
-            <Badge tone={unknownSends.length > 0 ? "warning" : "success"}>
-              {unknownSends.length} open
-            </Badge>
-          </div>
-          {unknownSends.length === 0 ? (
-            <EmptyState
-              icon={<CheckCircle2 className="size-5" aria-hidden="true" />}
-              title="No unknown sends"
-              description="Every outbound mail job reached a deterministic sent or failed state."
-            />
-          ) : (
-            <div className="space-y-3">
-              {unknownSends.map((job) => (
-                <div
-                  key={job.id}
-                  className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-foreground">
-                      {job.id}
-                    </span>
-                    <Badge tone="warning">
-                      attempts {job.attempts}/{job.maxAttempts}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Mailbox <span className="font-mono">{job.mailboxId}</span> ·{" "}
-                    {shortTimestamp(job.updatedAt)}
-                  </p>
-                  {job.lastError ? (
-                    <p className="rounded bg-background px-2 py-1 font-mono text-[11px] text-destructive">
-                      {job.lastError}
-                    </p>
-                  ) : null}
-                  <Input
-                    aria-label={`Evidence note for ${job.id}`}
-                    placeholder="Provider evidence note (min 3 chars)"
-                    value={evidenceNotes[job.id] ?? ""}
-                    onChange={(e) =>
-                      setEvidenceNotes((prev) => ({ ...prev, [job.id]: e.target.value }))
-                    }
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      variant="primary"
-                      size="touch"
-                      onClick={() => void handleResolveUnknownSend(job, "sent")}
-                    >
-                      <Check className="size-4" aria-hidden="true" />
-                      <span>Resolve Sent</span>
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="touch"
-                      onClick={() => void handleResolveUnknownSend(job, "failed")}
-                    >
-                      <XCircle className="size-4" aria-hidden="true" />
-                      <span>Resolve Failed</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Activity className="size-4 text-primary" aria-hidden="true" />
-                Dead-Letter Queue (DLQ)
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Exhausted Cloudflare Queue messages awaiting operator redrive or cancellation.
-              </p>
-            </div>
-            <Badge tone={pendingDlqCount > 0 ? "destructive" : "success"}>
-              {pendingDlqCount} pending
-            </Badge>
-          </div>
-          {dlqJobs.length === 0 ? (
-            <EmptyState
-              icon={<CheckCircle2 className="size-5" aria-hidden="true" />}
-              title="Dead-letter queue is clear"
-              description="No failed background queue jobs are waiting for intervention."
-            />
-          ) : (
-            <div className="space-y-3">
-              {dlqJobs.map((job) => (
-                <div
-                  key={job.id}
-                  className="space-y-2 rounded-lg border border-border bg-muted/30 p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
+            {unknownSends.length === 0 ? (
+              <EmptyState
+                icon={<CheckCircle2 className="size-5" aria-hidden="true" />}
+                title="No unknown sends"
+                description="All recent outbound emails confirmed sent or failed with no timed-out deliveries."
+              />
+            ) : (
+              <div className="space-y-3">
+                {unknownSends.map((job) => (
+                  <div
+                    key={job.id}
+                    className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-xs font-semibold text-foreground">
-                        {job.queueName}
+                        {job.id}
                       </span>
-                      <Badge
-                        tone={
-                          job.status === "pending"
-                            ? "warning"
-                            : job.status === "redriven"
-                              ? "success"
-                              : "neutral"
-                        }
-                      >
-                        {job.status}
+                      <Badge tone="warning">
+                        attempts {job.attempts}/{job.maxAttempts}
                       </Badge>
                     </div>
-                    <span className="text-[11px] text-muted-foreground">
-                      {shortTimestamp(job.createdAt)}
-                    </span>
-                  </div>
-                  <p className="break-all rounded bg-background px-2 py-1 font-mono text-[11px] text-destructive">
-                    {job.errorMessage}
-                  </p>
-                  {job.status === "pending" ? (
+                    <p className="text-xs text-muted-foreground">
+                      Mailbox <span className="font-mono">{job.mailboxId}</span> ·{" "}
+                      {shortTimestamp(job.updatedAt)}
+                    </p>
+                    {job.lastError ? (
+                      <p className="rounded bg-background px-2 py-1 font-mono text-[11px] text-destructive">
+                        {job.lastError}
+                      </p>
+                    ) : null}
+                    <Input
+                      label="Provider evidence note"
+                      placeholder="Confirm delivery status from provider logs (min 3 chars)"
+                      value={evidenceNotes[job.id] ?? ""}
+                      onChange={(e) =>
+                        setEvidenceNotes((prev) => ({ ...prev, [job.id]: e.target.value }))
+                      }
+                    />
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         variant="primary"
                         size="touch"
-                        onClick={() => void handleDlqAction(job, "redrive")}
+                        onClick={() => void handleResolveUnknownSend(job, "sent")}
                       >
-                        <RotateCw className="size-4" aria-hidden="true" />
-                        <span>Redrive</span>
+                        <Check className="size-4" aria-hidden="true" />
+                        <span>Resolve Sent</span>
                       </Button>
                       <Button
-                        variant="outline"
+                        variant="destructive"
                         size="touch"
-                        onClick={() => void handleDlqAction(job, "cancel")}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Mark send ${job.id} as failed?`,
+                            description:
+                              "Confirm that this timed-out email was not delivered by your mail provider.",
+                            confirmLabel: "Mark Send Failed",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleResolveUnknownSend(job, "failed"),
+                          })
+                        }
                       >
                         <XCircle className="size-4" aria-hidden="true" />
-                        <span>Cancel</span>
+                        <span>Resolve Failed</span>
                       </Button>
                     </div>
-                  ) : null}
-                </div>
-              ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          <Card className="p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <Activity className="size-4 text-primary" aria-hidden="true" />
+                  Dead-Letter Queue (DLQ)
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Exhausted background queue jobs awaiting operator redrive or cancellation.
+                </p>
+              </div>
+              <Badge tone={pendingDlqCount > 0 ? "destructive" : "success"}>
+                {pendingDlqCount} pending
+              </Badge>
             </div>
-          )}
-        </Card>
-      </div>
+            {dlqJobs.length === 0 ? (
+              <EmptyState
+                icon={<CheckCircle2 className="size-5" aria-hidden="true" />}
+                title="Dead-letter queue is clear"
+                description="No failed background queue jobs are waiting for intervention."
+              />
+            ) : (
+              <div className="space-y-3">
+                {dlqJobs.map((job) => (
+                  <div
+                    key={job.id}
+                    className="space-y-2 rounded-lg border border-border bg-muted/30 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-foreground">
+                          {job.queueName}
+                        </span>
+                        <Badge
+                          tone={
+                            job.status === "pending"
+                              ? "warning"
+                              : job.status === "redriven"
+                                ? "success"
+                                : "neutral"
+                          }
+                        >
+                          {job.status}
+                        </Badge>
+                      </div>
+                      <span className="text-[11px] text-muted-foreground">
+                        {shortTimestamp(job.createdAt)}
+                      </span>
+                    </div>
+                    <p className="break-all rounded bg-background px-2 py-1 font-mono text-[11px] text-destructive">
+                      {job.errorMessage}
+                    </p>
+                    {job.status === "pending" ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="primary"
+                          size="touch"
+                          onClick={() => void handleDlqAction(job, "redrive")}
+                        >
+                          <RotateCw className="size-4" aria-hidden="true" />
+                          <span>Redrive</span>
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="touch"
+                          onClick={() =>
+                            setConfirmRequest({
+                              title: `Cancel DLQ job on ${job.queueName}?`,
+                              description:
+                                "Cancelling permanently discards this failed background job without retrying it.",
+                              confirmLabel: "Cancel Queue Job",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handleDlqAction(job, "cancel"),
+                            })
+                          }
+                        >
+                          <XCircle className="size-4" aria-hidden="true" />
+                          <span>Cancel Job</span>
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <Disclosure label="Unknown sends console" summary="0 open · all clear">
+            <p className="text-xs text-muted-foreground">
+              All recent outbound emails confirmed sent or failed with no timed-out deliveries.
+            </p>
+          </Disclosure>
+          <Disclosure label="Dead-letter queue (DLQ)" summary="0 pending · clear">
+            <p className="text-xs text-muted-foreground">
+              No failed background queue jobs are waiting for operator redrive or cancellation.
+            </p>
+          </Disclosure>
+        </div>
+      )}
 
       {/* Runtime Push & Optional Gateways Summary */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Card className="p-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-foreground">Web Push (RFC 8291 / 8292)</h3>
+            <h3 className="text-sm font-semibold text-foreground">Browser Push Notifications</h3>
             <Badge tone={push?.configured ? "success" : "warning"}>
               {push?.configured ? "VAPID Active" : "Needs VAPID Keys"}
             </Badge>
           </div>
           <p className="mt-1.5 text-xs text-muted-foreground">
-            Pure Web Crypto push delivery with vendor endpoint allowlist, 20-device LRU cap, and
-            active-tab suppression via UserRealtimeHub.
+            Delivers encrypted browser notifications to up to 20 devices per user and pauses alerts
+            while the workspace tab is open.
           </p>
           <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-foreground">
             <Badge tone="neutral">Active subscriptions: {push?.subscriptionCount ?? 0}</Badge>
-            <Badge tone="neutral">404/410 auto-prune enabled</Badge>
+            <Badge tone="neutral">Expired subscriptions auto-cleaned</Badge>
           </div>
         </Card>
 
@@ -2905,8 +3292,8 @@ function OverviewAdminTab({
             </Badge>
           </div>
           <p className="mt-1.5 text-xs text-muted-foreground">
-            Core mail, JMAP, CalDAV, CardDAV, Team Chat, and Cloudflare Realtime run with zero VPS.
-            Optional IMAP/SMTP sidecars appear in user Connections only when configured.
+            Core mail, JMAP, CalDAV, CardDAV, Team Chat, and Realtime Video run with zero VPS.
+            Optional IMAP/SMTP gateways appear in user Connections only when configured.
           </p>
           <div className="mt-3 flex flex-wrap gap-2 text-xs">
             <Badge tone={optionalGateways?.imapHost ? "success" : "neutral"}>
@@ -2919,19 +3306,19 @@ function OverviewAdminTab({
         </Card>
       </div>
 
-      {/* Client Quick-Onboarding Callout */}
-      <Card className="border-primary/25 bg-accent/40 p-4">
+      {/* Client Quick-Onboarding Callout (collapsed by default) */}
+      <Disclosure label="CLI deployment bootstrap command" summary="pnpm setup:client">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex items-center gap-2">
               <Terminal className="size-4 text-primary" aria-hidden="true" />
-              <h3 className="text-sm font-semibold text-foreground">
-                Quick Client Onboarding & Deployment Bootstrap
-              </h3>
+              <p className="text-xs font-semibold text-foreground">
+                Quick Client Onboarding &amp; Deployment Bootstrap
+              </p>
             </div>
             <p className="text-xs text-muted-foreground">
-              Provision a private client copy with shared git history, Cloudflare D1/R2/Queues,
-              generated AES-256 KEK &amp; VAPID P-256 keys, and GitHub{" "}
+              Provision a private client workspace with cloud storage, queues, encryption keys, and
+              GitHub{" "}
               <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">production</code>{" "}
               environment secrets in one interactive command:
             </p>
@@ -2945,7 +3332,9 @@ function OverviewAdminTab({
             <span className="font-mono text-xs">pnpm setup:client</span>
           </Button>
         </div>
-      </Card>
+      </Disclosure>
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -2969,9 +3358,11 @@ function UsersMailboxesAdminTab({
 }) {
   const [loading, setLoading] = useState(true);
   const [users, setUsers] = useState<AdminUserItem[]>([]);
+  const [userSearch, setUserSearch] = useState("");
   const [invites, setInvites] = useState<AdminInviteItem[]>([]);
   const [distributionLists, setDistributionLists] = useState<DistributionListItem[]>([]);
   const [chatChannels, setChatChannels] = useState<LinkableChatChannelItem[]>([]);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
 
   // Groups & Teams create / edit modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -3234,14 +3625,24 @@ function UsersMailboxesAdminTab({
   const linkableChatChannels = chatChannels.filter(
     (ch) => ch.kind !== "dm" || ch.id === groupLinkedChatChannelId,
   );
+  const filteredUsers = users.filter((u) => {
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      u.displayName.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      u.role.toLowerCase().includes(q) ||
+      formatRoleLabel(u.role).toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="neutral">{users.length} users</Badge>
-          <Badge tone="neutral">{workspaceGroups.length} groups</Badge>
-          <Badge tone="neutral">{invites.length} invites</Badge>
+          <Badge tone="neutral">{pluralize(users.length, "user")}</Badge>
+          <Badge tone="neutral">{pluralize(workspaceGroups.length, "group")}</Badge>
+          <Badge tone="neutral">{pluralize(invites.length, "invite")}</Badge>
         </div>
         <Button
           variant="outline"
@@ -3250,28 +3651,49 @@ function UsersMailboxesAdminTab({
           onClick={() => void loadTabData()}
         >
           <RefreshCw className="size-4" aria-hidden="true" />
-          <span>Refresh Users & Groups</span>
+          <span>Refresh Users &amp; Groups</span>
         </Button>
       </div>
 
       {/* Users Table */}
-      <Card className="min-w-0 p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div>
+      <Card className="min-w-0 space-y-3 p-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="min-w-0 flex-1">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
               <Users className="size-4 text-primary" aria-hidden="true" />
-              Workspace Users & Roles
+              Workspace Users &amp; Roles
             </h3>
             <p className="text-xs text-muted-foreground">
-              Assign preset RBAC roles or disable accounts (revokes all active sessions &amp; API
-              keys immediately).
+              Assign roles, require multi-factor authentication, or disable accounts (revokes active
+              sessions and API keys immediately).
             </p>
           </div>
+          {users.length > 0 ? (
+            <div className="w-full sm:w-64">
+              <Input
+                label="Search users"
+                type="search"
+                placeholder="Name, email, or role…"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+              />
+            </div>
+          ) : null}
         </div>
         {users.length === 0 ? (
           <EmptyState
             icon={<Users className="size-5" aria-hidden="true" />}
             title={loading ? "Loading users…" : "No users found"}
+          />
+        ) : filteredUsers.length === 0 ? (
+          <EmptyState
+            icon={<Search className="size-5" aria-hidden="true" />}
+            title={`No users match "${userSearch}"`}
+            action={
+              <Button variant="outline" size="touch" onClick={() => setUserSearch("")}>
+                Clear search
+              </Button>
+            }
           />
         ) : (
           <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
@@ -3286,7 +3708,7 @@ function UsersMailboxesAdminTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {users.map((u) => {
+                {filteredUsers.map((u) => {
                   const isSelf = u.id === currentUserId;
                   const disableBlocked = (isSelf || Boolean(u.isBootstrapAdmin)) && !u.disabled;
                   return (
@@ -3298,7 +3720,7 @@ function UsersMailboxesAdminTab({
                       <td className="py-2.5 pe-3">
                         <div className="flex flex-wrap gap-1">
                           <Badge tone={u.disabled ? "destructive" : "success"}>
-                            {u.disabled ? "disabled" : "active"}
+                            {u.disabled ? "Disabled" : "Active"}
                           </Badge>
                           {u.isBootstrapAdmin ? (
                             <Badge tone="warning">Bootstrap Admin</Badge>
@@ -3313,14 +3735,31 @@ function UsersMailboxesAdminTab({
                           aria-label={`Role for ${u.email}`}
                           value={u.role}
                           disabled={Boolean(u.isBootstrapAdmin)}
-                          onChange={(e) =>
-                            void handleUpdateUser(u, { role: e.target.value as PresetRole })
-                          }
+                          onChange={(e) => {
+                            const nextRole = e.target.value as PresetRole;
+                            if (
+                              HIGH_PRIVILEGE_ROLES.has(nextRole) ||
+                              HIGH_PRIVILEGE_ROLES.has(u.role)
+                            ) {
+                              setConfirmRequest({
+                                title: `Change role for ${u.displayName}?`,
+                                description: `Change ${u.email} from ${formatRoleLabel(u.role)} to ${formatRoleLabel(nextRole)}.`,
+                                consequences: [
+                                  "Administrative permissions update immediately for active sessions.",
+                                ],
+                                confirmLabel: "Change User Role",
+                                confirmVariant: "primary",
+                                onConfirm: () => handleUpdateUser(u, { role: nextRole }),
+                              });
+                            } else {
+                              void handleUpdateUser(u, { role: nextRole });
+                            }
+                          }}
                           className="max-w-48"
                         >
                           {PRESET_ROLES.map((r) => (
                             <option key={r} value={r}>
-                              {r}
+                              {formatRoleLabel(r)}
                             </option>
                           ))}
                         </Select>
@@ -3335,32 +3774,51 @@ function UsersMailboxesAdminTab({
                         />
                       </td>
                       <td className="py-2.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="touch"
-                            aria-label={`Inspect effective capabilities for ${u.email}`}
-                            onClick={() => void handleInspectCapabilities(u)}
-                          >
-                            <Eye className="size-3.5" aria-hidden="true" />
-                            <span>Capabilities</span>
-                          </Button>
-                          <Button
-                            variant={u.disabled ? "outline" : "destructive"}
-                            size="touch"
-                            disabled={disableBlocked}
-                            title={
-                              u.isBootstrapAdmin && !u.disabled
-                                ? "Bootstrap administrator accounts cannot be disabled"
-                                : isSelf && !u.disabled
-                                  ? "Administrators cannot disable their own account"
-                                  : undefined
-                            }
-                            onClick={() => void handleUpdateUser(u, { disabled: !u.disabled })}
-                          >
-                            <Power className="size-3.5" aria-hidden="true" />
-                            <span>{u.disabled ? "Enable" : "Disable"}</span>
-                          </Button>
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              aria-label={`Inspect effective capabilities for ${u.email}`}
+                              onClick={() => void handleInspectCapabilities(u)}
+                            >
+                              <Eye className="size-3.5" aria-hidden="true" />
+                              <span>Capabilities</span>
+                            </Button>
+                            <Button
+                              variant={u.disabled ? "outline" : "destructive"}
+                              size="touch"
+                              disabled={disableBlocked}
+                              aria-label={`${u.disabled ? "Enable" : "Disable"} ${u.email}`}
+                              onClick={() => {
+                                if (u.disabled) {
+                                  void handleUpdateUser(u, { disabled: false });
+                                } else {
+                                  setConfirmRequest({
+                                    title: `Disable ${u.displayName}?`,
+                                    description: `Disabling ${u.email} immediately signs them out across all devices.`,
+                                    consequences: [
+                                      "Revokes all active browser sessions and API keys immediately.",
+                                      "Mailbox data is preserved and the account can be re-enabled later.",
+                                    ],
+                                    confirmLabel: "Disable User",
+                                    confirmVariant: "destructive",
+                                    onConfirm: () => handleUpdateUser(u, { disabled: true }),
+                                  });
+                                }
+                              }}
+                            >
+                              <Power className="size-3.5" aria-hidden="true" />
+                              <span>{u.disabled ? "Enable" : "Disable"}</span>
+                            </Button>
+                          </div>
+                          {disableBlocked ? (
+                            <p className="text-[11px] text-muted-foreground">
+                              {u.isBootstrapAdmin
+                                ? "Bootstrap admin accounts cannot be disabled."
+                                : "You cannot disable your own account."}
+                            </p>
+                          ) : null}
                         </div>
                       </td>
                     </tr>
@@ -3381,11 +3839,8 @@ function UsersMailboxesAdminTab({
               Groups &amp; Teams
             </h3>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Unified directory backed by SCIM 2.0 — powers OIDC{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                groups
-              </code>{" "}
-              claims, SSO app assignment, shared mailboxes, calendars, and address books.
+              Organize teammates to assign SSO apps, shared mailboxes, calendars, address books,
+              distribution lists, and chat channels from one place.
             </p>
           </div>
           <Button variant="primary" size="touch" onClick={openCreateGroupModal}>
@@ -3427,9 +3882,7 @@ function UsersMailboxesAdminTab({
                       <span className="break-words text-sm font-semibold text-foreground">
                         {group.displayName}
                       </span>
-                      <Badge tone="info">
-                        {group.memberCount} {group.memberCount === 1 ? "member" : "members"}
-                      </Badge>
+                      <Badge tone="info">{pluralize(group.memberCount, "member")}</Badge>
                       {group.linkedDistributionListId ? (
                         <Badge tone="primary" className="max-w-full">
                           <Mail className="me-1 inline size-3 shrink-0" aria-hidden="true" />
@@ -3476,7 +3929,20 @@ function UsersMailboxesAdminTab({
                       size="touch"
                       disabled={isDeleting}
                       aria-label={`Delete group ${group.displayName}`}
-                      onClick={() => void handleDeleteGroup(group)}
+                      onClick={() =>
+                        setConfirmRequest({
+                          title: `Delete group "${group.displayName}"?`,
+                          description:
+                            "Removing this group revokes any SSO app, shared mailbox, or resource access granted through it.",
+                          consequences: [
+                            `${pluralize(group.memberCount, "member")} will lose group-based access assignments.`,
+                            "Individual user accounts are not affected.",
+                          ],
+                          confirmLabel: "Delete Group",
+                          confirmVariant: "destructive",
+                          onConfirm: () => handleDeleteGroup(group),
+                        })
+                      }
                     >
                       <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>{isDeleting ? "Deleting…" : "Delete"}</span>
@@ -3525,7 +3991,7 @@ function UsersMailboxesAdminTab({
           >
             {PRESET_ROLES.map((r) => (
               <option key={r} value={r}>
-                {r}
+                {formatRoleLabel(r)}
               </option>
             ))}
           </Select>
@@ -3534,6 +4000,7 @@ function UsersMailboxesAdminTab({
             type="number"
             min={1}
             max={168}
+            hint="1–168 hours (default 72h / 3 days)."
             value={inviteHours}
             onChange={(e) => setInviteHours(e.target.value)}
           />
@@ -3572,7 +4039,7 @@ function UsersMailboxesAdminTab({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-foreground">{inv.displayName}</span>
                     <span className="font-mono text-muted-foreground">{inv.email}</span>
-                    <Badge tone="neutral">{inv.role}</Badge>
+                    <Badge tone="neutral">{formatRoleLabel(inv.role)}</Badge>
                     <Badge
                       tone={
                         inv.status === "accepted"
@@ -3593,7 +4060,17 @@ function UsersMailboxesAdminTab({
                   <Button
                     variant="destructive"
                     size="touch"
-                    onClick={() => void handleRevokeInvite(inv)}
+                    aria-label={`Revoke invite for ${inv.email}`}
+                    onClick={() =>
+                      setConfirmRequest({
+                        title: `Revoke invite for ${inv.email}?`,
+                        description:
+                          "The invite link will stop working immediately. You can send a new invite later.",
+                        confirmLabel: "Revoke Invite",
+                        confirmVariant: "destructive",
+                        onConfirm: () => handleRevokeInvite(inv),
+                      })
+                    }
                   >
                     <Trash2 className="size-3.5" aria-hidden="true" />
                     <span>Revoke</span>
@@ -3654,7 +4131,7 @@ function UsersMailboxesAdminTab({
                   <Button
                     type="button"
                     variant="ghost"
-                    size="sm"
+                    size="touch"
                     onClick={() => {
                       const visibleIds = filteredGroupUsers.map((u) => u.id);
                       setGroupMemberUserIds((prev) =>
@@ -3669,7 +4146,7 @@ function UsersMailboxesAdminTab({
                   <Button
                     type="button"
                     variant="ghost"
-                    size="sm"
+                    size="touch"
                     onClick={() => setGroupMemberUserIds([])}
                   >
                     Clear
@@ -3685,11 +4162,11 @@ function UsersMailboxesAdminTab({
               />
               <input
                 type="search"
-                aria-label="Filter workspace users"
+                aria-label="Filter workspace members"
                 placeholder="Search members by name, email, or role…"
                 value={groupMemberSearch}
                 onChange={(e) => setGroupMemberSearch(e.target.value)}
-                className="min-h-10 w-full rounded-lg border border-input bg-background pe-3 ps-9 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                className="min-h-11 w-full rounded-lg border border-input bg-background pe-3 ps-9 text-base text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-xs"
               />
             </div>
 
@@ -3728,8 +4205,8 @@ function UsersMailboxesAdminTab({
                         </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-1">
-                        <Badge tone="neutral">{u.role}</Badge>
-                        {u.disabled ? <Badge tone="destructive">disabled</Badge> : null}
+                        <Badge tone="neutral">{formatRoleLabel(u.role)}</Badge>
+                        {u.disabled ? <Badge tone="destructive">Disabled</Badge> : null}
                       </span>
                     </label>
                   );
@@ -3739,43 +4216,46 @@ function UsersMailboxesAdminTab({
           </div>
 
           {/* Linked Distribution List & Team Chat Channel */}
-          <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3">
-            <div>
-              <p className="text-xs font-semibold text-foreground">
-                Synced Distribution List &amp; Chat Channel (optional)
-              </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+          <Disclosure
+            label="Sync with distribution list & chat channel"
+            summary={
+              groupLinkedDistributionListId || groupLinkedChatChannelId ? "Linked" : "Optional"
+            }
+            defaultOpen={Boolean(groupLinkedDistributionListId || groupLinkedChatChannelId)}
+          >
+            <div className="space-y-2.5">
+              <p className="text-[11px] text-muted-foreground">
                 Members are automatically synced to linked distribution lists and team chat channels
                 whenever this group&apos;s membership changes.
               </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Select
+                  label="Linked distribution list"
+                  value={groupLinkedDistributionListId}
+                  onChange={(e) => setGroupLinkedDistributionListId(e.target.value)}
+                >
+                  <option value="">None (not linked)</option>
+                  {distributionLists.map((dl) => (
+                    <option key={dl.id} value={dl.id}>
+                      {dl.displayName} ({dl.address})
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  label="Linked team chat channel"
+                  value={groupLinkedChatChannelId}
+                  onChange={(e) => setGroupLinkedChatChannelId(e.target.value)}
+                >
+                  <option value="">None (not linked)</option>
+                  {linkableChatChannels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      #{ch.name} ({ch.kind})
+                    </option>
+                  ))}
+                </Select>
+              </div>
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Select
-                label="Linked distribution list"
-                value={groupLinkedDistributionListId}
-                onChange={(e) => setGroupLinkedDistributionListId(e.target.value)}
-              >
-                <option value="">None (not linked)</option>
-                {distributionLists.map((dl) => (
-                  <option key={dl.id} value={dl.id}>
-                    {dl.displayName} ({dl.address})
-                  </option>
-                ))}
-              </Select>
-              <Select
-                label="Linked team chat channel"
-                value={groupLinkedChatChannelId}
-                onChange={(e) => setGroupLinkedChatChannelId(e.target.value)}
-              >
-                <option value="">None (not linked)</option>
-                {linkableChatChannels.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    #{ch.name} ({ch.kind})
-                  </option>
-                ))}
-              </Select>
-            </div>
-          </div>
+          </Disclosure>
 
           <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
             <Button
@@ -3826,19 +4306,18 @@ function UsersMailboxesAdminTab({
         ) : capabilitiesData ? (
           <div className="space-y-4 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Badge tone="primary">role: {capabilitiesData.role}</Badge>
-              <Badge tone="neutral">rank: {capabilitiesData.rank}</Badge>
+              <Badge tone="primary">Role: {formatRoleLabel(capabilitiesData.role)}</Badge>
               {capabilitiesData.isBootstrapAdmin ? (
                 <Badge tone="warning">Bootstrap Admin</Badge>
               ) : null}
               <Badge tone={capabilitiesData.disabled ? "destructive" : "success"}>
-                {capabilitiesData.disabled ? "disabled" : "active"}
+                {capabilitiesData.disabled ? "Disabled" : "Active"}
               </Badge>
               <Badge tone={capabilitiesData.mfa.required ? "warning" : "neutral"}>
-                MFA Required: {capabilitiesData.mfa.required ? "yes" : "no"}
+                MFA Required: {capabilitiesData.mfa.required ? "Yes" : "No"}
               </Badge>
               <Badge tone={capabilitiesData.mfa.enrolled ? "success" : "warning"}>
-                MFA Enrolled: {capabilitiesData.mfa.enrolled ? "yes" : "no"} (TOTP:{" "}
+                MFA Enrolled: {capabilitiesData.mfa.enrolled ? "Yes" : "No"} (TOTP:{" "}
                 {capabilitiesData.mfa.totpEnabled ? "on" : "off"}, Passkeys:{" "}
                 {capabilitiesData.mfa.passkeyCount})
               </Badge>
@@ -3846,7 +4325,7 @@ function UsersMailboxesAdminTab({
 
             <div className="space-y-1.5">
               <p className="font-semibold text-foreground">
-                Effective Scopes ({capabilitiesData.scopes.length})
+                Granted Permissions ({capabilitiesData.scopes.length})
               </p>
               <div className="flex flex-wrap gap-1">
                 {capabilitiesData.scopes.map((sc) => (
@@ -3890,7 +4369,7 @@ function UsersMailboxesAdminTab({
                       <div key={m.id} className="flex items-center justify-between gap-2">
                         <span className="font-mono text-foreground">{m.localPart}</span>
                         <Badge tone={m.disabled ? "destructive" : "success"}>
-                          {m.disabled ? "disabled" : "active"}
+                          {m.disabled ? "Disabled" : "Active"}
                         </Badge>
                       </div>
                     ))}
@@ -3907,6 +4386,8 @@ function UsersMailboxesAdminTab({
           </div>
         ) : null}
       </Modal>
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -3952,6 +4433,7 @@ function AdminMailboxesTab({
   // Mailbox quota override & legal-hold delete error state
   const [editingQuotaMailboxId, setEditingQuotaMailboxId] = useState<string | null>(null);
   const [quotaOverrideMb, setQuotaOverrideMb] = useState("5120");
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
   const [mailboxDeleteError, setMailboxDeleteError] = useState<{
     mailboxAddress: string;
     message: string;
@@ -4084,7 +4566,7 @@ function AdminMailboxesTab({
   async function handleSaveMailboxQuota(mbx: AdminMailboxItem) {
     const mb = Number.parseInt(quotaOverrideMb, 10);
     if (!Number.isFinite(mb) || mb < 10) {
-      onNotify("Storage quota must be at least 10 MiB.", "warning");
+      onNotify("Storage quota must be at least 10 MB.", "warning");
       return;
     }
     await handlePatchMailbox(mbx, { storageQuotaBytes: mb * 1024 * 1024 });
@@ -4332,9 +4814,10 @@ function AdminMailboxesTab({
           className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
         >
           <Input
-            label="Local part"
+            label="Email username"
             required
             placeholder="support"
+            hint="Text before @ (e.g. support for support@domain.com)."
             value={mbxLocalPart}
             onChange={(e) => setMbxLocalPart(e.target.value)}
           />
@@ -4358,16 +4841,16 @@ function AdminMailboxesTab({
             onChange={(e) => setMbxDisplayName(e.target.value)}
           />
           <Select
-            label="Kind"
+            label="Mailbox type"
             value={mbxKind}
             onChange={(e) => setMbxKind(e.target.value as "personal" | "shared")}
           >
-            <option value="shared">shared</option>
-            <option value="personal">personal</option>
+            <option value="shared">Shared inbox</option>
+            <option value="personal">Personal mailbox</option>
           </Select>
           <PrincipalAutocomplete
             label="Mailbox Owner"
-            placeholder="Search owner by name or email (optional)…"
+            placeholder="Search by name or email…"
             options={userOptions}
             value={mbxOwnerUserId}
             onChange={setMbxOwnerUserId}
@@ -4392,7 +4875,7 @@ function AdminMailboxesTab({
           checked={mbxMirror}
           onCheckedChange={setMbxMirror}
           label="Mirror across all active domains"
-          description="Automatically create matching local-part aliases on all active workspace domains."
+          description="Automatically create matching aliases on all active workspace domains."
         />
       </Card>
 
@@ -4451,18 +4934,25 @@ function AdminMailboxesTab({
                         <span className="font-mono text-sm font-semibold text-foreground">
                           {mbx.primaryAddress}
                         </span>
-                        <Badge tone={mbx.kind === "shared" ? "info" : "neutral"}>{mbx.kind}</Badge>
-                        {isPrimary ? <Badge tone="warning">primary</Badge> : null}
-                        <Badge tone={mbx.disabled ? "destructive" : "success"}>
-                          {mbx.disabled ? "disabled" : "active"}
+                        <Badge tone={mbx.kind === "shared" ? "info" : "neutral"}>
+                          {mbx.kind === "shared" ? "Shared" : "Personal"}
                         </Badge>
-                        {mbx.mirrorAllDomains ? <Badge tone="primary">mirrored</Badge> : null}
+                        {isPrimary ? <Badge tone="warning">Primary</Badge> : null}
+                        <Badge tone={mbx.disabled ? "destructive" : "success"}>
+                          {mbx.disabled ? "Disabled" : "Active"}
+                        </Badge>
+                        {mbx.mirrorAllDomains ? <Badge tone="primary">Mirrored</Badge> : null}
                       </div>
                       <p className="mt-0.5 text-[11px] text-muted-foreground">
                         {mbx.displayName}
                         {owner ? ` · Owner: ${owner.displayName} (${owner.email})` : ""} · Storage{" "}
                         {formatBytes(mbx.storageUsedBytes)} / {formatBytes(mbx.storageQuotaBytes)}
                       </p>
+                      {isPrimary ? (
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          Primary mailbox cannot be deleted.
+                        </p>
+                      ) : null}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button
@@ -4507,7 +4997,21 @@ function AdminMailboxesTab({
                       <Button
                         variant={mbx.disabled ? "outline" : "destructive"}
                         size="touch"
-                        onClick={() => void handlePatchMailbox(mbx, { disabled: !mbx.disabled })}
+                        aria-label={`${mbx.disabled ? "Enable" : "Disable"} mailbox ${mbx.primaryAddress}`}
+                        onClick={() => {
+                          if (mbx.disabled) {
+                            void handlePatchMailbox(mbx, { disabled: false });
+                          } else {
+                            setConfirmRequest({
+                              title: `Disable ${mbx.primaryAddress}?`,
+                              description:
+                                "Inbound and outbound mail access for this mailbox will pause until it is re-enabled.",
+                              confirmLabel: "Disable Mailbox",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handlePatchMailbox(mbx, { disabled: true }),
+                            });
+                          }
+                        }}
                       >
                         <Power className="size-3.5" aria-hidden="true" />
                         <span>{mbx.disabled ? "Enable" : "Disable"}</span>
@@ -4516,13 +5020,17 @@ function AdminMailboxesTab({
                         variant="destructive"
                         size="touch"
                         disabled={isPrimary}
-                        title={
-                          isPrimary
-                            ? "Primary mailboxes cannot be soft-deleted"
-                            : "Soft-delete mailbox (30-day retention; blocked by active legal holds)"
-                        }
                         aria-label={`Delete mailbox ${mbx.primaryAddress}`}
-                        onClick={() => void handleDeleteMailbox(mbx)}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Delete mailbox ${mbx.primaryAddress}?`,
+                            description:
+                              "This soft-deletes the mailbox with a 30-day retention window. Deletion is automatically blocked if an active legal hold applies.",
+                            confirmLabel: "Delete Mailbox",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleDeleteMailbox(mbx),
+                          })
+                        }
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
                         <span>Delete</span>
@@ -4532,7 +5040,7 @@ function AdminMailboxesTab({
                   {isEditingQuota ? (
                     <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background p-2.5">
                       <Input
-                        label="Quota override (MiB)"
+                        label="Quota override (MB)"
                         type="number"
                         min={10}
                         max={1048576}
@@ -4557,182 +5065,223 @@ function AdminMailboxesTab({
                       </Button>
                     </div>
                   ) : null}
+                  {isSelected && selectedMailbox ? (
+                    <div className="grid grid-cols-1 gap-4 rounded-xl border border-primary/25 bg-background p-4 lg:grid-cols-2">
+                      {/* Aliases */}
+                      <div className="space-y-3">
+                        <h4 className="text-sm font-semibold text-foreground">
+                          Aliases for{" "}
+                          <span className="font-mono">{selectedMailbox.primaryAddress}</span>
+                        </h4>
+                        <form
+                          onSubmit={handleAddAlias}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+                        >
+                          <Input
+                            label="Alias username"
+                            placeholder="billing"
+                            required
+                            value={aliasLocalPart}
+                            onChange={(e) => setAliasLocalPart(e.target.value)}
+                          />
+                          <Select
+                            label="Alias domain"
+                            value={aliasDomainId}
+                            onChange={(e) => setAliasDomainId(e.target.value)}
+                          >
+                            {domains.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                @{d.hostname}
+                              </option>
+                            ))}
+                          </Select>
+                          <div className="flex items-end">
+                            <Button
+                              type="submit"
+                              variant="primary"
+                              size="touch"
+                              className="w-full"
+                              disabled={!aliasDomainId}
+                            >
+                              <Plus className="size-4" aria-hidden="true" />
+                              <span>Add Alias</span>
+                            </Button>
+                          </div>
+                        </form>
+                        {aliases.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">No aliases attached yet.</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {aliases.map((a) => (
+                              <div
+                                key={a.id}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-foreground">{a.address}</span>
+                                  {a.mirrored ? <Badge tone="neutral">Mirror</Badge> : null}
+                                </div>
+                                <Button
+                                  variant="destructive"
+                                  size="touch"
+                                  aria-label={`Remove alias ${a.address}`}
+                                  onClick={() =>
+                                    setConfirmRequest({
+                                      title: `Remove alias ${a.address}?`,
+                                      description: `Mail addressed to ${a.address} will no longer deliver to ${selectedMailbox.primaryAddress}.`,
+                                      confirmLabel: "Remove Alias",
+                                      confirmVariant: "destructive",
+                                      onConfirm: () => handleDeleteAlias(a),
+                                    })
+                                  }
+                                >
+                                  <Trash2 className="size-3.5" aria-hidden="true" />
+                                  <span>Remove</span>
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Delegation Grants */}
+                      <div className="space-y-3">
+                        <h4 className="text-sm font-semibold text-foreground">
+                          Delegation Grants for{" "}
+                          <span className="font-mono">{selectedMailbox.primaryAddress}</span>
+                        </h4>
+                        <form
+                          onSubmit={handleAddGrant}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-12"
+                        >
+                          <div className="sm:col-span-4">
+                            <Select
+                              label="Share with"
+                              value={grantGranteeType}
+                              onChange={(e) => {
+                                setGrantGranteeType(e.target.value as "user" | "group" | "agent");
+                                setGrantGranteeId("");
+                              }}
+                            >
+                              <option value="user">User</option>
+                              <option value="group">Group</option>
+                              <option value="agent">AI Agent</option>
+                            </Select>
+                          </div>
+                          <div className="min-w-0 sm:col-span-8">
+                            <PrincipalAutocomplete
+                              key={grantGranteeType}
+                              label="Recipient"
+                              placeholder={grantPlaceholder}
+                              options={grantOptions}
+                              value={grantGranteeId}
+                              onChange={setGrantGranteeId}
+                              loading={loading}
+                              required
+                              emptyMessage={grantEmptyMessage}
+                            />
+                          </div>
+                          <div className="sm:col-span-7">
+                            <Select
+                              label="Permission"
+                              hint="Read: view · Send As: send as address · Full Access: manage mail · Manage: edit access"
+                              value={grantPermission}
+                              onChange={(e) => setGrantPermission(e.target.value)}
+                            >
+                              {MAILBOX_PERMISSIONS.map((perm) => (
+                                <option key={perm} value={perm}>
+                                  {formatMailboxPermission(perm)}
+                                </option>
+                              ))}
+                            </Select>
+                          </div>
+                          <div className="flex items-end sm:col-span-5">
+                            <Button
+                              type="submit"
+                              variant="primary"
+                              size="touch"
+                              className="w-full"
+                              disabled={!grantGranteeId.trim()}
+                            >
+                              <Plus className="size-4" aria-hidden="true" />
+                              <span>Grant Access</span>
+                            </Button>
+                          </div>
+                        </form>
+                        {grants.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            No active delegation grants.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {grants.map((g) => {
+                              const matchedUser =
+                                g.granteeType === "user" ? userById.get(g.granteeId) : undefined;
+                              const matchedGroup =
+                                g.granteeType === "group" ? groupById.get(g.granteeId) : undefined;
+                              const matchedAgent =
+                                g.granteeType === "agent" ? agentById.get(g.granteeId) : undefined;
+                              const granteeLabel = matchedGroup
+                                ? `${matchedGroup.displayName} (${pluralize(matchedGroup.memberCount, "member")})`
+                                : matchedUser
+                                  ? `${matchedUser.displayName} (${matchedUser.email})`
+                                  : matchedAgent
+                                    ? `${matchedAgent.displayName} (${matchedAgent.handle.startsWith("@") ? matchedAgent.handle : `@${matchedAgent.handle}`})`
+                                    : g.granteeId;
+                              const resolved = Boolean(matchedGroup || matchedUser || matchedAgent);
+                              return (
+                                <div
+                                  key={g.id}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Badge tone="neutral">{g.granteeType}</Badge>
+                                    <span
+                                      className={
+                                        resolved
+                                          ? "font-medium text-foreground"
+                                          : "font-mono text-foreground"
+                                      }
+                                    >
+                                      {granteeLabel}
+                                    </span>
+                                    <Badge tone="primary">
+                                      {formatMailboxPermission(g.permission)}
+                                    </Badge>
+                                  </div>
+                                  <Button
+                                    variant="destructive"
+                                    size="touch"
+                                    aria-label={`Revoke ${formatMailboxPermission(g.permission)} access for ${granteeLabel}`}
+                                    onClick={() =>
+                                      setConfirmRequest({
+                                        title: `Revoke access for ${granteeLabel}?`,
+                                        description: `${granteeLabel} will immediately lose ${formatMailboxPermission(g.permission)} access to ${selectedMailbox.primaryAddress}.`,
+                                        confirmLabel: "Revoke Access",
+                                        confirmVariant: "destructive",
+                                        onConfirm: () => handleDeleteGrant(g),
+                                      })
+                                    }
+                                  >
+                                    <Trash2 className="size-3.5" aria-hidden="true" />
+                                    <span>Revoke</span>
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
           </div>
         )}
-
-        {selectedMailbox ? (
-          <div className="grid grid-cols-1 gap-4 rounded-xl border border-primary/25 bg-background p-4 lg:grid-cols-2">
-            {/* Aliases */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-semibold text-foreground">
-                Aliases for <span className="font-mono">{selectedMailbox.primaryAddress}</span>
-              </h4>
-              <form onSubmit={handleAddAlias} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <Input
-                  aria-label="Alias local part"
-                  placeholder="billing"
-                  required
-                  value={aliasLocalPart}
-                  onChange={(e) => setAliasLocalPart(e.target.value)}
-                />
-                <Select
-                  aria-label="Alias domain"
-                  value={aliasDomainId}
-                  onChange={(e) => setAliasDomainId(e.target.value)}
-                >
-                  {domains.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      @{d.hostname}
-                    </option>
-                  ))}
-                </Select>
-                <Button type="submit" variant="primary" size="touch" disabled={!aliasDomainId}>
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Add Alias</span>
-                </Button>
-              </form>
-              {aliases.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No aliases attached yet.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {aliases.map((a) => (
-                    <div
-                      key={a.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-foreground">{a.address}</span>
-                        {a.mirrored ? <Badge tone="neutral">mirror</Badge> : null}
-                      </div>
-                      <Button
-                        variant="destructive"
-                        size="touch"
-                        onClick={() => void handleDeleteAlias(a)}
-                      >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                        <span>Remove</span>
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Delegation Grants */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-semibold text-foreground">
-                Delegation Grants for{" "}
-                <span className="font-mono">{selectedMailbox.primaryAddress}</span>
-              </h4>
-              <form onSubmit={handleAddGrant} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-                <div className="sm:col-span-3">
-                  <Select
-                    aria-label="Grantee type"
-                    value={grantGranteeType}
-                    onChange={(e) => {
-                      setGrantGranteeType(e.target.value as "user" | "group" | "agent");
-                      setGrantGranteeId("");
-                    }}
-                  >
-                    <option value="user">user</option>
-                    <option value="group">group</option>
-                    <option value="agent">agent</option>
-                  </Select>
-                </div>
-                <div className="min-w-0 sm:col-span-9">
-                  <PrincipalAutocomplete
-                    key={grantGranteeType}
-                    ariaLabel={`Select ${grantGranteeType}`}
-                    placeholder={grantPlaceholder}
-                    options={grantOptions}
-                    value={grantGranteeId}
-                    onChange={setGrantGranteeId}
-                    loading={loading}
-                    required
-                    emptyMessage={grantEmptyMessage}
-                  />
-                </div>
-                <div className="sm:col-span-7">
-                  <Select
-                    aria-label="Delegation permission"
-                    value={grantPermission}
-                    onChange={(e) => setGrantPermission(e.target.value)}
-                  >
-                    {MAILBOX_PERMISSIONS.map((perm) => (
-                      <option key={perm} value={perm}>
-                        {perm}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div className="sm:col-span-5">
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="touch"
-                    className="w-full"
-                    disabled={!grantGranteeId.trim()}
-                  >
-                    <Plus className="size-4" aria-hidden="true" />
-                    <span>Grant</span>
-                  </Button>
-                </div>
-              </form>
-              {grants.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No active delegation grants.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {grants.map((g) => {
-                    const matchedUser =
-                      g.granteeType === "user" ? userById.get(g.granteeId) : undefined;
-                    const matchedGroup =
-                      g.granteeType === "group" ? groupById.get(g.granteeId) : undefined;
-                    const matchedAgent =
-                      g.granteeType === "agent" ? agentById.get(g.granteeId) : undefined;
-                    const granteeLabel = matchedGroup
-                      ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
-                      : matchedUser
-                        ? `${matchedUser.displayName} (${matchedUser.email})`
-                        : matchedAgent
-                          ? `${matchedAgent.displayName} (${matchedAgent.handle.startsWith("@") ? matchedAgent.handle : `@${matchedAgent.handle}`})`
-                          : g.granteeId;
-                    const resolved = Boolean(matchedGroup || matchedUser || matchedAgent);
-                    return (
-                      <div
-                        key={g.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">{g.granteeType}</Badge>
-                          <span
-                            className={
-                              resolved ? "font-medium text-foreground" : "font-mono text-foreground"
-                            }
-                          >
-                            {granteeLabel}
-                          </span>
-                          <Badge tone="primary">{g.permission}</Badge>
-                        </div>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDeleteGrant(g)}
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                          <span>Revoke</span>
-                        </Button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : null}
       </Card>
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -4760,6 +5309,7 @@ function DomainsDeliverabilityAdminTab({
   const [feedbackQuarantine, setFeedbackQuarantine] = useState<InboundFeedbackQuarantineItem[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookSubscriptionItem[]>([]);
   const [mailboxes, setMailboxes] = useState<AdminMailboxItem[]>([]);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
 
   // Cloudflare DNS Provisioning Wizard state
   const [cfWizardDomain, setCfWizardDomain] = useState<ManagedDomainItem | null>(null);
@@ -5844,21 +6394,24 @@ function DomainsDeliverabilityAdminTab({
   }
 
   const domainHostnameMap = new Map(domains.map((d) => [d.id, d.hostname]));
+  const pendingFeedbackCount = feedbackQuarantine.filter(
+    (item) => item.status === "quarantined",
+  ).length;
 
   return (
     <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="neutral">{domains.length} domains</Badge>
+          <Badge tone="neutral">{pluralize(domains.length, "domain")}</Badge>
           <Badge tone={transports.length > 0 || hasNativeSendEmailBinding ? "success" : "neutral"}>
             {transports.length > 0
-              ? `${transports.length} transports`
+              ? pluralize(transports.length, "transport")
               : hasNativeSendEmailBinding
                 ? "1 transport (Cloudflare Email)"
                 : "0 transports"}
           </Badge>
-          <Badge tone="neutral">{suppressions.length} suppressions</Badge>
-          <Badge tone="neutral">{webhooks.length} webhooks</Badge>
+          <Badge tone="neutral">{pluralize(suppressions.length, "suppression")}</Badge>
+          <Badge tone="neutral">{pluralize(webhooks.length, "webhook")}</Badge>
         </div>
         <Button
           variant="outline"
@@ -5876,43 +6429,50 @@ function DomainsDeliverabilityAdminTab({
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
             <Globe className="size-4 text-primary" aria-hidden="true" />
-            Managed Domains & Live DNS Authentication
+            Managed Domains &amp; Live DNS Authentication
           </h3>
           <p className="text-xs text-muted-foreground">
-            Add domains, toggle inbound/outbound routing, and run live DNS-over-HTTPS verification
-            for MX, SPF, DKIM, and DMARC records.
+            Add domains, toggle inbound and outbound routing, and run live verification for MX, SPF,
+            DKIM, and DMARC records.
           </p>
         </div>
 
-        <form onSubmit={handleCreateDomain} className="grid grid-cols-1 gap-3 md:grid-cols-4">
-          <Input
-            label="Domain hostname"
-            required
-            placeholder="mail.example.com"
-            value={newDomainHost}
-            onChange={(e) => setNewDomainHost(e.target.value)}
-          />
-          <div className="flex items-end pb-1">
-            <Switch
-              checked={newDomainInbound}
-              onCheckedChange={setNewDomainInbound}
-              label="Inbound"
-            />
-          </div>
-          <div className="flex items-end pb-1">
-            <Switch
-              checked={newDomainOutbound}
-              onCheckedChange={setNewDomainOutbound}
-              label="Outbound"
-            />
-          </div>
-          <div className="flex items-end">
-            <Button type="submit" variant="primary" size="touch" className="w-full">
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Add Domain</span>
-            </Button>
-          </div>
-        </form>
+        <Disclosure
+          label="Add a new domain"
+          summary={pluralize(domains.length, "configured")}
+          defaultOpen={domains.length === 0}
+        >
+          <form onSubmit={handleCreateDomain} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Input
+                label="Domain hostname"
+                required
+                placeholder="mail.example.com"
+                value={newDomainHost}
+                onChange={(e) => setNewDomainHost(e.target.value)}
+                containerClassName="sm:col-span-2"
+              />
+              <div className="flex items-end">
+                <Button type="submit" variant="primary" size="touch" className="w-full">
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Add Domain</span>
+                </Button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-5">
+              <Switch
+                checked={newDomainInbound}
+                onCheckedChange={setNewDomainInbound}
+                label="Enable inbound mail"
+              />
+              <Switch
+                checked={newDomainOutbound}
+                onCheckedChange={setNewDomainOutbound}
+                label="Enable outbound mail"
+              />
+            </div>
+          </form>
+        </Disclosure>
 
         {domains.length === 0 ? (
           <EmptyState
@@ -5925,6 +6485,123 @@ function DomainsDeliverabilityAdminTab({
             {domains.map((dom) => {
               const dns = dnsByDomainId[dom.id];
               const isVerifying = verifyingDomainId === dom.id;
+              const allDnsVerified =
+                Boolean(dns && dns.records.length > 0) &&
+                Boolean(dns?.records.every((r) => r.state === "verified"));
+              const renderDnsTable = (records: DnsRecordStatusView[]) => (
+                <div className="min-w-0 space-y-2 rounded-lg border border-border bg-background p-3">
+                  <div className="w-full min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
+                    <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border text-muted-foreground">
+                          <th className="w-14 py-1.5 pe-3 font-medium">Type</th>
+                          <th className="w-[22%] min-w-[140px] py-1.5 pe-3 font-medium">Host</th>
+                          <th className="w-24 py-1.5 pe-3 font-medium">State</th>
+                          <th className="w-[32%] min-w-[200px] py-1.5 pe-3 font-medium">
+                            Expected
+                          </th>
+                          <th className="w-[34%] min-w-[220px] py-1.5 font-medium">Observed</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {records.map((rec) => (
+                          <tr key={`${rec.type}:${rec.name}`}>
+                            <td className="w-14 py-2 pe-3 align-top font-mono font-semibold text-foreground">
+                              {rec.type}
+                            </td>
+                            <td className="w-[22%] min-w-[140px] py-2 pe-3 align-top break-words [overflow-wrap:anywhere] font-mono text-muted-foreground">
+                              {rec.name}
+                            </td>
+                            <td className="w-24 py-2 pe-3 align-top">
+                              <Badge tone={dnsStateTone(rec.state)}>{rec.state}</Badge>
+                            </td>
+                            <td className="w-[32%] min-w-[200px] py-2 pe-3 align-top font-mono text-[11px] text-foreground">
+                              <div className="flex items-start gap-1.5">
+                                <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                  {rec.expectedValue}
+                                </span>
+                                <Button
+                                  variant="ghost"
+                                  size="icon-touch"
+                                  className="shrink-0"
+                                  aria-label={`Copy expected ${rec.type} value`}
+                                  onClick={() =>
+                                    void copyToClipboard(
+                                      rec.expectedValue,
+                                      `${rec.type} record`,
+                                      onNotify,
+                                    )
+                                  }
+                                >
+                                  <Copy className="size-3.5" aria-hidden="true" />
+                                </Button>
+                              </div>
+                            </td>
+                            <td className="w-[34%] min-w-[220px] py-2 align-top font-mono text-[11px] text-muted-foreground">
+                              {rec.observedValues.length > 0 ? (
+                                <div className="space-y-1">
+                                  {rec.observedValues.map((val) => {
+                                    const display = formatDnsObservedValue(val);
+                                    return (
+                                      <div
+                                        key={`${rec.type}:${rec.name}:${val}`}
+                                        className="flex items-start gap-1.5"
+                                      >
+                                        <span
+                                          className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]"
+                                          title={val}
+                                        >
+                                          {display}
+                                        </span>
+                                        <Button
+                                          variant="ghost"
+                                          size="icon-touch"
+                                          className="shrink-0"
+                                          aria-label={`Copy observed ${rec.type} value`}
+                                          onClick={() =>
+                                            void copyToClipboard(
+                                              val,
+                                              `observed ${rec.type} record`,
+                                              onNotify,
+                                            )
+                                          }
+                                        >
+                                          <Copy className="size-3.5" aria-hidden="true" />
+                                        </Button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <span>None found</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {records.some((r) => r.state !== "verified") ? (
+                    <div className="space-y-1 rounded-md border border-state-warning/30 bg-state-warning-bg p-2.5 text-xs">
+                      <p className="font-semibold text-foreground">Remediation Hints</p>
+                      {records
+                        .filter((r) => r.state !== "verified")
+                        .map((r) => (
+                          <p
+                            key={`hint:${r.type}:${r.name}`}
+                            className="text-[11px] text-muted-foreground"
+                          >
+                            <span className="font-mono font-semibold text-foreground">
+                              [{r.type} {r.name}]
+                            </span>{" "}
+                            {dnsRemediationHint(r)}
+                          </p>
+                        ))}
+                    </div>
+                  ) : null}
+                </div>
+              );
+
               return (
                 <div
                   key={dom.id}
@@ -5982,25 +6659,58 @@ function DomainsDeliverabilityAdminTab({
                       <Button
                         variant="outline"
                         size="touch"
-                        onClick={() =>
-                          void handlePatchDomain(dom, { inboundEnabled: !dom.inboundEnabled })
-                        }
+                        onClick={() => {
+                          if (!dom.inboundEnabled) {
+                            void handlePatchDomain(dom, { inboundEnabled: true });
+                          } else {
+                            setConfirmRequest({
+                              title: `Disable inbound mail for ${dom.hostname}?`,
+                              description: `Incoming email addressed to @${dom.hostname} will stop being accepted until inbound routing is re-enabled.`,
+                              confirmLabel: "Disable Inbound Mail",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handlePatchDomain(dom, { inboundEnabled: false }),
+                            });
+                          }
+                        }}
                       >
                         <span>{dom.inboundEnabled ? "Disable Inbound" : "Enable Inbound"}</span>
                       </Button>
                       <Button
                         variant="outline"
                         size="touch"
-                        onClick={() =>
-                          void handlePatchDomain(dom, { outboundEnabled: !dom.outboundEnabled })
-                        }
+                        onClick={() => {
+                          if (!dom.outboundEnabled) {
+                            void handlePatchDomain(dom, { outboundEnabled: true });
+                          } else {
+                            setConfirmRequest({
+                              title: `Disable outbound mail for ${dom.hostname}?`,
+                              description: `Users and apps will not be able to send email from @${dom.hostname} until outbound routing is re-enabled.`,
+                              confirmLabel: "Disable Outbound Mail",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handlePatchDomain(dom, { outboundEnabled: false }),
+                            });
+                          }
+                        }}
                       >
                         <span>{dom.outboundEnabled ? "Disable Outbound" : "Enable Outbound"}</span>
                       </Button>
                       <Button
                         variant="destructive"
                         size="touch"
-                        onClick={() => void handleDeleteDomain(dom)}
+                        aria-label={`Delete domain ${dom.hostname}`}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Delete domain ${dom.hostname}?`,
+                            description:
+                              "Removing this domain stops mail routing and removes its DNS verification configuration.",
+                            consequences: [
+                              `Inbound and outbound mail for @${dom.hostname} will immediately fail.`,
+                            ],
+                            confirmLabel: "Delete Domain",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleDeleteDomain(dom),
+                          })
+                        }
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
                         <span>Delete</span>
@@ -6009,119 +6719,16 @@ function DomainsDeliverabilityAdminTab({
                   </div>
 
                   {dns && dns.records.length > 0 ? (
-                    <div className="min-w-0 space-y-2 rounded-lg border border-border bg-background p-3">
-                      <div className="w-full min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
-                        <table className="w-full min-w-[760px] border-collapse text-left text-xs">
-                          <thead>
-                            <tr className="border-b border-border text-muted-foreground">
-                              <th className="w-14 py-1.5 pe-3 font-medium">Type</th>
-                              <th className="w-[22%] min-w-[140px] py-1.5 pe-3 font-medium">
-                                Host
-                              </th>
-                              <th className="w-24 py-1.5 pe-3 font-medium">State</th>
-                              <th className="w-[32%] min-w-[200px] py-1.5 pe-3 font-medium">
-                                Expected
-                              </th>
-                              <th className="w-[34%] min-w-[220px] py-1.5 font-medium">Observed</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-border">
-                            {dns.records.map((rec) => (
-                              <tr key={`${rec.type}:${rec.name}`}>
-                                <td className="w-14 py-2 pe-3 align-top font-mono font-semibold text-foreground">
-                                  {rec.type}
-                                </td>
-                                <td className="w-[22%] min-w-[140px] py-2 pe-3 align-top break-words [overflow-wrap:anywhere] font-mono text-muted-foreground">
-                                  {rec.name}
-                                </td>
-                                <td className="w-24 py-2 pe-3 align-top">
-                                  <Badge tone={dnsStateTone(rec.state)}>{rec.state}</Badge>
-                                </td>
-                                <td className="w-[32%] min-w-[200px] py-2 pe-3 align-top font-mono text-[11px] text-foreground">
-                                  <div className="flex items-start gap-1.5">
-                                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
-                                      {rec.expectedValue}
-                                    </span>
-                                    <Button
-                                      variant="ghost"
-                                      size="icon-touch"
-                                      className="shrink-0"
-                                      aria-label={`Copy expected ${rec.type} value`}
-                                      onClick={() =>
-                                        void copyToClipboard(
-                                          rec.expectedValue,
-                                          `${rec.type} record`,
-                                          onNotify,
-                                        )
-                                      }
-                                    >
-                                      <Copy className="size-3.5" aria-hidden="true" />
-                                    </Button>
-                                  </div>
-                                </td>
-                                <td className="w-[34%] min-w-[220px] py-2 align-top font-mono text-[11px] text-muted-foreground">
-                                  {rec.observedValues.length > 0 ? (
-                                    <div className="space-y-1">
-                                      {rec.observedValues.map((val) => {
-                                        const display = formatDnsObservedValue(val);
-                                        return (
-                                          <div
-                                            key={`${rec.type}:${rec.name}:${val}`}
-                                            className="flex items-start gap-1.5"
-                                          >
-                                            <span
-                                              className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]"
-                                              title={val}
-                                            >
-                                              {display}
-                                            </span>
-                                            <Button
-                                              variant="ghost"
-                                              size="icon-touch"
-                                              className="shrink-0"
-                                              aria-label={`Copy observed ${rec.type} value`}
-                                              onClick={() =>
-                                                void copyToClipboard(
-                                                  val,
-                                                  `observed ${rec.type} record`,
-                                                  onNotify,
-                                                )
-                                              }
-                                            >
-                                              <Copy className="size-3.5" aria-hidden="true" />
-                                            </Button>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  ) : (
-                                    <span>None found</span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                      {dns.records.some((r) => r.state !== "verified") ? (
-                        <div className="space-y-1 rounded-md border border-state-warning/30 bg-state-warning-bg p-2.5 text-xs">
-                          <p className="font-semibold text-foreground">Remediation Hints</p>
-                          {dns.records
-                            .filter((r) => r.state !== "verified")
-                            .map((r) => (
-                              <p
-                                key={`hint:${r.type}:${r.name}`}
-                                className="text-[11px] text-muted-foreground"
-                              >
-                                <span className="font-mono font-semibold text-foreground">
-                                  [{r.type} {r.name}]
-                                </span>{" "}
-                                {dnsRemediationHint(r)}
-                              </p>
-                            ))}
-                        </div>
-                      ) : null}
-                    </div>
+                    allDnsVerified ? (
+                      <Disclosure
+                        label="Verified DNS records"
+                        summary={`${dns.records.length}/${dns.records.length} verified`}
+                      >
+                        {renderDnsTable(dns.records)}
+                      </Disclosure>
+                    ) : (
+                      renderDnsTable(dns.records)
+                    )
                   ) : null}
                 </div>
               );
@@ -6130,458 +6737,7 @@ function DomainsDeliverabilityAdminTab({
         )}
       </Card>
 
-      {/* Domain Routing Rules & Distribution Lists */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">Domain Routing Rules</h3>
-            <p className="text-xs text-muted-foreground">
-              Match inbound sender/recipient patterns to reject, forward, or catch-all store.
-            </p>
-          </div>
-          <form onSubmit={handleCreateDomainRule} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Select
-                label="Domain"
-                value={ruleDomainId}
-                onChange={(e) => setRuleDomainId(e.target.value)}
-              >
-                {domains.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.hostname}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                label="Field"
-                value={ruleField}
-                onChange={(e) => setRuleField(e.target.value as "sender" | "recipient")}
-              >
-                <option value="recipient">recipient</option>
-                <option value="sender">sender</option>
-              </Select>
-              <Select
-                label="Operator"
-                value={ruleOperator}
-                onChange={(e) =>
-                  setRuleOperator(
-                    e.target.value as
-                      | "exact"
-                      | "contains"
-                      | "starts_with"
-                      | "ends_with"
-                      | "wildcard"
-                      | "regex",
-                  )
-                }
-              >
-                <option value="exact">exact</option>
-                <option value="contains">contains</option>
-                <option value="starts_with">starts_with</option>
-                <option value="ends_with">ends_with</option>
-                <option value="wildcard">wildcard (*)</option>
-                <option value="regex">regex (ReDoS-safe)</option>
-              </Select>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Input
-                label="Pattern"
-                required
-                placeholder="press@example.com or *"
-                value={rulePattern}
-                onChange={(e) => setRulePattern(e.target.value)}
-              />
-              <Select
-                label="Action"
-                value={ruleAction}
-                onChange={(e) => setRuleAction(e.target.value as "reject" | "forward" | "store")}
-              >
-                <option value="forward">forward</option>
-                <option value="store">store (catch-all)</option>
-                <option value="reject">reject</option>
-              </Select>
-              {ruleAction === "store" ? (
-                <Select
-                  label="Target mailbox"
-                  value={ruleTarget}
-                  onChange={(e) => setRuleTarget(e.target.value)}
-                >
-                  <option value="">Select mailbox…</option>
-                  {mailboxes.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.primaryAddress}
-                    </option>
-                  ))}
-                </Select>
-              ) : ruleAction === "forward" ? (
-                <Input
-                  label="Forward to email"
-                  type="email"
-                  required
-                  placeholder="ops@example.com"
-                  value={ruleTarget}
-                  onChange={(e) => setRuleTarget(e.target.value)}
-                />
-              ) : (
-                <Input
-                  label="Reject reason"
-                  placeholder="Rejected by domain policy"
-                  value={ruleRejectReason}
-                  onChange={(e) => setRuleRejectReason(e.target.value)}
-                />
-              )}
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <Input
-                label="Priority (lower runs first)"
-                type="number"
-                min={0}
-                max={1000}
-                value={rulePriority}
-                onChange={(e) => setRulePriority(e.target.value)}
-              />
-              <div className="flex items-end pb-1">
-                <Switch
-                  checked={ruleKeepCopy}
-                  onCheckedChange={setRuleKeepCopy}
-                  label="Keep local copy"
-                />
-              </div>
-            </div>
-            <Button type="submit" variant="primary" size="touch" disabled={!ruleDomainId}>
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Add Routing Rule</span>
-            </Button>
-          </form>
-
-          {rules.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No domain routing rules configured.</p>
-          ) : (
-            <div className="space-y-2">
-              {rules.map((r) => {
-                const isEditing = editingRuleId === r.id;
-                return (
-                  <div
-                    key={r.id}
-                    className="space-y-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">
-                            {domainHostnameMap.get(r.domainId) ?? r.domainId}
-                          </Badge>
-                          <Badge tone="neutral">P{r.priority}</Badge>
-                          <span className="font-mono text-foreground">
-                            {r.matchField} {r.matchOperator} "{r.matchValue}"
-                          </span>
-                          <Badge tone="primary">{r.action}</Badge>
-                          {r.keepCopy ? <Badge tone="info">keep copy</Badge> : null}
-                          <Badge tone={r.enabled ? "success" : "warning"}>
-                            {r.enabled ? "enabled" : "disabled"}
-                          </Badge>
-                        </div>
-                        {r.actionTarget ? (
-                          <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                            → {r.actionTarget}
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() =>
-                            isEditing ? setEditingRuleId(null) : startEditDomainRule(r)
-                          }
-                        >
-                          <Pencil className="size-3.5" aria-hidden="true" />
-                          <span>{isEditing ? "Close" : "Edit"}</span>
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDeleteDomainRule(r.id)}
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                          <span>Delete</span>
-                        </Button>
-                      </div>
-                    </div>
-                    {isEditing ? (
-                      <div className="space-y-2 rounded-lg border border-border bg-background p-2.5">
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          <Input
-                            label="Priority"
-                            type="number"
-                            min={0}
-                            max={1000}
-                            value={editRulePriority}
-                            onChange={(e) => setEditRulePriority(e.target.value)}
-                          />
-                          {r.action === "store" ? (
-                            <Select
-                              label="Target mailbox"
-                              value={editRuleTarget}
-                              onChange={(e) => setEditRuleTarget(e.target.value)}
-                            >
-                              <option value="">Keep existing</option>
-                              {mailboxes.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.primaryAddress}
-                                </option>
-                              ))}
-                            </Select>
-                          ) : r.action === "forward" ? (
-                            <Input
-                              label="Forward to email"
-                              type="email"
-                              value={editRuleTarget}
-                              onChange={(e) => setEditRuleTarget(e.target.value)}
-                            />
-                          ) : (
-                            <Input
-                              label="Reject reason"
-                              value={editRuleRejectReason}
-                              onChange={(e) => setEditRuleRejectReason(e.target.value)}
-                            />
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-4">
-                          <Switch
-                            checked={editRuleKeepCopy}
-                            onCheckedChange={setEditRuleKeepCopy}
-                            label="Keep copy"
-                          />
-                          <Switch
-                            checked={editRuleEnabled}
-                            onCheckedChange={setEditRuleEnabled}
-                            label="Rule enabled"
-                          />
-                        </div>
-                        <div className="flex flex-wrap justify-end gap-2">
-                          <Button
-                            variant="outline"
-                            size="touch"
-                            onClick={() => setEditingRuleId(null)}
-                          >
-                            Cancel
-                          </Button>
-                          <Button
-                            variant="primary"
-                            size="touch"
-                            onClick={() => void handleSaveDomainRuleEdit(r)}
-                          >
-                            <Check className="size-3.5" aria-hidden="true" />
-                            <span>Save Rule</span>
-                          </Button>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">Distribution Lists</h3>
-            <p className="text-xs text-muted-foreground">
-              Group addresses that fan out inbound mail to multiple recipients with visibility &amp;
-              sender controls.
-            </p>
-          </div>
-          <form onSubmit={handleCreateDistList} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Input
-                label="Local part"
-                required
-                placeholder="engineering"
-                value={dlLocalPart}
-                onChange={(e) => setDlLocalPart(e.target.value)}
-              />
-              <Select
-                label="Domain"
-                value={dlDomainId}
-                onChange={(e) => setDlDomainId(e.target.value)}
-              >
-                {domains.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    @{d.hostname}
-                  </option>
-                ))}
-              </Select>
-              <Input
-                label="Display name"
-                required
-                placeholder="Engineering Team"
-                value={dlDisplayName}
-                onChange={(e) => setDlDisplayName(e.target.value)}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Select
-                label="Visibility"
-                value={dlVisibility}
-                onChange={(e) =>
-                  setDlVisibility(e.target.value as "owner" | "members" | "organization")
-                }
-              >
-                <option value="members">members</option>
-                <option value="organization">organization</option>
-                <option value="owner">owner</option>
-              </Select>
-              <Select
-                label="Send policy"
-                value={dlSendPolicy}
-                onChange={(e) =>
-                  setDlSendPolicy(e.target.value as "senders" | "organization" | "public")
-                }
-              >
-                <option value="organization">organization</option>
-                <option value="senders">senders</option>
-                <option value="public">public</option>
-              </Select>
-              <Input
-                label="Members (comma-separated)"
-                placeholder="a@example.com, b@example.com"
-                value={dlMembersInput}
-                onChange={(e) => setDlMembersInput(e.target.value)}
-              />
-            </div>
-            <Button type="submit" variant="primary" size="touch" disabled={!dlDomainId}>
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Create Distribution List</span>
-            </Button>
-          </form>
-
-          {distLists.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No distribution lists created yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {distLists.map((list) => {
-                const isEditing = editingDistListId === list.id;
-                return (
-                  <div
-                    key={list.id}
-                    className="space-y-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono font-semibold text-foreground">
-                            {list.address}
-                          </span>
-                          <Badge tone="neutral">{list.memberCount} members</Badge>
-                          <Badge tone="info">{list.sendPolicy}</Badge>
-                          {list.disabled ? <Badge tone="warning">disabled</Badge> : null}
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          {list.displayName}
-                          {list.members.length > 0
-                            ? ` · ${list.members.map((m) => m.memberValue).join(", ")}`
-                            : ""}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() =>
-                            isEditing ? setEditingDistListId(null) : startEditDistList(list)
-                          }
-                        >
-                          <Pencil className="size-3.5" aria-hidden="true" />
-                          <span>{isEditing ? "Close" : "Edit"}</span>
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDeleteDistList(list)}
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                          <span>Delete</span>
-                        </Button>
-                      </div>
-                    </div>
-                    {isEditing ? (
-                      <div className="space-y-2 rounded-lg border border-border bg-background p-2.5">
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                          <Input
-                            label="Display name"
-                            value={editDlDisplayName}
-                            onChange={(e) => setEditDlDisplayName(e.target.value)}
-                          />
-                          <Select
-                            label="Visibility"
-                            value={editDlVisibility}
-                            onChange={(e) =>
-                              setEditDlVisibility(
-                                e.target.value as "owner" | "members" | "organization",
-                              )
-                            }
-                          >
-                            <option value="members">members</option>
-                            <option value="organization">organization</option>
-                            <option value="owner">owner</option>
-                          </Select>
-                          <Select
-                            label="Send policy"
-                            value={editDlSendPolicy}
-                            onChange={(e) =>
-                              setEditDlSendPolicy(
-                                e.target.value as "senders" | "organization" | "public",
-                              )
-                            }
-                          >
-                            <option value="organization">organization</option>
-                            <option value="senders">senders</option>
-                            <option value="public">public</option>
-                          </Select>
-                        </div>
-                        <Input
-                          label="Member addresses (comma-separated)"
-                          placeholder="a@example.com, b@example.com"
-                          value={editDlMembersInput}
-                          onChange={(e) => setEditDlMembersInput(e.target.value)}
-                        />
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <Switch
-                            checked={editDlDisabled}
-                            onCheckedChange={setEditDlDisabled}
-                            label="Disabled"
-                          />
-                          <div className="flex items-center gap-2">
-                            <Button
-                              variant="outline"
-                              size="touch"
-                              onClick={() => setEditingDistListId(null)}
-                            >
-                              Cancel
-                            </Button>
-                            <Button
-                              variant="primary"
-                              size="touch"
-                              onClick={() => void handleSaveDistListEdit(list)}
-                            >
-                              <Check className="size-3.5" aria-hidden="true" />
-                              <span>Save List</span>
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* Outbound Transports */}
+      {/* Outbound Transports (Core Layer 1 Deliverability) */}
       <Card className="space-y-4 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -6590,99 +6746,11 @@ function DomainsDeliverabilityAdminTab({
               Outbound Mail Transports
             </h3>
             <p className="text-xs text-muted-foreground">
-              Configure Cloudflare Edge Mail, AWS SES v2 (SigV4), or Resend relays. Credentials are
-              sealed with AES-256-GCM at rest.
+              Configure Cloudflare Edge Mail, Amazon SES, or Resend relays. Credentials are
+              encrypted at rest.
             </p>
           </div>
-          <Badge tone="neutral">Idempotency-Key enforced</Badge>
-        </div>
-
-        <form onSubmit={handleCreateTransport} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
-            <Input
-              label="Transport name"
-              required
-              placeholder="Primary AWS SES"
-              value={trName}
-              onChange={(e) => setTrName(e.target.value)}
-            />
-            <Select
-              label="Provider kind"
-              value={trKind}
-              onChange={(e) => setTrKind(e.target.value as "edge_email" | "aws_ses" | "resend")}
-            >
-              <option value="edge_email">Cloudflare Edge Mail</option>
-              <option value="aws_ses">Amazon SES v2 (SigV4)</option>
-              <option value="resend">Resend REST API</option>
-            </Select>
-            {trKind === "aws_ses" ? (
-              <Input
-                label="AWS Region"
-                placeholder="us-east-1"
-                value={trRegion}
-                onChange={(e) => setTrRegion(e.target.value)}
-              />
-            ) : null}
-            {trKind !== "resend" ? (
-              <Input
-                label={trKind === "aws_ses" ? "Access Key ID" : "CF Account ID (optional)"}
-                placeholder={trKind === "aws_ses" ? "AKIA..." : "Uses SEND_EMAIL binding"}
-                value={trKeyId}
-                onChange={(e) => setTrKeyId(e.target.value)}
-              />
-            ) : null}
-            <Input
-              label={
-                trKind === "aws_ses"
-                  ? "Secret Access Key"
-                  : trKind === "resend"
-                    ? "Resend API Key"
-                    : "CF API Token (optional)"
-              }
-              type="password"
-              placeholder="Sealed in D1 envelope"
-              value={trSecretKey}
-              onChange={(e) => setTrSecretKey(e.target.value)}
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-4">
-            <Switch
-              checked={trIsDefault}
-              onCheckedChange={setTrIsDefault}
-              label="Set as default transport"
-            />
-            {trKind === "resend" ? (
-              <Switch
-                checked={trResidencyAccepted}
-                onCheckedChange={setTrResidencyAccepted}
-                label="Acknowledge Resend third-party data residency disclosure"
-              />
-            ) : null}
-            <Button type="submit" variant="primary" size="touch">
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Add Transport</span>
-            </Button>
-          </div>
-        </form>
-
-        <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/20 p-3 sm:grid-cols-3">
-          <Input
-            label="Test Send recipient (optional)"
-            type="email"
-            placeholder="Defaults to your admin email"
-            value={testRecipient}
-            onChange={(e) => setTestRecipient(e.target.value)}
-          />
-          <div className="flex items-end pb-1">
-            <Switch
-              checked={testDryRun}
-              onCheckedChange={setTestDryRun}
-              label="Dry-run only (validate config)"
-            />
-          </div>
-          <div className="flex items-end text-xs text-muted-foreground">
-            Click Test Send on any transport card below to validate credentials or send a probe.
-          </div>
+          <Badge tone="neutral">Duplicate-send protection active</Badge>
         </div>
 
         {transports.length === 0 ? (
@@ -6696,8 +6764,8 @@ function DomainsDeliverabilityAdminTab({
                     Binding)
                   </div>
                   <div className="text-muted-foreground">
-                    Active default outbound sender on this Worker. Add a custom transport above only
-                    if you want to override or weight traffic across Resend or AWS SES.
+                    Active default outbound sender on this Worker. Add a custom transport below only
+                    if you want to override or weight traffic across Resend or Amazon SES.
                   </div>
                 </div>
               </div>
@@ -6727,9 +6795,9 @@ function DomainsDeliverabilityAdminTab({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-foreground">{tr.name}</span>
                       <div className="flex flex-wrap gap-1">
-                        {tr.isDefault ? <Badge tone="primary">default</Badge> : null}
+                        {tr.isDefault ? <Badge tone="primary">Default</Badge> : null}
                         <Badge tone={tr.enabled ? "success" : "warning"}>
-                          {tr.enabled ? "enabled" : "disabled"}
+                          {tr.enabled ? "Enabled" : "Disabled"}
                         </Badge>
                         {trPriority !== undefined ? (
                           <Badge tone="neutral">P{trPriority}</Badge>
@@ -6740,7 +6808,7 @@ function DomainsDeliverabilityAdminTab({
                     <p className="font-mono text-[11px] text-muted-foreground">
                       {tr.kind}
                       {typeof tr.config.region === "string" ? ` · ${tr.config.region}` : ""} ·{" "}
-                      {tr.hasCredentials ? "credentials sealed" : "binding/env mode"}
+                      {tr.hasCredentials ? "credentials encrypted" : "native Worker binding"}
                     </p>
                     {testRes ? (
                       <div className="rounded bg-background p-2 text-[11px]">
@@ -6803,7 +6871,7 @@ function DomainsDeliverabilityAdminTab({
                             onClick={() => void handleSaveTransportEdit(tr)}
                           >
                             <Check className="size-3.5" aria-hidden="true" />
-                            <span>Save</span>
+                            <span>Save Transport</span>
                           </Button>
                         </div>
                       </div>
@@ -6831,7 +6899,17 @@ function DomainsDeliverabilityAdminTab({
                     <Button
                       variant="destructive"
                       size="touch"
-                      onClick={() => void handleDeleteTransport(tr)}
+                      aria-label={`Delete transport ${tr.name}`}
+                      onClick={() =>
+                        setConfirmRequest({
+                          title: `Delete outbound transport "${tr.name}"?`,
+                          description:
+                            "Outbound mail routed through this transport will fall back to remaining transports or fail if none are active.",
+                          confirmLabel: "Delete Transport",
+                          confirmVariant: "destructive",
+                          onConfirm: () => handleDeleteTransport(tr),
+                        })
+                      }
                     >
                       <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>Delete</span>
@@ -6842,694 +6920,1061 @@ function DomainsDeliverabilityAdminTab({
             })}
           </div>
         )}
+
+        <Disclosure
+          label="Add custom outbound transport"
+          summary={
+            transports.length > 0
+              ? pluralize(transports.length, "custom transport")
+              : hasNativeSendEmailBinding
+                ? "Using native Cloudflare Email"
+                : "Configure sender"
+          }
+          defaultOpen={transports.length === 0 && !hasNativeSendEmailBinding}
+        >
+          <form onSubmit={handleCreateTransport} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+              <Input
+                label="Transport name"
+                required
+                placeholder="Primary Amazon SES"
+                value={trName}
+                onChange={(e) => setTrName(e.target.value)}
+              />
+              <Select
+                label="Provider"
+                value={trKind}
+                onChange={(e) => setTrKind(e.target.value as "edge_email" | "aws_ses" | "resend")}
+              >
+                <option value="edge_email">Cloudflare Edge Mail</option>
+                <option value="aws_ses">Amazon SES v2</option>
+                <option value="resend">Resend API</option>
+              </Select>
+              {trKind === "aws_ses" ? (
+                <Input
+                  label="AWS Region"
+                  placeholder="us-east-1"
+                  value={trRegion}
+                  onChange={(e) => setTrRegion(e.target.value)}
+                />
+              ) : null}
+              {trKind !== "resend" ? (
+                <Input
+                  label={trKind === "aws_ses" ? "Access Key ID" : "CF Account ID (optional)"}
+                  placeholder={trKind === "aws_ses" ? "AKIA..." : "Uses SEND_EMAIL binding"}
+                  value={trKeyId}
+                  onChange={(e) => setTrKeyId(e.target.value)}
+                />
+              ) : null}
+              <Input
+                label={
+                  trKind === "aws_ses"
+                    ? "Secret Access Key"
+                    : trKind === "resend"
+                      ? "Resend API Key"
+                      : "CF API Token (optional)"
+                }
+                type="password"
+                placeholder="Encrypted at rest"
+                value={trSecretKey}
+                onChange={(e) => setTrSecretKey(e.target.value)}
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <Switch
+                checked={trIsDefault}
+                onCheckedChange={setTrIsDefault}
+                label="Set as default transport"
+              />
+              {trKind === "resend" ? (
+                <Switch
+                  checked={trResidencyAccepted}
+                  onCheckedChange={setTrResidencyAccepted}
+                  label="Acknowledge Resend third-party data residency disclosure"
+                />
+              ) : null}
+              <Button type="submit" variant="primary" size="touch">
+                <Plus className="size-4" aria-hidden="true" />
+                <span>Add Transport</span>
+              </Button>
+            </div>
+          </form>
+        </Disclosure>
+
+        {transports.length > 0 ? (
+          <Disclosure
+            label="Test send options"
+            summary={testDryRun ? "Dry-run validation" : "Live probe"}
+          >
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Input
+                label="Test Send recipient (optional)"
+                type="email"
+                placeholder="Defaults to your admin email"
+                value={testRecipient}
+                onChange={(e) => setTestRecipient(e.target.value)}
+              />
+              <div className="flex items-end pb-1">
+                <Switch
+                  checked={testDryRun}
+                  onCheckedChange={setTestDryRun}
+                  label="Dry-run only (validate config)"
+                />
+              </div>
+              <div className="flex items-end text-xs text-muted-foreground">
+                Click Test Send on any transport card above to validate credentials or send a probe.
+              </div>
+            </div>
+          </Disclosure>
+        ) : null}
       </Card>
 
-      {/* Transactional Accounts & Suppressions */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">Transactional Accounts</h3>
+      {/* Secondary Routing, Lists, Transactional & Suppression Controls (Layer 2 Disclosures) */}
+      <div className="space-y-3">
+        <Disclosure
+          label="Domain routing rules"
+          summary={pluralize(rules.length, "rule")}
+          defaultOpen={rules.length > 0}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Match inbound sender or recipient patterns to forward, catch-all store, or reject
+              messages.
+            </p>
+            <form onSubmit={handleCreateDomainRule} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Select
+                  label="Domain"
+                  value={ruleDomainId}
+                  onChange={(e) => setRuleDomainId(e.target.value)}
+                >
+                  {domains.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.hostname}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  label="Field"
+                  value={ruleField}
+                  onChange={(e) => setRuleField(e.target.value as "sender" | "recipient")}
+                >
+                  <option value="recipient">Recipient</option>
+                  <option value="sender">Sender</option>
+                </Select>
+                <Select
+                  label="Operator"
+                  value={ruleOperator}
+                  onChange={(e) =>
+                    setRuleOperator(
+                      e.target.value as
+                        | "exact"
+                        | "contains"
+                        | "starts_with"
+                        | "ends_with"
+                        | "wildcard"
+                        | "regex",
+                    )
+                  }
+                >
+                  <option value="exact">{DOMAIN_OPERATOR_LABELS.exact}</option>
+                  <option value="contains">{DOMAIN_OPERATOR_LABELS.contains}</option>
+                  <option value="starts_with">{DOMAIN_OPERATOR_LABELS.starts_with}</option>
+                  <option value="ends_with">{DOMAIN_OPERATOR_LABELS.ends_with}</option>
+                  <option value="wildcard">{DOMAIN_OPERATOR_LABELS.wildcard}</option>
+                  <option value="regex">{DOMAIN_OPERATOR_LABELS.regex}</option>
+                </Select>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  label="Pattern"
+                  required
+                  placeholder="press@example.com or *"
+                  value={rulePattern}
+                  onChange={(e) => setRulePattern(e.target.value)}
+                />
+                <Select
+                  label="Action"
+                  value={ruleAction}
+                  onChange={(e) => setRuleAction(e.target.value as "reject" | "forward" | "store")}
+                >
+                  <option value="forward">Forward</option>
+                  <option value="store">Store (catch-all)</option>
+                  <option value="reject">Reject</option>
+                </Select>
+                {ruleAction === "store" ? (
+                  <Select
+                    label="Target mailbox"
+                    value={ruleTarget}
+                    onChange={(e) => setRuleTarget(e.target.value)}
+                  >
+                    <option value="">Select mailbox…</option>
+                    {mailboxes.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.primaryAddress}
+                      </option>
+                    ))}
+                  </Select>
+                ) : ruleAction === "forward" ? (
+                  <Input
+                    label="Forward to email"
+                    type="email"
+                    required
+                    placeholder="ops@example.com"
+                    value={ruleTarget}
+                    onChange={(e) => setRuleTarget(e.target.value)}
+                  />
+                ) : (
+                  <Input
+                    label="Reject reason"
+                    placeholder="Rejected by domain policy"
+                    value={ruleRejectReason}
+                    onChange={(e) => setRuleRejectReason(e.target.value)}
+                  />
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Input
+                  label="Priority (lower runs first)"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={rulePriority}
+                  onChange={(e) => setRulePriority(e.target.value)}
+                />
+                <div className="flex items-end pb-1">
+                  <Switch
+                    checked={ruleKeepCopy}
+                    onCheckedChange={setRuleKeepCopy}
+                    label="Keep local copy"
+                  />
+                </div>
+              </div>
+              <Button type="submit" variant="primary" size="touch" disabled={!ruleDomainId}>
+                <Plus className="size-4" aria-hidden="true" />
+                <span>Add Routing Rule</span>
+              </Button>
+            </form>
+
+            {rules.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No domain routing rules configured.</p>
+            ) : (
+              <div className="space-y-2">
+                {rules.map((r) => {
+                  const isEditing = editingRuleId === r.id;
+                  return (
+                    <div
+                      key={r.id}
+                      className="space-y-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone="neutral">
+                              {domainHostnameMap.get(r.domainId) ?? r.domainId}
+                            </Badge>
+                            <Badge tone="neutral">P{r.priority}</Badge>
+                            <span className="font-mono text-foreground">
+                              {r.matchField}{" "}
+                              {DOMAIN_OPERATOR_LABELS[r.matchOperator] ?? r.matchOperator} "
+                              {r.matchValue}"
+                            </span>
+                            <Badge tone="primary">{r.action}</Badge>
+                            {r.keepCopy ? <Badge tone="info">Keep copy</Badge> : null}
+                            <Badge tone={r.enabled ? "success" : "warning"}>
+                              {r.enabled ? "Enabled" : "Disabled"}
+                            </Badge>
+                          </div>
+                          {r.actionTarget ? (
+                            <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                              → {r.actionTarget}
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() =>
+                              isEditing ? setEditingRuleId(null) : startEditDomainRule(r)
+                            }
+                          >
+                            <Pencil className="size-3.5" aria-hidden="true" />
+                            <span>{isEditing ? "Close" : "Edit"}</span>
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="touch"
+                            aria-label={`Delete routing rule for ${r.matchValue}`}
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: "Delete domain routing rule?",
+                                description: `Messages matching ${r.matchField} "${r.matchValue}" will no longer trigger this ${r.action} rule.`,
+                                confirmLabel: "Delete Routing Rule",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleDeleteDomainRule(r.id),
+                              })
+                            }
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                            <span>Delete</span>
+                          </Button>
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-2.5">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <Input
+                              label="Priority"
+                              type="number"
+                              min={0}
+                              max={1000}
+                              value={editRulePriority}
+                              onChange={(e) => setEditRulePriority(e.target.value)}
+                            />
+                            {r.action === "store" ? (
+                              <Select
+                                label="Target mailbox"
+                                value={editRuleTarget}
+                                onChange={(e) => setEditRuleTarget(e.target.value)}
+                              >
+                                <option value="">Keep existing</option>
+                                {mailboxes.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.primaryAddress}
+                                  </option>
+                                ))}
+                              </Select>
+                            ) : r.action === "forward" ? (
+                              <Input
+                                label="Forward to email"
+                                type="email"
+                                value={editRuleTarget}
+                                onChange={(e) => setEditRuleTarget(e.target.value)}
+                              />
+                            ) : (
+                              <Input
+                                label="Reject reason"
+                                value={editRuleRejectReason}
+                                onChange={(e) => setEditRuleRejectReason(e.target.value)}
+                              />
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-4">
+                            <Switch
+                              checked={editRuleKeepCopy}
+                              onCheckedChange={setEditRuleKeepCopy}
+                              label="Keep copy"
+                            />
+                            <Switch
+                              checked={editRuleEnabled}
+                              onCheckedChange={setEditRuleEnabled}
+                              label="Rule enabled"
+                            />
+                          </div>
+                          <div className="flex flex-wrap justify-end gap-2">
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              onClick={() => setEditingRuleId(null)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              variant="primary"
+                              size="touch"
+                              onClick={() => void handleSaveDomainRuleEdit(r)}
+                            >
+                              <Check className="size-3.5" aria-hidden="true" />
+                              <span>Save Rule</span>
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Disclosure>
+
+        <Disclosure
+          label="Distribution lists"
+          summary={pluralize(distLists.length, "list")}
+          defaultOpen={distLists.length > 0}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Group addresses that fan out inbound mail to multiple recipients with visibility and
+              sender controls.
+            </p>
+            <form onSubmit={handleCreateDistList} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  label="Email username"
+                  required
+                  placeholder="engineering"
+                  hint="Text before @ (e.g. engineering)."
+                  value={dlLocalPart}
+                  onChange={(e) => setDlLocalPart(e.target.value)}
+                />
+                <Select
+                  label="Domain"
+                  value={dlDomainId}
+                  onChange={(e) => setDlDomainId(e.target.value)}
+                >
+                  {domains.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      @{d.hostname}
+                    </option>
+                  ))}
+                </Select>
+                <Input
+                  label="Display name"
+                  required
+                  placeholder="Engineering Team"
+                  value={dlDisplayName}
+                  onChange={(e) => setDlDisplayName(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Select
+                  label="Visibility"
+                  value={dlVisibility}
+                  onChange={(e) =>
+                    setDlVisibility(e.target.value as "owner" | "members" | "organization")
+                  }
+                >
+                  <option value="members">List members</option>
+                  <option value="organization">Workspace organization</option>
+                  <option value="owner">Owner only</option>
+                </Select>
+                <Select
+                  label="Send policy"
+                  value={dlSendPolicy}
+                  onChange={(e) =>
+                    setDlSendPolicy(e.target.value as "senders" | "organization" | "public")
+                  }
+                >
+                  <option value="organization">Workspace members</option>
+                  <option value="senders">Approved senders only</option>
+                  <option value="public">Anyone (public)</option>
+                </Select>
+                <Input
+                  label="Members (comma-separated)"
+                  placeholder="a@example.com, b@example.com"
+                  value={dlMembersInput}
+                  onChange={(e) => setDlMembersInput(e.target.value)}
+                />
+              </div>
+              <Button type="submit" variant="primary" size="touch" disabled={!dlDomainId}>
+                <Plus className="size-4" aria-hidden="true" />
+                <span>Create Distribution List</span>
+              </Button>
+            </form>
+
+            {distLists.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No distribution lists created yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {distLists.map((list) => {
+                  const isEditing = editingDistListId === list.id;
+                  return (
+                    <div
+                      key={list.id}
+                      className="space-y-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-foreground">
+                              {list.address}
+                            </span>
+                            <Badge tone="neutral">{pluralize(list.memberCount, "member")}</Badge>
+                            <Badge tone="info">{list.sendPolicy}</Badge>
+                            {list.disabled ? <Badge tone="warning">Disabled</Badge> : null}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            {list.displayName}
+                            {list.members.length > 0
+                              ? ` · ${list.members.map((m) => m.memberValue).join(", ")}`
+                              : ""}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() =>
+                              isEditing ? setEditingDistListId(null) : startEditDistList(list)
+                            }
+                          >
+                            <Pencil className="size-3.5" aria-hidden="true" />
+                            <span>{isEditing ? "Close" : "Edit"}</span>
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="touch"
+                            aria-label={`Delete distribution list ${list.address}`}
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: `Delete distribution list ${list.address}?`,
+                                description: `Email sent to ${list.address} will no longer be delivered to its ${pluralize(list.memberCount, "member")}.`,
+                                confirmLabel: "Delete Distribution List",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleDeleteDistList(list),
+                              })
+                            }
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                            <span>Delete</span>
+                          </Button>
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-2.5">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            <Input
+                              label="Display name"
+                              value={editDlDisplayName}
+                              onChange={(e) => setEditDlDisplayName(e.target.value)}
+                            />
+                            <Select
+                              label="Visibility"
+                              value={editDlVisibility}
+                              onChange={(e) =>
+                                setEditDlVisibility(
+                                  e.target.value as "owner" | "members" | "organization",
+                                )
+                              }
+                            >
+                              <option value="members">List members</option>
+                              <option value="organization">Workspace organization</option>
+                              <option value="owner">Owner only</option>
+                            </Select>
+                            <Select
+                              label="Send policy"
+                              value={editDlSendPolicy}
+                              onChange={(e) =>
+                                setEditDlSendPolicy(
+                                  e.target.value as "senders" | "organization" | "public",
+                                )
+                              }
+                            >
+                              <option value="organization">Workspace members</option>
+                              <option value="senders">Approved senders only</option>
+                              <option value="public">Anyone (public)</option>
+                            </Select>
+                          </div>
+                          <Input
+                            label="Member addresses (comma-separated)"
+                            placeholder="a@example.com, b@example.com"
+                            value={editDlMembersInput}
+                            onChange={(e) => setEditDlMembersInput(e.target.value)}
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <Switch
+                              checked={editDlDisabled}
+                              onCheckedChange={setEditDlDisabled}
+                              label="Disabled"
+                            />
+                            <div className="flex items-center gap-2">
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                onClick={() => setEditingDistListId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="primary"
+                                size="touch"
+                                onClick={() => void handleSaveDistListEdit(list)}
+                              >
+                                <Check className="size-3.5" aria-hidden="true" />
+                                <span>Save List</span>
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Disclosure>
+
+        <Disclosure
+          label="Transactional mail accounts"
+          summary={pluralize(txAccounts.length, "account")}
+          defaultOpen={txAccounts.length > 0}
+        >
+          <div className="space-y-4">
             <p className="text-xs text-muted-foreground">
               Send-only application accounts with approved From addresses and per-minute/daily
               quotas.
             </p>
+            <form onSubmit={handleCreateTxAccount} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Input
+                  label="Account name"
+                  required
+                  placeholder="Billing Notifications"
+                  value={txName}
+                  onChange={(e) => setTxName(e.target.value)}
+                />
+                <Input
+                  label="Approved From (comma-separated)"
+                  placeholder="no-reply@example.com"
+                  value={txFromInput}
+                  onChange={(e) => setTxFromInput(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  label="Rate / min"
+                  type="number"
+                  min={1}
+                  value={txPerMin}
+                  onChange={(e) => setTxPerMin(e.target.value)}
+                />
+                <Input
+                  label="Daily quota"
+                  type="number"
+                  min={1}
+                  value={txDaily}
+                  onChange={(e) => setTxDaily(e.target.value)}
+                />
+                <div className="flex items-end">
+                  <Button type="submit" variant="primary" size="touch" className="w-full">
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Create Account</span>
+                  </Button>
+                </div>
+              </div>
+            </form>
+            {txAccounts.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No transactional accounts configured.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {txAccounts.map((acc) => {
+                  const isExpanded = expandedTxAccountId === acc.id;
+                  return (
+                    <div
+                      key={acc.id}
+                      className="space-y-3 rounded-lg border border-border bg-background px-3 py-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-foreground">{acc.name}</span>
+                            <Badge tone={acc.disabled ? "warning" : "success"}>
+                              {acc.disabled ? "Suspended" : "Active"}
+                            </Badge>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            From: {acc.approvedFrom.join(", ") || "any"} · {acc.sentToday}/
+                            {acc.dailyQuota} today ({acc.rateLimitPerMinute}/min)
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            variant={isExpanded ? "primary" : "outline"}
+                            size="touch"
+                            onClick={() => void handleToggleTxAccountDetails(acc.id)}
+                          >
+                            <KeyRound className="size-3.5" aria-hidden="true" />
+                            <span>
+                              {isExpanded ? "Hide Credentials & Logs" : "Credentials & Logs"}
+                            </span>
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="touch"
+                            aria-label={`Delete transactional account ${acc.name}`}
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: `Delete transactional account "${acc.name}"?`,
+                                description:
+                                  "All API keys and SMTP credentials for this account will immediately stop working.",
+                                confirmLabel: "Delete Transactional Account",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleDeleteTxAccount(acc),
+                              })
+                            }
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                            <span>Delete</span>
+                          </Button>
+                        </div>
+                      </div>
+
+                      {isExpanded ? (
+                        <div className="space-y-4 rounded-lg border border-border bg-muted/20 p-3">
+                          {/* Mint Credential Form */}
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="font-semibold text-foreground">
+                                API Keys &amp; SMTP Credentials ({txCreds.length})
+                              </p>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={txDetailsLoading}
+                                onClick={() => void loadTxAccountDetails(acc.id)}
+                              >
+                                <RefreshCw className="size-3.5" aria-hidden="true" />
+                                <span>Refresh</span>
+                              </Button>
+                            </div>
+                            <form
+                              onSubmit={(e) => void handleMintTxCredential(e, acc.id)}
+                              className="space-y-2"
+                            >
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                <Input
+                                  label="Credential label"
+                                  required
+                                  placeholder="Production Billing API"
+                                  value={txCredLabel}
+                                  onChange={(e) => setTxCredLabel(e.target.value)}
+                                />
+                                <Select
+                                  label="Credential type"
+                                  value={txCredKind}
+                                  onChange={(e) => setTxCredKind(e.target.value as "http" | "smtp")}
+                                >
+                                  <option value="http">HTTP API Key (txk_)</option>
+                                  <option value="smtp">SMTP Credential (txs_)</option>
+                                </Select>
+                                <Input
+                                  label="TTL (days)"
+                                  type="number"
+                                  min={1}
+                                  max={365}
+                                  value={txCredDays}
+                                  onChange={(e) => setTxCredDays(e.target.value)}
+                                />
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <Switch
+                                  checked={txCredAllowLogs}
+                                  onCheckedChange={setTxCredAllowLogs}
+                                  label="Allow send logs read scope"
+                                />
+                                <Button type="submit" variant="primary" size="touch">
+                                  <Plus className="size-3.5" aria-hidden="true" />
+                                  <span>Mint Credential</span>
+                                </Button>
+                              </div>
+                            </form>
+
+                            {mintedTxSecret ? (
+                              <OneTimeSecretBanner
+                                title={`${mintedTxSecret.kind} Secret (${mintedTxSecret.label})`}
+                                value={mintedTxSecret.secret}
+                                onDismiss={() => setMintedTxSecret(null)}
+                                onNotify={onNotify}
+                              />
+                            ) : null}
+
+                            {txCreds.length === 0 ? (
+                              <p className="text-muted-foreground">
+                                {txDetailsLoading
+                                  ? "Loading credentials…"
+                                  : "No credentials minted for this account yet."}
+                              </p>
+                            ) : (
+                              <div className="space-y-1.5">
+                                {txCreds.map((cred) => (
+                                  <div
+                                    key={cred.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold text-foreground">
+                                          {cred.label}
+                                        </span>
+                                        <Badge tone="primary">{cred.kind.toUpperCase()}</Badge>
+                                        <code className="font-mono text-[11px] text-muted-foreground">
+                                          {cred.prefix}…
+                                        </code>
+                                        <Badge tone={cred.revokedAt ? "destructive" : "success"}>
+                                          {cred.revokedAt ? "Revoked" : "Active"}
+                                        </Badge>
+                                        {cred.allowSendLogs ? (
+                                          <Badge tone="info">logs:read</Badge>
+                                        ) : null}
+                                      </div>
+                                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                                        Expires {shortTimestamp(cred.expiresAt)} · Last used{" "}
+                                        {shortTimestamp(cred.lastUsedAt)}
+                                      </p>
+                                    </div>
+                                    {!cred.revokedAt ? (
+                                      <Button
+                                        variant="destructive"
+                                        size="touch"
+                                        aria-label={`Revoke credential ${cred.label}`}
+                                        onClick={() =>
+                                          setConfirmRequest({
+                                            title: `Revoke credential "${cred.label}"?`,
+                                            description:
+                                              "Services sending mail with this credential will fail immediately.",
+                                            confirmLabel: "Revoke Credential",
+                                            confirmVariant: "destructive",
+                                            onConfirm: () => handleRevokeTxCredential(acc.id, cred),
+                                          })
+                                        }
+                                      >
+                                        <Trash2 className="size-3.5" aria-hidden="true" />
+                                        <span>Revoke</span>
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Recent Send Logs */}
+                          <div className="space-y-2 border-t border-border pt-3">
+                            <p className="font-semibold text-foreground">
+                              Recent Transactional Send Logs ({txLogs.length})
+                            </p>
+                            {txLogs.length === 0 ? (
+                              <p className="text-muted-foreground">
+                                {txDetailsLoading
+                                  ? "Loading send logs…"
+                                  : "No transactional sends recorded yet."}
+                              </p>
+                            ) : (
+                              <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
+                                <table className="w-full min-w-[520px] border-collapse text-left text-[11px]">
+                                  <thead>
+                                    <tr className="border-b border-border text-muted-foreground">
+                                      <th className="py-1.5 pe-2 font-medium">From</th>
+                                      <th className="py-1.5 pe-2 font-medium">To</th>
+                                      <th className="py-1.5 pe-2 font-medium">
+                                        Subject / Transport
+                                      </th>
+                                      <th className="py-1.5 pe-2 font-medium">Status</th>
+                                      <th className="py-1.5 font-medium">Timestamp</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-border">
+                                    {txLogs.map((log) => (
+                                      <tr key={log.id}>
+                                        <td className="py-1.5 pe-2 font-mono text-foreground">
+                                          {log.fromAddress}
+                                        </td>
+                                        <td className="py-1.5 pe-2 font-mono text-muted-foreground">
+                                          {log.to ?? pluralize(log.toCount, "recipient")}
+                                        </td>
+                                        <td className="py-1.5 pe-2 text-muted-foreground">
+                                          <span>{log.subject ?? log.transportKind}</span>
+                                          {log.errorMessage ? (
+                                            <p className="font-mono text-[10px] text-destructive">
+                                              {log.errorMessage}
+                                            </p>
+                                          ) : null}
+                                        </td>
+                                        <td className="py-1.5 pe-2">
+                                          <Badge
+                                            tone={
+                                              log.status === "sent" || log.status === "queued"
+                                                ? "success"
+                                                : log.status === "failed" ||
+                                                    log.status === "suppressed"
+                                                  ? "destructive"
+                                                  : "warning"
+                                            }
+                                          >
+                                            {log.status}
+                                          </Badge>
+                                        </td>
+                                        <td className="py-1.5 font-mono text-muted-foreground">
+                                          {shortTimestamp(log.createdAt)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          <form onSubmit={handleCreateTxAccount} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        </Disclosure>
+
+        <Disclosure
+          label="Bounce & complaint suppressions"
+          summary={pluralize(suppressions.length, "suppressed address", "suppressed addresses")}
+          defaultOpen={suppressions.length > 0}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Blocked recipient addresses. Releasing an address requires an auditable justification.
+            </p>
+            <form onSubmit={handleAddSuppression} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Input
-                label="Account name"
+                label="Recipient email"
+                type="email"
                 required
-                placeholder="Billing Notifications"
-                value={txName}
-                onChange={(e) => setTxName(e.target.value)}
+                placeholder="bounced@example.com"
+                value={supEmail}
+                onChange={(e) => setSupEmail(e.target.value)}
               />
-              <Input
-                label="Approved From (comma-separated)"
-                placeholder="no-reply@example.com"
-                value={txFromInput}
-                onChange={(e) => setTxFromInput(e.target.value)}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Input
-                label="Rate / min"
-                type="number"
-                min={1}
-                value={txPerMin}
-                onChange={(e) => setTxPerMin(e.target.value)}
-              />
-              <Input
-                label="Daily quota"
-                type="number"
-                min={1}
-                value={txDaily}
-                onChange={(e) => setTxDaily(e.target.value)}
-              />
+              <Select
+                label="Reason"
+                value={supReason}
+                onChange={(e) =>
+                  setSupReason(
+                    e.target.value as
+                      | "manual_admin"
+                      | "hard_bounce"
+                      | "complaint"
+                      | "soft_bounce_threshold",
+                  )
+                }
+              >
+                <option value="manual_admin">{SUPPRESSION_REASON_LABELS.manual_admin}</option>
+                <option value="hard_bounce">{SUPPRESSION_REASON_LABELS.hard_bounce}</option>
+                <option value="complaint">{SUPPRESSION_REASON_LABELS.complaint}</option>
+                <option value="soft_bounce_threshold">
+                  {SUPPRESSION_REASON_LABELS.soft_bounce_threshold}
+                </option>
+              </Select>
               <div className="flex items-end">
                 <Button type="submit" variant="primary" size="touch" className="w-full">
                   <Plus className="size-4" aria-hidden="true" />
-                  <span>Create</span>
+                  <span>Suppress Recipient</span>
                 </Button>
               </div>
-            </div>
-          </form>
-          {txAccounts.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No transactional accounts configured.</p>
-          ) : (
-            <div className="space-y-2.5">
-              {txAccounts.map((acc) => {
-                const isExpanded = expandedTxAccountId === acc.id;
-                return (
+            </form>
+
+            {suppressions.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No active recipient suppressions.</p>
+            ) : (
+              <div className="space-y-2">
+                {suppressions.map((s) => (
                   <div
-                    key={acc.id}
-                    className="space-y-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
+                    key={s.id}
+                    className="space-y-2 rounded-lg border border-border bg-background p-3 text-xs"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-foreground">{acc.name}</span>
-                          <Badge tone={acc.disabled ? "warning" : "success"}>
-                            {acc.disabled ? "suspended" : "active"}
-                          </Badge>
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          From: {acc.approvedFrom.join(", ") || "any"} · {acc.sentToday}/
-                          {acc.dailyQuota} today ({acc.rateLimitPerMinute}/min)
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button
-                          variant={isExpanded ? "primary" : "outline"}
-                          size="touch"
-                          onClick={() => void handleToggleTxAccountDetails(acc.id)}
-                        >
-                          <KeyRound className="size-3.5" aria-hidden="true" />
-                          <span>
-                            {isExpanded ? "Hide Credentials & Logs" : "Credentials & Logs"}
-                          </span>
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDeleteTxAccount(acc)}
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                          <span>Delete</span>
-                        </Button>
-                      </div>
+                      <span className="font-mono font-semibold text-foreground">{s.email}</span>
+                      <Badge tone="warning">
+                        {SUPPRESSION_REASON_LABELS[s.reason] ?? s.reason}
+                      </Badge>
                     </div>
-
-                    {isExpanded ? (
-                      <div className="space-y-4 rounded-lg border border-border bg-background p-3">
-                        {/* Mint Credential Form */}
-                        <div className="space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <p className="font-semibold text-foreground">
-                              API Keys & SMTP Credentials ({txCreds.length})
-                            </p>
-                            <Button
-                              variant="outline"
-                              size="touch"
-                              disabled={txDetailsLoading}
-                              onClick={() => void loadTxAccountDetails(acc.id)}
-                            >
-                              <RefreshCw className="size-3.5" aria-hidden="true" />
-                              <span>Refresh</span>
-                            </Button>
-                          </div>
-                          <form
-                            onSubmit={(e) => void handleMintTxCredential(e, acc.id)}
-                            className="space-y-2"
-                          >
-                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                              <Input
-                                label="Credential label"
-                                required
-                                placeholder="Production Billing API"
-                                value={txCredLabel}
-                                onChange={(e) => setTxCredLabel(e.target.value)}
-                              />
-                              <Select
-                                label="Kind"
-                                value={txCredKind}
-                                onChange={(e) => setTxCredKind(e.target.value as "http" | "smtp")}
-                              >
-                                <option value="http">HTTP API Key (txk_)</option>
-                                <option value="smtp">SMTP Credential (txs_)</option>
-                              </Select>
-                              <Input
-                                label="TTL (days)"
-                                type="number"
-                                min={1}
-                                max={365}
-                                value={txCredDays}
-                                onChange={(e) => setTxCredDays(e.target.value)}
-                              />
-                            </div>
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <Switch
-                                checked={txCredAllowLogs}
-                                onCheckedChange={setTxCredAllowLogs}
-                                label="Allow send logs read scope"
-                              />
-                              <Button type="submit" variant="primary" size="touch">
-                                <Plus className="size-3.5" aria-hidden="true" />
-                                <span>Mint Credential</span>
-                              </Button>
-                            </div>
-                          </form>
-
-                          {mintedTxSecret ? (
-                            <OneTimeSecretBanner
-                              title={`${mintedTxSecret.kind} Secret (${mintedTxSecret.label})`}
-                              value={mintedTxSecret.secret}
-                              onDismiss={() => setMintedTxSecret(null)}
-                              onNotify={onNotify}
-                            />
-                          ) : null}
-
-                          {txCreds.length === 0 ? (
-                            <p className="text-muted-foreground">
-                              {txDetailsLoading
-                                ? "Loading credentials…"
-                                : "No credentials minted for this account yet."}
-                            </p>
-                          ) : (
-                            <div className="space-y-1.5">
-                              {txCreds.map((cred) => (
-                                <div
-                                  key={cred.id}
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
-                                >
-                                  <div className="min-w-0">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-semibold text-foreground">
-                                        {cred.label}
-                                      </span>
-                                      <Badge tone="primary">{cred.kind.toUpperCase()}</Badge>
-                                      <code className="font-mono text-[11px] text-muted-foreground">
-                                        {cred.prefix}…
-                                      </code>
-                                      <Badge tone={cred.revokedAt ? "destructive" : "success"}>
-                                        {cred.revokedAt ? "revoked" : "active"}
-                                      </Badge>
-                                      {cred.allowSendLogs ? (
-                                        <Badge tone="info">logs:read</Badge>
-                                      ) : null}
-                                    </div>
-                                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                      Expires {shortTimestamp(cred.expiresAt)} · Last used{" "}
-                                      {shortTimestamp(cred.lastUsedAt)}
-                                    </p>
-                                  </div>
-                                  {!cred.revokedAt ? (
-                                    <Button
-                                      variant="destructive"
-                                      size="touch"
-                                      onClick={() => void handleRevokeTxCredential(acc.id, cred)}
-                                    >
-                                      <Trash2 className="size-3.5" aria-hidden="true" />
-                                      <span>Revoke</span>
-                                    </Button>
-                                  ) : null}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Recent Send Logs */}
-                        <div className="space-y-2 border-t border-border pt-3">
-                          <p className="font-semibold text-foreground">
-                            Recent Transactional Send Logs ({txLogs.length})
-                          </p>
-                          {txLogs.length === 0 ? (
-                            <p className="text-muted-foreground">
-                              {txDetailsLoading
-                                ? "Loading send logs…"
-                                : "No transactional sends recorded yet."}
-                            </p>
-                          ) : (
-                            <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
-                              <table className="w-full min-w-[520px] border-collapse text-left text-[11px]">
-                                <thead>
-                                  <tr className="border-b border-border text-muted-foreground">
-                                    <th className="py-1.5 pe-2 font-medium">From</th>
-                                    <th className="py-1.5 pe-2 font-medium">To</th>
-                                    <th className="py-1.5 pe-2 font-medium">Subject / Transport</th>
-                                    <th className="py-1.5 pe-2 font-medium">Status</th>
-                                    <th className="py-1.5 font-medium">Timestamp</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-border">
-                                  {txLogs.map((log) => (
-                                    <tr key={log.id}>
-                                      <td className="py-1.5 pe-2 font-mono text-foreground">
-                                        {log.fromAddress}
-                                      </td>
-                                      <td className="py-1.5 pe-2 font-mono text-muted-foreground">
-                                        {log.to ?? `${log.toCount} recipient(s)`}
-                                      </td>
-                                      <td className="py-1.5 pe-2 text-muted-foreground">
-                                        <span>{log.subject ?? log.transportKind}</span>
-                                        {log.errorMessage ? (
-                                          <p className="font-mono text-[10px] text-destructive">
-                                            {log.errorMessage}
-                                          </p>
-                                        ) : null}
-                                      </td>
-                                      <td className="py-1.5 pe-2">
-                                        <Badge
-                                          tone={
-                                            log.status === "sent" || log.status === "queued"
-                                              ? "success"
-                                              : log.status === "failed" ||
-                                                  log.status === "suppressed"
-                                                ? "destructive"
-                                                : "warning"
-                                          }
-                                        >
-                                          {log.status}
-                                        </Badge>
-                                      </td>
-                                      <td className="py-1.5 font-mono text-muted-foreground">
-                                        {shortTimestamp(log.createdAt)}
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ) : null}
+                    <div className="flex flex-wrap items-end gap-2">
+                      <Input
+                        label="Release justification"
+                        placeholder="Reason for re-allowing delivery (min 3 chars)"
+                        value={releaseNotes[s.id] ?? ""}
+                        onChange={(e) =>
+                          setReleaseNotes((prev) => ({ ...prev, [s.id]: e.target.value }))
+                        }
+                        containerClassName="min-w-0 flex-1"
+                      />
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => void handleReleaseSuppression(s)}
+                      >
+                        <span>Release Suppression</span>
+                      </Button>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">
-              Bounce & Complaint Suppressions
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Blocked recipient addresses. Releasing requires an auditable justification.
-            </p>
+                ))}
+              </div>
+            )}
           </div>
-          <form onSubmit={handleAddSuppression} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <Input
-              label="Recipient email"
-              type="email"
-              required
-              placeholder="bounced@example.com"
-              value={supEmail}
-              onChange={(e) => setSupEmail(e.target.value)}
-            />
-            <Select
-              label="Reason"
-              value={supReason}
-              onChange={(e) =>
-                setSupReason(
-                  e.target.value as
-                    | "manual_admin"
-                    | "hard_bounce"
-                    | "complaint"
-                    | "soft_bounce_threshold",
-                )
-              }
-            >
-              <option value="manual_admin">manual_admin</option>
-              <option value="hard_bounce">hard_bounce</option>
-              <option value="complaint">complaint</option>
-              <option value="soft_bounce_threshold">soft_bounce_threshold</option>
-            </Select>
-            <div className="flex items-end">
-              <Button type="submit" variant="primary" size="touch" className="w-full">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Suppress</span>
-              </Button>
-            </div>
-          </form>
+        </Disclosure>
 
-          {suppressions.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No active recipient suppressions.</p>
-          ) : (
-            <div className="space-y-2">
-              {suppressions.map((s) => (
-                <div
-                  key={s.id}
-                  className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-foreground">{s.email}</span>
-                    <Badge tone="warning">{s.reason}</Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Input
-                      aria-label={`Release justification for ${s.email}`}
-                      placeholder="Release justification (min 3 chars)"
-                      value={releaseNotes[s.id] ?? ""}
-                      onChange={(e) =>
-                        setReleaseNotes((prev) => ({ ...prev, [s.id]: e.target.value }))
-                      }
-                      containerClassName="min-w-0 flex-1"
-                    />
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => void handleReleaseSuppression(s)}
-                    >
-                      <span>Release</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* Inbound Feedback Quarantine (DSN / ARF) */}
-      <Card className="space-y-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <AlertTriangle className="size-4 text-primary" aria-hidden="true" />
-              Inbound Feedback Quarantine (DSN / ARF)
-            </h3>
+        <Disclosure
+          label="Inbound bounce & complaint quarantine (DSN / ARF)"
+          summary={pendingFeedbackCount > 0 ? `${pendingFeedbackCount} pending` : "0 pending"}
+          defaultOpen={pendingFeedbackCount > 0}
+        >
+          <div className="space-y-3">
             <p className="text-xs text-muted-foreground">
               Review quarantined inbound bounce (DSN) and abuse complaint (ARF) reports before
               adding recipients to the suppression list.
             </p>
-          </div>
-          <Badge
-            tone={
-              feedbackQuarantine.some((item) => item.status === "quarantined")
-                ? "warning"
-                : "success"
-            }
-          >
-            {feedbackQuarantine.filter((item) => item.status === "quarantined").length} pending
-          </Badge>
-        </div>
-
-        {feedbackQuarantine.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            No inbound DSN/ARF feedback quarantine items.
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {feedbackQuarantine.map((item) => (
-              <div
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={item.kind === "arf" ? "destructive" : "warning"}>
-                      {item.kind.toUpperCase()}
-                    </Badge>
-                    <span className="font-mono font-semibold text-foreground">
-                      {item.recipientEmail}
-                    </span>
-                    <Badge
-                      tone={
-                        item.status === "applied"
-                          ? "success"
-                          : item.status === "rejected"
-                            ? "neutral"
-                            : "warning"
-                      }
-                    >
-                      {item.status}
-                    </Badge>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Domain: <span className="font-mono">{item.domainHostname}</span> · Reporter:{" "}
-                    <span className="font-mono">{item.reporterEmail || "unknown"}</span> ·{" "}
-                    {shortTimestamp(item.createdAt)}
-                  </p>
-                  {typeof item.summary.diagnosticCode === "string" ||
-                  typeof item.summary.reason === "string" ? (
-                    <p className="font-mono text-[11px] text-muted-foreground">
-                      {String(item.summary.diagnosticCode ?? item.summary.reason)}
-                    </p>
-                  ) : null}
-                </div>
-                {item.status === "quarantined" ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="primary"
-                      size="touch"
-                      onClick={() => void handleResolveFeedbackQuarantine(item, "approve_suppress")}
-                    >
-                      <Check className="size-3.5" aria-hidden="true" />
-                      <span>Approve &amp; Suppress</span>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => void handleResolveFeedbackQuarantine(item, "dismiss")}
-                    >
-                      <XCircle className="size-3.5" aria-hidden="true" />
-                      <span>Dismiss</span>
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* DMARC Reports, Manual XML Ingest, Failing-Source Analytics & Quarantine */}
-      <Card className="space-y-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-              DMARC Aggregate Reports & Quarantine
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Ingest DMARC XML reports manually, inspect failing-source IP alignment breakdowns,
-              download CSV summaries, and review quarantined inbound DMARC items.
-            </p>
-          </div>
-          <a
-            href="/api/v1/dmarc/reports.csv"
-            download="dmarc-reports.csv"
-            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
-          >
-            <Download className="size-4" aria-hidden="true" />
-            <span>Export Reports CSV</span>
-          </a>
-        </div>
-
-        <form
-          onSubmit={handleIngestDmarcXml}
-          className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3"
-        >
-          <Textarea
-            label="Manual DMARC Aggregate XML Ingest"
-            rows={4}
-            placeholder="<feedback><report_metadata>...</report_metadata><policy_published>...</policy_published><record>...</record></feedback>"
-            value={dmarcXmlInput}
-            onChange={(e) => setDmarcXmlInput(e.target.value)}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-muted-foreground">
-              XXE-hardened parser with org/reportId deduplication via{" "}
-              <code className="font-mono">POST /api/v1/dmarc/ingest</code>.
-            </span>
-            <Button
-              type="submit"
-              variant="primary"
-              size="touch"
-              disabled={ingestingDmarc || !dmarcXmlInput.trim()}
-            >
-              <Upload className="size-4" aria-hidden="true" />
-              <span>{ingestingDmarc ? "Ingesting…" : "Ingest DMARC XML"}</span>
-            </Button>
-          </div>
-        </form>
-
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="min-w-0 space-y-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Reports ({dmarcReports.length})
-            </h4>
-            {dmarcReports.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No DMARC reports ingested yet.</p>
-            ) : (
-              <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
-                <table className="w-full min-w-[460px] border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-border text-muted-foreground">
-                      <th className="py-1.5 pe-2 font-medium">Domain / Org</th>
-                      <th className="py-1.5 pe-2 font-medium">Total</th>
-                      <th className="py-1.5 pe-2 font-medium">SPF / DKIM</th>
-                      <th className="py-1.5 pe-2 font-medium">Policy</th>
-                      <th className="py-1.5 font-medium">Sources</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {dmarcReports.map((rep) => {
-                      const isExpanded = expandedDmarcReportId === rep.id;
-                      const recordCount = rep.records?.length ?? 0;
-                      return (
-                        <tr key={rep.id}>
-                          <td className="py-2 pe-2">
-                            <p className="font-mono font-medium text-foreground">{rep.domain}</p>
-                            <p className="text-[11px] text-muted-foreground">{rep.orgName}</p>
-                          </td>
-                          <td className="py-2 pe-2 font-mono">{rep.totalMessages}</td>
-                          <td className="py-2 pe-2 font-mono">
-                            {rep.passedSpf} / {rep.passedDkim}
-                          </td>
-                          <td className="py-2 pe-2">
-                            <Badge tone="neutral">{rep.policy}</Badge>
-                          </td>
-                          <td className="py-2">
-                            <Button
-                              variant="outline"
-                              size="touch"
-                              disabled={recordCount === 0}
-                              onClick={() => setExpandedDmarcReportId(isExpanded ? null : rep.id)}
-                            >
-                              <span>{isExpanded ? "Hide" : `${recordCount} IP(s)`}</span>
-                            </Button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {/* Failing-Source Analytics */}
-            {(() => {
-              const selectedReport = expandedDmarcReportId
-                ? dmarcReports.find((r) => r.id === expandedDmarcReportId)
-                : null;
-              const failingSources = (
-                selectedReport
-                  ? (selectedReport.records ?? []).map((rec) => ({
-                      ...rec,
-                      domain: selectedReport.domain,
-                      orgName: selectedReport.orgName,
-                    }))
-                  : dmarcReports.flatMap((rep) =>
-                      (rep.records ?? [])
-                        .filter((rec) => !rec.aligned || !rec.dkimPass || !rec.spfPass)
-                        .map((rec) => ({
-                          ...rec,
-                          domain: rep.domain,
-                          orgName: rep.orgName,
-                        })),
-                    )
-              ).slice(0, 25);
-
-              if (failingSources.length === 0) return null;
-              return (
-                <div className="space-y-2 rounded-lg border border-border bg-background p-3">
-                  <p className="text-xs font-semibold text-foreground">
-                    {selectedReport
-                      ? `Source IP Breakdown for ${selectedReport.domain} (${selectedReport.orgName})`
-                      : `Failing-Source Analytics (${failingSources.length})`}
-                  </p>
-                  <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
-                    <table className="w-full min-w-[440px] border-collapse text-left text-[11px]">
-                      <thead>
-                        <tr className="border-b border-border text-muted-foreground">
-                          <th className="py-1.5 pe-2 font-medium">Source IP</th>
-                          <th className="py-1.5 pe-2 font-medium">Count</th>
-                          <th className="py-1.5 pe-2 font-medium">DKIM</th>
-                          <th className="py-1.5 pe-2 font-medium">SPF</th>
-                          <th className="py-1.5 font-medium">Disposition</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {failingSources.map((src, idx) => (
-                          <tr key={`${src.domain}:${src.sourceIp}:${idx}`}>
-                            <td className="py-1.5 pe-2 font-mono text-foreground">
-                              {src.sourceIp}
-                            </td>
-                            <td className="py-1.5 pe-2 font-mono">{src.count}</td>
-                            <td className="py-1.5 pe-2">
-                              <Badge tone={src.dkimPass ? "success" : "destructive"}>
-                                {src.dkimPass ? "pass" : "fail"}
-                              </Badge>
-                            </td>
-                            <td className="py-1.5 pe-2">
-                              <Badge tone={src.spfPass ? "success" : "destructive"}>
-                                {src.spfPass ? "pass" : "fail"}
-                              </Badge>
-                            </td>
-                            <td className="py-1.5">
-                              <Badge tone="neutral">{src.disposition}</Badge>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-
-          <div className="space-y-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              DMARC Quarantine ({quarantine.length})
-            </h4>
-            {quarantine.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No quarantined DMARC payloads.</p>
+            {feedbackQuarantine.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No inbound bounce or complaint feedback items waiting for review.
+              </p>
             ) : (
               <div className="space-y-2">
-                {quarantine.map((q) => (
+                {feedbackQuarantine.map((item) => (
                   <div
-                    key={q.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background p-3 text-xs"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone={item.kind === "arf" ? "destructive" : "warning"}>
+                          {item.kind.toUpperCase()}
+                        </Badge>
                         <span className="font-mono font-semibold text-foreground">
-                          {q.domainHostname}
+                          {item.recipientEmail}
                         </span>
                         <Badge
                           tone={
-                            q.status === "accepted"
+                            item.status === "applied"
                               ? "success"
-                              : q.status === "rejected"
-                                ? "destructive"
+                              : item.status === "rejected"
+                                ? "neutral"
                                 : "warning"
                           }
                         >
-                          {q.status}
+                          {item.status}
                         </Badge>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">{q.reason}</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Domain: <span className="font-mono">{item.domainHostname}</span> · Reporter:{" "}
+                        <span className="font-mono">{item.reporterEmail || "unknown"}</span> ·{" "}
+                        {shortTimestamp(item.createdAt)}
+                      </p>
+                      {typeof item.summary.diagnosticCode === "string" ||
+                      typeof item.summary.reason === "string" ? (
+                        <p className="font-mono text-[11px] text-muted-foreground">
+                          {String(item.summary.diagnosticCode ?? item.summary.reason)}
+                        </p>
+                      ) : null}
                     </div>
-                    {q.status === "quarantined" ? (
-                      <div className="flex items-center gap-1.5">
+                    {item.status === "quarantined" ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           variant="primary"
                           size="touch"
-                          onClick={() => void handleReviewQuarantine(q, "accepted")}
+                          onClick={() =>
+                            void handleResolveFeedbackQuarantine(item, "approve_suppress")
+                          }
                         >
-                          <span>Accept</span>
+                          <Check className="size-3.5" aria-hidden="true" />
+                          <span>Approve &amp; Suppress</span>
                         </Button>
                         <Button
-                          variant="destructive"
+                          variant="outline"
                           size="touch"
-                          onClick={() => void handleReviewQuarantine(q, "rejected")}
+                          onClick={() => void handleResolveFeedbackQuarantine(item, "dismiss")}
                         >
-                          <span>Reject</span>
+                          <XCircle className="size-3.5" aria-hidden="true" />
+                          <span>Dismiss</span>
                         </Button>
                       </div>
                     ) : null}
@@ -7538,205 +7983,471 @@ function DomainsDeliverabilityAdminTab({
               </div>
             )}
           </div>
-        </div>
-      </Card>
+        </Disclosure>
 
-      {/* Outbound Webhooks */}
-      <Card className="space-y-4 p-4">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <Webhook className="size-4 text-primary" aria-hidden="true" />
-            Outbound Webhooks (SSRF-Safe HTTPS)
-          </h3>
-          <p className="text-xs text-muted-foreground">
-            Subscribe external HTTPS port-443 endpoints to signed HMAC-SHA256 mail &amp; chat
-            events, rotate signing secrets with 24h overlap, and retry failed deliveries.
-          </p>
-        </div>
-
-        <form onSubmit={handleCreateWebhook} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <Input
-              label="Endpoint URL (HTTPS)"
-              type="url"
-              required
-              placeholder="https://hooks.example.com/tower"
-              value={whUrl}
-              onChange={(e) => setWhUrl(e.target.value)}
-              containerClassName="md:col-span-2"
-            />
-            <div className="flex items-end">
-              <Button
-                type="submit"
-                variant="primary"
-                size="touch"
-                className="w-full"
-                disabled={whEvents.length === 0}
+        <Disclosure
+          label="DMARC aggregate reports & quarantine"
+          summary={`${pluralize(dmarcReports.length, "report")} · ${quarantine.length} quarantined`}
+          defaultOpen={dmarcReports.length > 0 || quarantine.length > 0}
+        >
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-muted-foreground">
+                Inspect failing-source IP alignment breakdowns, export CSV summaries, import XML
+                reports manually, and review quarantined DMARC items.
+              </p>
+              <a
+                href="/api/v1/dmarc/reports.csv"
+                download="dmarc-reports.csv"
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
               >
-                <Plus className="size-4" aria-hidden="true" />
-                <span>
-                  Add Webhook ({whEvents.length} event{whEvents.length === 1 ? "" : "s"})
-                </span>
-              </Button>
+                <Download className="size-4" aria-hidden="true" />
+                <span>Export Reports CSV</span>
+              </a>
             </div>
-          </div>
-          <div className="space-y-1.5">
-            <p className="text-xs font-medium text-foreground">
-              Subscribed Events (select one or more)
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {WEBHOOK_EVENT_OPTIONS.map((ev) => {
-                const selected = whEvents.includes(ev);
-                return (
-                  <button
-                    key={ev}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => toggleWhEvent(ev)}
-                    className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg border px-3 font-mono text-xs transition-colors duration-150 ${
-                      selected
-                        ? "border-primary bg-primary/15 font-semibold text-primary"
-                        : "border-border bg-muted/30 text-muted-foreground hover:bg-accent"
-                    }`}
+
+            <Disclosure label="Import DMARC XML report manually" summary="Paste raw XML">
+              <form onSubmit={handleIngestDmarcXml} className="space-y-2.5">
+                <Textarea
+                  label="DMARC aggregate XML"
+                  rows={4}
+                  placeholder="<feedback><report_metadata>...</report_metadata><policy_published>...</policy_published><record>...</record></feedback>"
+                  hint="Paste a DMARC aggregate XML report. Duplicate report IDs are skipped automatically."
+                  value={dmarcXmlInput}
+                  onChange={(e) => setDmarcXmlInput(e.target.value)}
+                />
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    disabled={ingestingDmarc || !dmarcXmlInput.trim()}
                   >
-                    {selected ? <Check className="size-3.5" aria-hidden="true" /> : null}
-                    <span>{ev}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </form>
+                    <Upload className="size-4" aria-hidden="true" />
+                    <span>{ingestingDmarc ? "Importing…" : "Import DMARC XML"}</span>
+                  </Button>
+                </div>
+              </form>
+            </Disclosure>
 
-        {whSecretBanner ? (
-          <OneTimeSecretBanner
-            title={whSecretBanner.title}
-            value={whSecretBanner.secret}
-            onDismiss={() => setWhSecretBanner(null)}
-            onNotify={onNotify}
-          />
-        ) : null}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="min-w-0 space-y-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Reports ({dmarcReports.length})
+                </h4>
+                {dmarcReports.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No DMARC reports ingested yet.</p>
+                ) : (
+                  <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
+                    <table className="w-full min-w-[460px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border text-muted-foreground">
+                          <th className="py-1.5 pe-2 font-medium">Domain / Org</th>
+                          <th className="py-1.5 pe-2 font-medium">Total</th>
+                          <th className="py-1.5 pe-2 font-medium">SPF / DKIM</th>
+                          <th className="py-1.5 pe-2 font-medium">Policy</th>
+                          <th className="py-1.5 font-medium">Sources</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {dmarcReports.map((rep) => {
+                          const isExpanded = expandedDmarcReportId === rep.id;
+                          const recordCount = rep.records?.length ?? 0;
+                          return (
+                            <tr key={rep.id}>
+                              <td className="py-2 pe-2">
+                                <p className="font-mono font-medium text-foreground">
+                                  {rep.domain}
+                                </p>
+                                <p className="text-[11px] text-muted-foreground">{rep.orgName}</p>
+                              </td>
+                              <td className="py-2 pe-2 font-mono">{rep.totalMessages}</td>
+                              <td className="py-2 pe-2 font-mono">
+                                {rep.passedSpf} / {rep.passedDkim}
+                              </td>
+                              <td className="py-2 pe-2">
+                                <Badge tone="neutral">{rep.policy}</Badge>
+                              </td>
+                              <td className="py-2">
+                                <Button
+                                  variant="outline"
+                                  size="touch"
+                                  disabled={recordCount === 0}
+                                  onClick={() =>
+                                    setExpandedDmarcReportId(isExpanded ? null : rep.id)
+                                  }
+                                >
+                                  <span>{isExpanded ? "Hide" : pluralize(recordCount, "IP")}</span>
+                                </Button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
 
-        {webhooks.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No webhook subscriptions configured.</p>
-        ) : (
-          <div className="space-y-2.5">
-            {webhooks.map((wh) => {
-              const isExpanded = expandedWebhookId === wh.id;
-              return (
-                <div
-                  key={wh.id}
-                  className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="break-all font-mono font-semibold text-foreground">{wh.url}</p>
-                      <div className="mt-1 flex flex-wrap gap-1.5">
-                        <Badge tone={wh.enabled ? "success" : "warning"}>
-                          {wh.enabled ? "enabled" : "paused"}
-                        </Badge>
-                        {wh.events.map((ev) => (
-                          <Badge key={ev} tone="neutral">
-                            {ev}
-                          </Badge>
-                        ))}
-                        {wh.failureCount > 0 ? (
-                          <Badge tone="destructive">{wh.failureCount} failures</Badge>
-                        ) : null}
+                {/* Failing-Source Analytics */}
+                {(() => {
+                  const selectedReport = expandedDmarcReportId
+                    ? dmarcReports.find((r) => r.id === expandedDmarcReportId)
+                    : null;
+                  const failingSources = (
+                    selectedReport
+                      ? (selectedReport.records ?? []).map((rec) => ({
+                          ...rec,
+                          domain: selectedReport.domain,
+                          orgName: selectedReport.orgName,
+                        }))
+                      : dmarcReports.flatMap((rep) =>
+                          (rep.records ?? [])
+                            .filter((rec) => !rec.aligned || !rec.dkimPass || !rec.spfPass)
+                            .map((rec) => ({
+                              ...rec,
+                              domain: rep.domain,
+                              orgName: rep.orgName,
+                            })),
+                        )
+                  ).slice(0, 25);
+
+                  if (failingSources.length === 0) return null;
+                  return (
+                    <div className="space-y-2 rounded-lg border border-border bg-background p-3">
+                      <p className="text-xs font-semibold text-foreground">
+                        {selectedReport
+                          ? `Source IP Breakdown for ${selectedReport.domain} (${selectedReport.orgName})`
+                          : `Failing-Source Analytics (${failingSources.length})`}
+                      </p>
+                      <div className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain">
+                        <table className="w-full min-w-[440px] border-collapse text-left text-[11px]">
+                          <thead>
+                            <tr className="border-b border-border text-muted-foreground">
+                              <th className="py-1.5 pe-2 font-medium">Source IP</th>
+                              <th className="py-1.5 pe-2 font-medium">Count</th>
+                              <th className="py-1.5 pe-2 font-medium">DKIM</th>
+                              <th className="py-1.5 pe-2 font-medium">SPF</th>
+                              <th className="py-1.5 font-medium">Disposition</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border">
+                            {failingSources.map((src, idx) => (
+                              <tr key={`${src.domain}:${src.sourceIp}:${idx}`}>
+                                <td className="py-1.5 pe-2 font-mono text-foreground">
+                                  {src.sourceIp}
+                                </td>
+                                <td className="py-1.5 pe-2 font-mono">{src.count}</td>
+                                <td className="py-1.5 pe-2">
+                                  <Badge tone={src.dkimPass ? "success" : "destructive"}>
+                                    {src.dkimPass ? "pass" : "fail"}
+                                  </Badge>
+                                </td>
+                                <td className="py-1.5 pe-2">
+                                  <Badge tone={src.spfPass ? "success" : "destructive"}>
+                                    {src.spfPass ? "pass" : "fail"}
+                                  </Badge>
+                                </td>
+                                <td className="py-1.5">
+                                  <Badge tone="neutral">{src.disposition}</Badge>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void handleTestWebhook(wh)}
-                      >
-                        <Play className="size-3.5" aria-hidden="true" />
-                        <span>Test</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void handleRotateWebhookSecret(wh)}
-                      >
-                        <RotateCw className="size-3.5" aria-hidden="true" />
-                        <span>Rotate Secret</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void loadWebhookDeliveries(wh.id)}
-                      >
-                        <span>{isExpanded ? "Hide Deliveries" : "Deliveries"}</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void handleToggleWebhook(wh)}
-                      >
-                        <span>{wh.enabled ? "Pause" : "Resume"}</span>
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        size="touch"
-                        onClick={() => void handleDeleteWebhook(wh)}
-                      >
-                        <Trash2 className="size-3.5" aria-hidden="true" />
-                        <span>Delete</span>
-                      </Button>
-                    </div>
-                  </div>
+                  );
+                })()}
+              </div>
 
-                  {isExpanded ? (
-                    <div className="rounded-md border border-border bg-background p-2.5">
-                      <p className="mb-1.5 font-semibold text-foreground">Recent Deliveries</p>
-                      {webhookDeliveries.length === 0 ? (
-                        <p className="text-muted-foreground">No deliveries recorded yet.</p>
-                      ) : (
-                        <div className="space-y-1">
-                          {webhookDeliveries.map((del) => (
-                            <div
-                              key={del.id}
-                              className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-1.5 last:border-b-0"
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  DMARC Quarantine ({quarantine.length})
+                </h4>
+                {quarantine.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No quarantined DMARC payloads.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {quarantine.map((q) => (
+                      <div
+                        key={q.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background p-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-foreground">
+                              {q.domainHostname}
+                            </span>
+                            <Badge
+                              tone={
+                                q.status === "accepted"
+                                  ? "success"
+                                  : q.status === "rejected"
+                                    ? "destructive"
+                                    : "warning"
+                              }
                             >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge tone={del.status === "delivered" ? "success" : "warning"}>
-                                  {del.status}
-                                </Badge>
-                                <span className="font-mono">{del.eventType}</span>
-                                {del.httpStatus ? (
-                                  <span className="font-mono text-muted-foreground">
-                                    HTTP {del.httpStatus}
-                                  </span>
-                                ) : null}
-                                <span className="text-[11px] text-muted-foreground">
-                                  {del.lastError ??
-                                    shortTimestamp(del.deliveredAt ?? del.createdAt)}
-                                </span>
-                              </div>
-                              <Button
-                                variant="outline"
-                                size="touch"
-                                disabled={retryingDeliveryId === del.id}
-                                onClick={() => void handleRetryWebhookDelivery(wh.id, del)}
-                              >
-                                <RotateCw className="size-3.5" aria-hidden="true" />
-                                <span>
-                                  {retryingDeliveryId === del.id ? "Retrying…" : "Retry Delivery"}
-                                </span>
-                              </Button>
-                            </div>
-                          ))}
+                              {q.status}
+                            </Badge>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">{q.reason}</p>
                         </div>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                        {q.status === "quarantined" ? (
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="primary"
+                              size="touch"
+                              onClick={() => void handleReviewQuarantine(q, "accepted")}
+                            >
+                              <span>Accept</span>
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="touch"
+                              onClick={() =>
+                                setConfirmRequest({
+                                  title: `Reject quarantined DMARC report for ${q.domainHostname}?`,
+                                  description:
+                                    "The quarantined payload will be discarded and excluded from DMARC analytics.",
+                                  confirmLabel: "Reject Report",
+                                  confirmVariant: "destructive",
+                                  onConfirm: () => handleReviewQuarantine(q, "rejected"),
+                                })
+                              }
+                            >
+                              <span>Reject</span>
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-        )}
-      </Card>
+        </Disclosure>
+
+        <Disclosure
+          label="Outbound webhooks"
+          summary={pluralize(webhooks.length, "webhook")}
+          defaultOpen={webhooks.length > 0}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Deliver signed HMAC-SHA256 HTTPS notifications for mail and chat events, rotate
+              signing secrets with 24-hour overlap, and retry failed deliveries.
+            </p>
+
+            <form onSubmit={handleCreateWebhook} className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <Input
+                  label="Endpoint URL (HTTPS)"
+                  type="url"
+                  required
+                  placeholder="https://hooks.example.com/tower"
+                  value={whUrl}
+                  onChange={(e) => setWhUrl(e.target.value)}
+                  containerClassName="md:col-span-2"
+                />
+                <div className="flex items-end">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    className="w-full"
+                    disabled={whEvents.length === 0}
+                  >
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Add Webhook ({pluralize(whEvents.length, "event")})</span>
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-foreground">
+                  Subscribed Events (select one or more)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {WEBHOOK_EVENT_OPTIONS.map((ev) => {
+                    const selected = whEvents.includes(ev);
+                    return (
+                      <button
+                        key={ev}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => toggleWhEvent(ev)}
+                        className={`inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border px-3 font-mono text-xs transition-colors duration-150 ${
+                          selected
+                            ? "border-primary bg-primary/15 font-semibold text-primary"
+                            : "border-border bg-background text-muted-foreground hover:bg-accent"
+                        }`}
+                      >
+                        {selected ? <Check className="size-3.5" aria-hidden="true" /> : null}
+                        <span>{ev}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </form>
+
+            {whSecretBanner ? (
+              <OneTimeSecretBanner
+                title={whSecretBanner.title}
+                value={whSecretBanner.secret}
+                onDismiss={() => setWhSecretBanner(null)}
+                onNotify={onNotify}
+              />
+            ) : null}
+
+            {webhooks.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No webhook subscriptions configured.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {webhooks.map((wh) => {
+                  const isExpanded = expandedWebhookId === wh.id;
+                  return (
+                    <div
+                      key={wh.id}
+                      className="space-y-2.5 rounded-lg border border-border bg-background p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="break-all font-mono font-semibold text-foreground">
+                            {wh.url}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1.5">
+                            <Badge tone={wh.enabled ? "success" : "warning"}>
+                              {wh.enabled ? "Enabled" : "Paused"}
+                            </Badge>
+                            {wh.events.map((ev) => (
+                              <Badge key={ev} tone="neutral">
+                                {ev}
+                              </Badge>
+                            ))}
+                            {wh.failureCount > 0 ? (
+                              <Badge tone="destructive">
+                                {pluralize(wh.failureCount, "failure")}
+                              </Badge>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() => void handleTestWebhook(wh)}
+                          >
+                            <Play className="size-3.5" aria-hidden="true" />
+                            <span>Test</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            aria-label={`Rotate signing secret for ${wh.url}`}
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: "Rotate webhook signing secret?",
+                                description: `Generates a new signing secret for ${wh.url}. Update your webhook receiver within the 24-hour overlap window.`,
+                                confirmLabel: "Rotate Webhook Secret",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleRotateWebhookSecret(wh),
+                              })
+                            }
+                          >
+                            <RotateCw className="size-3.5" aria-hidden="true" />
+                            <span>Rotate Secret</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() => void loadWebhookDeliveries(wh.id)}
+                          >
+                            <span>{isExpanded ? "Hide Deliveries" : "Deliveries"}</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() => void handleToggleWebhook(wh)}
+                          >
+                            <span>{wh.enabled ? "Pause" : "Resume"}</span>
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            size="touch"
+                            aria-label={`Delete webhook ${wh.url}`}
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: "Delete outbound webhook?",
+                                description: `Tower will stop sending signed event deliveries to ${wh.url}.`,
+                                confirmLabel: "Delete Webhook",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleDeleteWebhook(wh),
+                              })
+                            }
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                            <span>Delete</span>
+                          </Button>
+                        </div>
+                      </div>
+
+                      {isExpanded ? (
+                        <div className="rounded-md border border-border bg-muted/20 p-2.5">
+                          <p className="mb-1.5 font-semibold text-foreground">Recent Deliveries</p>
+                          {webhookDeliveries.length === 0 ? (
+                            <p className="text-muted-foreground">No deliveries recorded yet.</p>
+                          ) : (
+                            <div className="space-y-1">
+                              {webhookDeliveries.map((del) => (
+                                <div
+                                  key={del.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-1.5 last:border-b-0"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Badge
+                                      tone={del.status === "delivered" ? "success" : "warning"}
+                                    >
+                                      {del.status}
+                                    </Badge>
+                                    <span className="font-mono">{del.eventType}</span>
+                                    {del.httpStatus ? (
+                                      <span className="font-mono text-muted-foreground">
+                                        HTTP {del.httpStatus}
+                                      </span>
+                                    ) : null}
+                                    <span className="text-[11px] text-muted-foreground">
+                                      {del.lastError ??
+                                        shortTimestamp(del.deliveredAt ?? del.createdAt)}
+                                    </span>
+                                  </div>
+                                  <Button
+                                    variant="outline"
+                                    size="touch"
+                                    disabled={retryingDeliveryId === del.id}
+                                    onClick={() => void handleRetryWebhookDelivery(wh.id, del)}
+                                  >
+                                    <RotateCw className="size-3.5" aria-hidden="true" />
+                                    <span>
+                                      {retryingDeliveryId === del.id
+                                        ? "Retrying…"
+                                        : "Retry Delivery"}
+                                    </span>
+                                  </Button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Disclosure>
+      </div>
 
       {/* Cloudflare DNS Provisioning Wizard Modal */}
       <Modal
@@ -7752,20 +8463,6 @@ function DomainsDeliverabilityAdminTab({
       >
         {cfWizardDomain ? (
           <form onSubmit={handleProvisionCloudflareDns} className="space-y-3.5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Input
-                label="Cloudflare Zone ID (optional)"
-                placeholder="Auto-detected if left blank"
-                value={cfZoneId}
-                onChange={(e) => setCfZoneId(e.target.value)}
-              />
-              <Input
-                label="Cloudflare Account ID (optional)"
-                placeholder="Used for Email Routing enablement"
-                value={cfAccountId}
-                onChange={(e) => setCfAccountId(e.target.value)}
-              />
-            </div>
             <Input
               label="Cloudflare API Token"
               type="password"
@@ -7773,17 +8470,38 @@ function DomainsDeliverabilityAdminTab({
               value={cfApiToken}
               onChange={(e) => setCfApiToken(e.target.value)}
             />
-            <Input
-              label="DKIM Public Key TXT value (optional)"
-              placeholder="v=DKIM1; k=rsa; p=..."
-              value={cfDkimPublicKey}
-              onChange={(e) => setCfDkimPublicKey(e.target.value)}
-            />
             <Switch
               checked={cfEnableInboundRouting}
               onCheckedChange={setCfEnableInboundRouting}
               label="Enable Cloudflare Email Routing inbound"
             />
+            <Disclosure
+              label="Manual Zone ID, Account ID & custom DKIM key"
+              summary="Optional overrides"
+            >
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Cloudflare Zone ID (optional)"
+                    placeholder="Auto-detected if left blank"
+                    value={cfZoneId}
+                    onChange={(e) => setCfZoneId(e.target.value)}
+                  />
+                  <Input
+                    label="Cloudflare Account ID (optional)"
+                    placeholder="Used for Email Routing enablement"
+                    value={cfAccountId}
+                    onChange={(e) => setCfAccountId(e.target.value)}
+                  />
+                </div>
+                <Input
+                  label="DKIM Public Key TXT value (optional)"
+                  placeholder="v=DKIM1; k=rsa; p=..."
+                  value={cfDkimPublicKey}
+                  onChange={(e) => setCfDkimPublicKey(e.target.value)}
+                />
+              </div>
+            </Disclosure>
 
             {cfProvisionError ? (
               <div className="rounded-lg border border-state-warning/40 bg-state-warning-bg p-3 text-xs text-foreground">
@@ -7860,14 +8578,23 @@ function DomainsDeliverabilityAdminTab({
           </form>
         ) : null}
       </Modal>
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
 
 // ==================== TAB 4: IDENTITY & SECURITY ====================
 
-function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
+function IdentitySecurityAdminTab({
+  workspaceGroups,
+  onNotify,
+}: {
+  workspaceGroups: WorkspaceGroup[];
+  onNotify: NotifyFn;
+}) {
   const [loading, setLoading] = useState(true);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
   const [ssoProviders, setSsoProviders] = useState<UpstreamSsoProviderItem[]>([]);
   const [scimTokens, setScimTokens] = useState<ScimTokenItem[]>([]);
   const [scimMappings, setScimMappings] = useState<ScimMappingItem[]>([]);
@@ -8389,10 +9116,12 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
     <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="neutral">{ssoProviders.length} upstream SSO</Badge>
-          <Badge tone="neutral">{scimTokens.length} SCIM tokens</Badge>
-          <Badge tone="neutral">{allowlists.length} IP rules</Badge>
-          <Badge tone={openAlerts > 0 ? "destructive" : "success"}>{openAlerts} open alerts</Badge>
+          <Badge tone={openAlerts > 0 ? "destructive" : "success"}>
+            {pluralize(openAlerts, "open alert")}
+          </Badge>
+          <Badge tone="neutral">{pluralize(ssoProviders.length, "external SSO provider")}</Badge>
+          <Badge tone="neutral">{pluralize(scimTokens.length, "SCIM token")}</Badge>
+          <Badge tone="neutral">{pluralize(allowlists.length, "IP rule")}</Badge>
         </div>
         <Button
           variant="outline"
@@ -8405,96 +9134,187 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
         </Button>
       </div>
 
-      {/* Upstream Enterprise SSO */}
+      {/* Position #1: Security Alerts (Layer 1 Incident Visibility) */}
+      <Card className="space-y-4 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Bell className="size-4 text-primary" aria-hidden="true" />
+              Security Alerts
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Review, acknowledge, or resolve active security and anomaly alerts.
+            </p>
+          </div>
+          <Badge tone={openAlerts > 0 ? "destructive" : "success"}>{openAlerts} open</Badge>
+        </div>
+        {alerts.length === 0 ? (
+          <EmptyState
+            icon={<ShieldCheck className="size-5" aria-hidden="true" />}
+            title="No security alerts"
+            description="No anomaly rules have triggered."
+          />
+        ) : (
+          <div className="space-y-2">
+            {alerts.map((al) => (
+              <div
+                key={al.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-foreground">{al.title}</span>
+                    <Badge
+                      tone={
+                        al.severity === "critical" || al.severity === "high"
+                          ? "destructive"
+                          : "warning"
+                      }
+                    >
+                      {al.severity}
+                    </Badge>
+                    <Badge
+                      tone={
+                        al.status === "resolved"
+                          ? "success"
+                          : al.status === "acknowledged"
+                            ? "info"
+                            : "warning"
+                      }
+                    >
+                      {al.status}
+                    </Badge>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {shortTimestamp(al.createdAt)}
+                  </p>
+                </div>
+                {al.status !== "resolved" ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {al.status === "open" ? (
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => void handleUpdateAlert(al, "acknowledged")}
+                      >
+                        <span>Acknowledge</span>
+                      </Button>
+                    ) : null}
+                    <Button
+                      variant="primary"
+                      size="touch"
+                      onClick={() => void handleUpdateAlert(al, "resolved")}
+                    >
+                      <span>Resolve</span>
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* External Sign-In Providers (SSO) */}
       <Card className="space-y-4 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
               <Shield className="size-4 text-primary" aria-hidden="true" />
-              Upstream Enterprise SSO (OIDC / SAML 2.0 SP)
+              External Sign-In Providers (SSO)
             </h3>
             <p className="text-xs text-muted-foreground">
-              Allow workforce sign-in through Okta, Entra ID, Google Workspace, or Authentik, and
-              bind upstream groups to Tower roles or collections.
+              Let teammates sign in to Cockpit Tower using Okta, Microsoft Entra ID, Google
+              Workspace, or Authentik. To connect external apps to Tower, open Apps &amp; SSO.
             </p>
           </div>
           <a
             href="/saml/sp/metadata"
             download="tower-saml-sp-metadata.xml"
-            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
           >
             <Download className="size-4" aria-hidden="true" />
             <span>Download SAML SP Metadata</span>
           </a>
         </div>
-        <form onSubmit={handleCreateSso} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <Input
-              label="Provider name"
-              required
-              placeholder="Okta Workforce"
-              value={ssoName}
-              onChange={(e) => setSsoName(e.target.value)}
-            />
-            <Select
-              label="Protocol"
-              value={ssoProtocol}
-              onChange={(e) => setSsoProtocol(e.target.value as "oidc" | "saml2")}
-            >
-              <option value="oidc">OIDC (PKCE)</option>
-              <option value="saml2">SAML 2.0 (Pinned X.509)</option>
-            </Select>
-            <Input
-              label={ssoProtocol === "oidc" ? "Issuer URL (HTTPS)" : "IdP SSO / Entity URL (HTTPS)"}
-              type="url"
-              required
-              placeholder="https://idp.example.com"
-              value={ssoIssuerUrl}
-              onChange={(e) => setSsoIssuerUrl(e.target.value)}
-            />
-          </div>
-          {ssoProtocol === "oidc" ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+
+        <Disclosure
+          label="Add upstream SSO provider"
+          summary={pluralize(ssoProviders.length, "provider")}
+        >
+          <form onSubmit={handleCreateSso} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <Input
-                label="OIDC Client ID"
+                label="Provider name"
                 required
-                placeholder="0oa..."
-                value={ssoClientId}
-                onChange={(e) => setSsoClientId(e.target.value)}
+                placeholder="Okta Workforce"
+                value={ssoName}
+                onChange={(e) => setSsoName(e.target.value)}
               />
+              <Select
+                label="Protocol"
+                value={ssoProtocol}
+                onChange={(e) => setSsoProtocol(e.target.value as "oidc" | "saml2")}
+              >
+                <option value="oidc">OIDC (PKCE)</option>
+                <option value="saml2">SAML 2.0 (Pinned X.509)</option>
+              </Select>
               <Input
-                label="OIDC Client Secret (optional for public PKCE)"
-                type="password"
-                placeholder="Sealed in D1"
-                value={ssoClientSecret}
-                onChange={(e) => setSsoClientSecret(e.target.value)}
+                label={
+                  ssoProtocol === "oidc" ? "Issuer URL (HTTPS)" : "IdP SSO / Entity URL (HTTPS)"
+                }
+                type="url"
+                required
+                placeholder="https://idp.example.com"
+                value={ssoIssuerUrl}
+                onChange={(e) => setSsoIssuerUrl(e.target.value)}
               />
             </div>
-          ) : (
-            <Textarea
-              label="Pinned X.509 PEM Certificate"
-              required
-              rows={3}
-              placeholder="-----BEGIN CERTIFICATE-----..."
-              value={ssoSamlCert}
-              onChange={(e) => setSsoSamlCert(e.target.value)}
-            />
-          )}
-          <div className="flex flex-wrap items-center gap-4">
-            <Switch
-              checked={ssoAutoProvision}
-              onCheckedChange={setSsoAutoProvision}
-              label="JIT auto-provision new users"
-            />
-            <Button type="submit" variant="primary" size="touch">
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Add Upstream SSO</span>
-            </Button>
-          </div>
-        </form>
+            {ssoProtocol === "oidc" ? (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <Input
+                  label="OIDC Client ID"
+                  required
+                  placeholder="0oa..."
+                  value={ssoClientId}
+                  onChange={(e) => setSsoClientId(e.target.value)}
+                />
+                <Input
+                  label="OIDC Client Secret (optional for public PKCE)"
+                  type="password"
+                  placeholder="Optional for public PKCE apps"
+                  value={ssoClientSecret}
+                  onChange={(e) => setSsoClientSecret(e.target.value)}
+                />
+              </div>
+            ) : (
+              <Textarea
+                label="Pinned X.509 PEM Certificate"
+                required
+                rows={3}
+                placeholder="-----BEGIN CERTIFICATE-----..."
+                hint="Paste the public signing certificate from your identity provider, including BEGIN/END CERTIFICATE lines."
+                value={ssoSamlCert}
+                onChange={(e) => setSsoSamlCert(e.target.value)}
+              />
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <Switch
+                checked={ssoAutoProvision}
+                onCheckedChange={setSsoAutoProvision}
+                label="JIT auto-provision new users"
+                description="Automatically create a Tower account the first time a user signs in through this provider."
+              />
+              <Button type="submit" variant="primary" size="touch">
+                <Plus className="size-4" aria-hidden="true" />
+                <span>Add Upstream SSO</span>
+              </Button>
+            </div>
+          </form>
+        </Disclosure>
 
         {ssoProviders.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No upstream SSO providers configured.</p>
+          <p className="text-xs text-muted-foreground">No external SSO providers configured.</p>
         ) : (
           <div className="space-y-2.5">
             {ssoProviders.map((p) => {
@@ -8510,7 +9330,7 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                         <span className="font-semibold text-foreground">{p.name}</span>
                         <Badge tone="primary">{p.protocol.toUpperCase()}</Badge>
                         <Badge tone={p.enabled ? "success" : "warning"}>
-                          {p.enabled ? "enabled" : "disabled"}
+                          {p.enabled ? "Enabled" : "Disabled"}
                         </Badge>
                         {p.autoProvision ? <Badge tone="info">JIT</Badge> : null}
                       </div>
@@ -8530,7 +9350,20 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                       <Button
                         variant="outline"
                         size="touch"
-                        onClick={() => void handlePatchSso(p, { enabled: !p.enabled })}
+                        onClick={() => {
+                          if (!p.enabled) {
+                            void handlePatchSso(p, { enabled: true });
+                          } else {
+                            setConfirmRequest({
+                              title: `Disable SSO provider "${p.name}"?`,
+                              description:
+                                "Teammates who sign in through this provider will not be able to log in until it is re-enabled.",
+                              confirmLabel: "Disable Provider",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handlePatchSso(p, { enabled: false }),
+                            });
+                          }
+                        }}
                       >
                         <span>{p.enabled ? "Disable" : "Enable"}</span>
                       </Button>
@@ -8544,7 +9377,17 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                       <Button
                         variant="destructive"
                         size="touch"
-                        onClick={() => void handleDeleteSso(p)}
+                        aria-label={`Delete SSO provider ${p.name}`}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Delete SSO provider "${p.name}"?`,
+                            description:
+                              "Removes this external sign-in provider and all of its group bindings.",
+                            confirmLabel: "Delete Provider",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleDeleteSso(p),
+                          })
+                        }
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
                         <span>Delete</span>
@@ -8581,10 +9424,12 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                             setBindingTargetId(nextType === "role" ? "user" : "");
                           }}
                         >
-                          <option value="role">role</option>
-                          <option value="mailbox">mailbox</option>
-                          <option value="calendar">calendar</option>
-                          <option value="address_book">address_book</option>
+                          <option value="role">{SCIM_TARGET_TYPE_LABELS.role}</option>
+                          <option value="mailbox">{SCIM_TARGET_TYPE_LABELS.mailbox}</option>
+                          <option value="calendar">{SCIM_TARGET_TYPE_LABELS.calendar}</option>
+                          <option value="address_book">
+                            {SCIM_TARGET_TYPE_LABELS.address_book}
+                          </option>
                         </Select>
                         {bindingTargetType === "role" ? (
                           <Select
@@ -8594,7 +9439,7 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                           >
                             {PRESET_ROLES.map((r) => (
                               <option key={r} value={r}>
-                                {r}
+                                {formatRoleLabel(r)}
                               </option>
                             ))}
                           </Select>
@@ -8640,14 +9485,27 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                                 </span>
                                 <span>→</span>
                                 <Badge tone="primary">
-                                  {b.targetType}:{b.targetId}
+                                  {SCIM_TARGET_TYPE_LABELS[b.targetType] ?? b.targetType}:{" "}
+                                  {b.targetType === "role"
+                                    ? formatRoleLabel(b.targetId)
+                                    : b.targetId}
                                 </Badge>
                                 <Badge tone="neutral">{b.accessLevel}</Badge>
                               </div>
                               <Button
                                 variant="destructive"
                                 size="touch"
-                                onClick={() => void handleDeleteSsoBinding(p.id, b)}
+                                aria-label={`Remove binding for ${b.externalGroup}`}
+                                onClick={() =>
+                                  setConfirmRequest({
+                                    title: `Remove binding for "${b.externalGroup}"?`,
+                                    description:
+                                      "Future sign-ins from this external group will no longer grant the bound role or resource.",
+                                    confirmLabel: "Remove Group Binding",
+                                    confirmVariant: "destructive",
+                                    onConfirm: () => handleDeleteSsoBinding(p.id, b),
+                                  })
+                                }
                               >
                                 <Trash2 className="size-3.5" aria-hidden="true" />
                                 <span>Remove</span>
@@ -8665,193 +9523,23 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
         )}
       </Card>
 
-      {/* SCIM 2.0 Tokens & Group Mappings */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <KeyRound className="size-4 text-primary" aria-hidden="true" />
-              SCIM 2.0 Provisioning Tokens
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Bearer tokens for <code className="font-mono">/scim/v2/Users</code> and{" "}
-              <code className="font-mono">/scim/v2/Groups</code>.
-            </p>
-          </div>
-          <form onSubmit={handleCreateScimToken} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <Input
-              label="Token name"
-              required
-              placeholder="Okta SCIM Sync"
-              value={scimTokenName}
-              onChange={(e) => setScimTokenName(e.target.value)}
-            />
-            <Input
-              label="TTL (days)"
-              type="number"
-              min={1}
-              max={730}
-              value={scimTokenDays}
-              onChange={(e) => setScimTokenDays(e.target.value)}
-            />
-            <div className="flex items-end">
-              <Button type="submit" variant="primary" size="touch" className="w-full">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Mint Token</span>
-              </Button>
-            </div>
-          </form>
-          {createdScimToken ? (
-            <OneTimeSecretBanner
-              title={`SCIM Bearer Token (${createdScimToken.name})`}
-              value={createdScimToken.token}
-              onDismiss={() => setCreatedScimToken(null)}
-              onNotify={onNotify}
-            />
-          ) : null}
-          {scimTokens.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No SCIM tokens issued.</p>
-          ) : (
-            <div className="space-y-2">
-              {scimTokens.map((t) => (
-                <div
-                  key={t.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{t.name}</span>
-                      <Badge tone={t.revokedAt ? "destructive" : "success"}>
-                        {t.revokedAt ? "revoked" : "active"}
-                      </Badge>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Expires {shortTimestamp(t.expiresAt)} · Last used{" "}
-                      {shortTimestamp(t.lastUsedAt)}
-                    </p>
-                  </div>
-                  {!t.revokedAt ? (
-                    <Button
-                      variant="destructive"
-                      size="touch"
-                      onClick={() => void handleRevokeScimToken(t)}
-                    >
-                      <Trash2 className="size-3.5" aria-hidden="true" />
-                      <span>Revoke</span>
-                    </Button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
+      {/* IP Allowlists (Impact=3 Active List Layer 1; Setup Form Collapsible) */}
+      <Card className="space-y-4 p-4">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Lock className="size-4 text-primary" aria-hidden="true" />
+            IP Allowlists
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Restrict workspace, admin console, or credential access by IPv4/IPv6 CIDR range
+            (includes automatic self-lockout protection).
+          </p>
+        </div>
 
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">SCIM Group Mappings</h3>
-            <p className="text-xs text-muted-foreground">
-              Map provisioned SCIM groups to Tower roles, shared mailboxes, channels, or IdP apps.
-            </p>
-          </div>
-          <form onSubmit={handleCreateScimMapping} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <Input
-                label="SCIM Group ID"
-                required
-                placeholder="grp_..."
-                value={mapGroupId}
-                onChange={(e) => setMapGroupId(e.target.value)}
-              />
-              <Select
-                label="Target type"
-                value={mapTargetType}
-                onChange={(e) =>
-                  setMapTargetType(
-                    e.target.value as
-                      | "role"
-                      | "mailbox"
-                      | "channel"
-                      | "idp_app"
-                      | "calendar"
-                      | "address_book",
-                  )
-                }
-              >
-                <option value="role">role</option>
-                <option value="mailbox">mailbox</option>
-                <option value="channel">channel</option>
-                <option value="idp_app">idp_app</option>
-                <option value="calendar">calendar</option>
-                <option value="address_book">address_book</option>
-              </Select>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Input
-                label="Target ID / Role"
-                required
-                placeholder="mail_admin or mbx_..."
-                value={mapTargetId}
-                onChange={(e) => setMapTargetId(e.target.value)}
-              />
-              <Input
-                label="Permission"
-                placeholder="read"
-                value={mapPermission}
-                onChange={(e) => setMapPermission(e.target.value)}
-              />
-              <div className="flex items-end">
-                <Button type="submit" variant="primary" size="touch" className="w-full">
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Add Mapping</span>
-                </Button>
-              </div>
-            </div>
-          </form>
-          {scimMappings.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No SCIM group mappings configured.</p>
-          ) : (
-            <div className="space-y-2">
-              {scimMappings.map((m) => (
-                <div
-                  key={m.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono font-semibold text-foreground">{m.scimGroupId}</span>
-                    <span>→</span>
-                    <Badge tone="primary">
-                      {m.targetType}:{m.targetId}
-                    </Badge>
-                    <Badge tone="neutral">{m.permission}</Badge>
-                  </div>
-                  <Button
-                    variant="destructive"
-                    size="touch"
-                    onClick={() => void handleDeleteScimMapping(m.id)}
-                  >
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                    <span>Delete</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* IP Allowlists & SIEM Streaming */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Lock className="size-4 text-primary" aria-hidden="true" />
-              IP Allowlists
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Restrict org, admin, or credential access by IPv4/IPv6 CIDR (includes automatic
-              self-lockout protection).
-            </p>
-          </div>
+        <Disclosure
+          label="Add IP allowlist entry"
+          summary={pluralize(allowlists.length, "active rule")}
+        >
           <form onSubmit={handleAddAllowlist} className="space-y-2.5">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Select
@@ -8863,14 +9551,15 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
                   if (next !== "credential") setIpScopeId("");
                 }}
               >
-                <option value="admin">admin</option>
-                <option value="org">org</option>
-                <option value="credential">credential</option>
+                <option value="admin">Admin console</option>
+                <option value="org">Entire workspace</option>
+                <option value="credential">Specific credential</option>
               </Select>
               <Input
                 label="CIDR block"
                 required
                 placeholder="203.0.113.0/24"
+                hint="IPv4 or IPv6 range (e.g. 203.0.113.0/24 or 203.0.113.5/32). Your current IP is protected."
                 value={ipCidr}
                 onChange={(e) => setIpCidr(e.target.value)}
               />
@@ -8883,7 +9572,7 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
             </div>
             {ipScope === "credential" ? (
               <Input
-                label="Credential / API Key ID (scopeId)"
+                label="Credential or API Key ID"
                 required
                 placeholder="key_... or cred_..."
                 value={ipScopeId}
@@ -8895,340 +9584,541 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
               <span>Add CIDR Rule</span>
             </Button>
           </form>
-          {allowlists.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              No IP allowlist rules active (open to authenticated traffic).
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {allowlists.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone="primary">{item.scopeType}</Badge>
-                      {item.scopeId ? <Badge tone="info">scope:{item.scopeId}</Badge> : null}
-                      <span className="font-mono font-semibold text-foreground">{item.cidr}</span>
-                    </div>
-                    {item.description ? (
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">{item.description}</p>
-                    ) : null}
+        </Disclosure>
+
+        {allowlists.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No IP allowlist rules active (open to authenticated traffic).
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {allowlists.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone="primary">{item.scopeType}</Badge>
+                    {item.scopeId ? <Badge tone="info">scope:{item.scopeId}</Badge> : null}
+                    <span className="font-mono font-semibold text-foreground">{item.cidr}</span>
                   </div>
-                  <Button
-                    variant="destructive"
-                    size="touch"
-                    onClick={() => void handleDeleteAllowlist(item)}
-                  >
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                    <span>Remove</span>
+                  {item.description ? (
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">{item.description}</p>
+                  ) : null}
+                </div>
+                <Button
+                  variant="destructive"
+                  size="touch"
+                  aria-label={`Remove IP allowlist rule ${item.cidr}`}
+                  onClick={() =>
+                    setConfirmRequest({
+                      title: `Remove IP rule ${item.cidr}?`,
+                      description:
+                        "Traffic from this CIDR range may lose access if other allowlist rules remain active for the same scope.",
+                      confirmLabel: "Remove IP Rule",
+                      confirmVariant: "destructive",
+                      onConfirm: () => handleDeleteAllowlist(item),
+                    })
+                  }
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* SCIM 2.0 Provisioning, SIEM Streaming & Anomaly Rules (Collapsed Setup Forms) */}
+      <div className="space-y-3">
+        <Disclosure
+          label="SCIM 2.0 provisioning tokens & group mappings"
+          summary={`${pluralize(scimTokens.length, "token")} · ${pluralize(scimMappings.length, "mapping")}`}
+          defaultOpen={
+            scimTokens.length > 0 || scimMappings.length > 0 || Boolean(createdScimToken)
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="space-y-3 rounded-lg border border-border bg-background p-3.5">
+              <div>
+                <h4 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <KeyRound className="size-4 text-primary" aria-hidden="true" />
+                  SCIM 2.0 Provisioning Tokens
+                </h4>
+                <p className="text-xs text-muted-foreground">
+                  Bearer tokens for <code className="font-mono">/scim/v2/Users</code> and{" "}
+                  <code className="font-mono">/scim/v2/Groups</code>.
+                </p>
+              </div>
+              <form
+                onSubmit={handleCreateScimToken}
+                className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+              >
+                <Input
+                  label="Token name"
+                  required
+                  placeholder="Okta SCIM Sync"
+                  value={scimTokenName}
+                  onChange={(e) => setScimTokenName(e.target.value)}
+                />
+                <Input
+                  label="TTL (days)"
+                  type="number"
+                  min={1}
+                  max={730}
+                  value={scimTokenDays}
+                  onChange={(e) => setScimTokenDays(e.target.value)}
+                />
+                <div className="flex items-end">
+                  <Button type="submit" variant="primary" size="touch" className="w-full">
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Mint Token</span>
                   </Button>
                 </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Activity className="size-4 text-primary" aria-hidden="true" />
-              SIEM Audit Streaming
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Stream signed NDJSON batches of hash-chained audit logs to Splunk, Datadog, or custom
-              HTTPS collectors.
-            </p>
-          </div>
-          <form onSubmit={handleCreateSiem} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <Input
-              label="Destination name"
-              required
-              placeholder="Datadog SIEM"
-              value={siemName}
-              onChange={(e) => setSiemName(e.target.value)}
-            />
-            <Input
-              label="Collector URL (HTTPS)"
-              type="url"
-              required
-              placeholder="https://siem.example.com/ingest"
-              value={siemUrl}
-              onChange={(e) => setSiemUrl(e.target.value)}
-            />
-            <div className="flex items-end">
-              <Button type="submit" variant="primary" size="touch" className="w-full">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Add SIEM</span>
-              </Button>
-            </div>
-          </form>
-          {createdSiemSecret ? (
-            <OneTimeSecretBanner
-              title={`SIEM HMAC signing secret (${createdSiemSecret.name})`}
-              value={createdSiemSecret.secret}
-              onDismiss={() => setCreatedSiemSecret(null)}
-              onNotify={onNotify}
-            />
-          ) : null}
-          {siemDests.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No SIEM destinations configured.</p>
-          ) : (
-            <div className="space-y-2">
-              {siemDests.map((d) => (
-                <div
-                  key={d.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{d.name}</span>
-                      <Badge tone="neutral">Last seq #{d.lastSeqDelivered}</Badge>
-                      {d.failureCount > 0 ? (
-                        <Badge tone="destructive">{d.failureCount} fails</Badge>
+              </form>
+              {createdScimToken ? (
+                <OneTimeSecretBanner
+                  title={`SCIM Bearer Token (${createdScimToken.name})`}
+                  value={createdScimToken.token}
+                  onDismiss={() => setCreatedScimToken(null)}
+                  onNotify={onNotify}
+                />
+              ) : null}
+              {scimTokens.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No SCIM tokens issued.</p>
+              ) : (
+                <div className="space-y-2">
+                  {scimTokens.map((t) => (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+                    >
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-foreground">{t.name}</span>
+                          <Badge tone={t.revokedAt ? "destructive" : "success"}>
+                            {t.revokedAt ? "Revoked" : "Active"}
+                          </Badge>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          Expires {shortTimestamp(t.expiresAt)} · Last used{" "}
+                          {shortTimestamp(t.lastUsedAt)}
+                        </p>
+                      </div>
+                      {!t.revokedAt ? (
+                        <Button
+                          variant="destructive"
+                          size="touch"
+                          aria-label={`Revoke SCIM token ${t.name}`}
+                          onClick={() =>
+                            setConfirmRequest({
+                              title: `Revoke SCIM token "${t.name}"?`,
+                              description:
+                                "Directory sync jobs using this bearer token will fail immediately.",
+                              confirmLabel: "Revoke SCIM Token",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handleRevokeScimToken(t),
+                            })
+                          }
+                        >
+                          <Trash2 className="size-3.5" aria-hidden="true" />
+                          <span>Revoke</span>
+                        </Button>
                       ) : null}
                     </div>
-                    <p className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
-                      {d.url}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button variant="primary" size="touch" onClick={() => void handleFlushSiem(d)}>
-                      <Play className="size-3.5" aria-hidden="true" />
-                      <span>Flush Now</span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3 rounded-lg border border-border bg-background p-3.5">
+              <div>
+                <h4 className="text-sm font-semibold text-foreground">SCIM Group Mappings</h4>
+                <p className="text-xs text-muted-foreground">
+                  Map provisioned SCIM groups to Tower roles, shared mailboxes, channels, or SSO
+                  apps.
+                </p>
+              </div>
+              <form onSubmit={handleCreateScimMapping} className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {workspaceGroups.length > 0 ? (
+                    <Select
+                      label="SCIM Group"
+                      value={mapGroupId}
+                      onChange={(e) => setMapGroupId(e.target.value)}
+                    >
+                      <option value="">Select workspace group…</option>
+                      {workspaceGroups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.displayName} ({g.id})
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input
+                      label="SCIM Group ID"
+                      required
+                      placeholder="grp_..."
+                      value={mapGroupId}
+                      onChange={(e) => setMapGroupId(e.target.value)}
+                    />
+                  )}
+                  <Select
+                    label="Target type"
+                    value={mapTargetType}
+                    onChange={(e) =>
+                      setMapTargetType(
+                        e.target.value as
+                          | "role"
+                          | "mailbox"
+                          | "channel"
+                          | "idp_app"
+                          | "calendar"
+                          | "address_book",
+                      )
+                    }
+                  >
+                    <option value="role">{SCIM_TARGET_TYPE_LABELS.role}</option>
+                    <option value="mailbox">{SCIM_TARGET_TYPE_LABELS.mailbox}</option>
+                    <option value="channel">{SCIM_TARGET_TYPE_LABELS.channel}</option>
+                    <option value="idp_app">{SCIM_TARGET_TYPE_LABELS.idp_app}</option>
+                    <option value="calendar">{SCIM_TARGET_TYPE_LABELS.calendar}</option>
+                    <option value="address_book">{SCIM_TARGET_TYPE_LABELS.address_book}</option>
+                  </Select>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {mapTargetType === "role" ? (
+                    <Select
+                      label="Target role"
+                      value={mapTargetId}
+                      onChange={(e) => setMapTargetId(e.target.value)}
+                    >
+                      <option value="">Select role…</option>
+                      {PRESET_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {formatRoleLabel(r)}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input
+                      label="Target ID"
+                      required
+                      placeholder="mbx_... or resource ID"
+                      value={mapTargetId}
+                      onChange={(e) => setMapTargetId(e.target.value)}
+                    />
+                  )}
+                  <Input
+                    label="Permission"
+                    placeholder="read"
+                    value={mapPermission}
+                    onChange={(e) => setMapPermission(e.target.value)}
+                  />
+                  <div className="flex items-end">
+                    <Button type="submit" variant="primary" size="touch" className="w-full">
+                      <Plus className="size-4" aria-hidden="true" />
+                      <span>Add Mapping</span>
                     </Button>
+                  </div>
+                </div>
+              </form>
+              {scimMappings.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No SCIM group mappings configured.</p>
+              ) : (
+                <div className="space-y-2">
+                  {scimMappings.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-foreground">
+                          {m.scimGroupId}
+                        </span>
+                        <span>→</span>
+                        <Badge tone="primary">
+                          {SCIM_TARGET_TYPE_LABELS[m.targetType] ?? m.targetType}:{" "}
+                          {m.targetType === "role" ? formatRoleLabel(m.targetId) : m.targetId}
+                        </Badge>
+                        <Badge tone="neutral">{m.permission}</Badge>
+                      </div>
+                      <Button
+                        variant="destructive"
+                        size="touch"
+                        aria-label={`Delete SCIM mapping for ${m.scimGroupId}`}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: "Delete SCIM group mapping?",
+                            description: `SCIM group ${m.scimGroupId} will no longer automatically sync access to ${m.targetId}.`,
+                            confirmLabel: "Delete Mapping",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleDeleteScimMapping(m.id),
+                          })
+                        }
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                        <span>Delete</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </Disclosure>
+
+        <Disclosure
+          label="SIEM audit streaming"
+          summary={pluralize(siemDests.length, "destination")}
+          defaultOpen={siemDests.length > 0 || Boolean(createdSiemSecret)}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Stream signed audit log batches to Splunk, Datadog, or custom HTTPS collectors.
+            </p>
+            <form onSubmit={handleCreateSiem} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <Input
+                label="Destination name"
+                required
+                placeholder="Datadog SIEM"
+                value={siemName}
+                onChange={(e) => setSiemName(e.target.value)}
+              />
+              <Input
+                label="Collector URL (HTTPS)"
+                type="url"
+                required
+                placeholder="https://siem.example.com/ingest"
+                value={siemUrl}
+                onChange={(e) => setSiemUrl(e.target.value)}
+              />
+              <div className="flex items-end">
+                <Button type="submit" variant="primary" size="touch" className="w-full">
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Add SIEM</span>
+                </Button>
+              </div>
+            </form>
+            {createdSiemSecret ? (
+              <OneTimeSecretBanner
+                title={`SIEM HMAC signing secret (${createdSiemSecret.name})`}
+                value={createdSiemSecret.secret}
+                onDismiss={() => setCreatedSiemSecret(null)}
+                onNotify={onNotify}
+              />
+            ) : null}
+            {siemDests.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No SIEM destinations configured.</p>
+            ) : (
+              <div className="space-y-2">
+                {siemDests.map((d) => (
+                  <div
+                    key={d.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background p-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-foreground">{d.name}</span>
+                        <Badge tone="neutral">Last seq #{d.lastSeqDelivered}</Badge>
+                        {d.failureCount > 0 ? (
+                          <Badge tone="destructive">{pluralize(d.failureCount, "failure")}</Badge>
+                        ) : null}
+                      </div>
+                      <p className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
+                        {d.url}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="primary"
+                        size="touch"
+                        onClick={() => void handleFlushSiem(d)}
+                      >
+                        <Play className="size-3.5" aria-hidden="true" />
+                        <span>Flush Now</span>
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="touch"
+                        aria-label={`Delete SIEM destination ${d.name}`}
+                        onClick={() =>
+                          setConfirmRequest({
+                            title: `Delete SIEM destination "${d.name}"?`,
+                            description: `Audit log streaming to ${d.url} will stop immediately.`,
+                            confirmLabel: "Delete SIEM Destination",
+                            confirmVariant: "destructive",
+                            onConfirm: () => handleDeleteSiem(d),
+                          })
+                        }
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                        <span>Delete</span>
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {siemDeliveries.length > 0 ? (
+              <Disclosure
+                label="Recent SIEM delivery batches"
+                summary={pluralize(siemDeliveries.length, "batch", "batches")}
+              >
+                <div className="space-y-1 text-[11px] text-muted-foreground">
+                  {siemDeliveries.slice(0, 5).map((del) => (
+                    <div key={del.id} className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono">
+                        seq #{del.fromSeq}–#{del.toSeq}
+                      </span>
+                      <Badge tone={del.status === "delivered" ? "success" : "warning"}>
+                        {del.status} {del.httpStatus ? `(${del.httpStatus})` : ""}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              </Disclosure>
+            ) : null}
+          </div>
+        </Disclosure>
+
+        <Disclosure
+          label="Security anomaly detection rules"
+          summary={pluralize(anomalyRules.length, "rule")}
+          defaultOpen={anomalyRules.length > 0}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Threshold detectors for brute-force bursts, send volume spikes, and bulk exports.
+            </p>
+            <form onSubmit={handleCreateAnomalyRule} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Input
+                  label="Rule name"
+                  required
+                  placeholder="Login Brute-Force Guard"
+                  value={anomName}
+                  onChange={(e) => setAnomName(e.target.value)}
+                />
+                <Select
+                  label="Metric"
+                  value={anomMetric}
+                  onChange={(e) =>
+                    setAnomMetric(
+                      e.target.value as
+                        | "failed_logins_ip"
+                        | "failed_logins_global"
+                        | "send_volume_spike"
+                        | "off_hours_api_key"
+                        | "bulk_export",
+                    )
+                  }
+                >
+                  <option value="failed_logins_ip">{ANOMALY_METRIC_LABELS.failed_logins_ip}</option>
+                  <option value="failed_logins_global">
+                    {ANOMALY_METRIC_LABELS.failed_logins_global}
+                  </option>
+                  <option value="send_volume_spike">
+                    {ANOMALY_METRIC_LABELS.send_volume_spike}
+                  </option>
+                  <option value="off_hours_api_key">
+                    {ANOMALY_METRIC_LABELS.off_hours_api_key}
+                  </option>
+                  <option value="bulk_export">{ANOMALY_METRIC_LABELS.bulk_export}</option>
+                </Select>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                <Input
+                  label="Threshold"
+                  type="number"
+                  min={1}
+                  value={anomThreshold}
+                  onChange={(e) => setAnomThreshold(e.target.value)}
+                />
+                <Input
+                  label="Window (min)"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={anomWindow}
+                  onChange={(e) => setAnomWindow(e.target.value)}
+                />
+                <Select
+                  label="Severity"
+                  value={anomSeverity}
+                  onChange={(e) =>
+                    setAnomSeverity(e.target.value as "low" | "medium" | "high" | "critical")
+                  }
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="critical">Critical</option>
+                </Select>
+                <div className="flex items-end">
+                  <Button type="submit" variant="primary" size="touch" className="w-full">
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Add Anomaly Rule</span>
+                  </Button>
+                </div>
+              </div>
+            </form>
+            {anomalyRules.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No anomaly rules configured.</p>
+            ) : (
+              <div className="space-y-2">
+                {anomalyRules.map((r) => (
+                  <div
+                    key={r.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-foreground">{r.name}</span>
+                        <Badge
+                          tone={
+                            r.severity === "critical" || r.severity === "high"
+                              ? "destructive"
+                              : "warning"
+                          }
+                        >
+                          {r.severity}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {ANOMALY_METRIC_LABELS[r.metric] ?? r.metric} &gt;= {r.threshold} per{" "}
+                        {r.windowMinutes}m
+                      </p>
+                    </div>
                     <Button
                       variant="destructive"
                       size="touch"
-                      onClick={() => void handleDeleteSiem(d)}
+                      aria-label={`Delete anomaly rule ${r.name}`}
+                      onClick={() =>
+                        setConfirmRequest({
+                          title: `Delete anomaly rule "${r.name}"?`,
+                          description:
+                            "Tower will stop raising alerts when this threshold is exceeded.",
+                          confirmLabel: "Delete Anomaly Rule",
+                          confirmVariant: "destructive",
+                          onConfirm: () => handleDeleteAnomalyRule(r),
+                        })
+                      }
                     >
                       <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>Delete</span>
                     </Button>
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-          {siemDeliveries.length > 0 ? (
-            <div className="space-y-1 border-t border-border pt-2 text-[11px] text-muted-foreground">
-              <p className="font-semibold text-foreground">Latest SIEM Batches</p>
-              {siemDeliveries.slice(0, 5).map((del) => (
-                <div key={del.id} className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono">
-                    seq #{del.fromSeq}–#{del.toSeq}
-                  </span>
-                  <Badge tone={del.status === "delivered" ? "success" : "warning"}>
-                    {del.status} {del.httpStatus ? `(${del.httpStatus})` : ""}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </Card>
-      </div>
-
-      {/* Security Anomaly Rules & Alerts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <ShieldAlert className="size-4 text-primary" aria-hidden="true" />
-              Security Anomaly Rules
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Threshold detectors for brute-force bursts, send volume spikes, and bulk exports.
-            </p>
-          </div>
-          <form onSubmit={handleCreateAnomalyRule} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <Input
-                label="Rule name"
-                required
-                placeholder="Login Brute-Force Guard"
-                value={anomName}
-                onChange={(e) => setAnomName(e.target.value)}
-              />
-              <Select
-                label="Metric"
-                value={anomMetric}
-                onChange={(e) =>
-                  setAnomMetric(
-                    e.target.value as
-                      | "failed_logins_ip"
-                      | "failed_logins_global"
-                      | "send_volume_spike"
-                      | "off_hours_api_key"
-                      | "bulk_export",
-                  )
-                }
-              >
-                <option value="failed_logins_ip">failed_logins_ip</option>
-                <option value="failed_logins_global">failed_logins_global</option>
-                <option value="send_volume_spike">send_volume_spike</option>
-                <option value="off_hours_api_key">off_hours_api_key</option>
-                <option value="bulk_export">bulk_export</option>
-              </Select>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-              <Input
-                label="Threshold"
-                type="number"
-                min={1}
-                value={anomThreshold}
-                onChange={(e) => setAnomThreshold(e.target.value)}
-              />
-              <Input
-                label="Window (min)"
-                type="number"
-                min={1}
-                max={1440}
-                value={anomWindow}
-                onChange={(e) => setAnomWindow(e.target.value)}
-              />
-              <Select
-                label="Severity"
-                value={anomSeverity}
-                onChange={(e) =>
-                  setAnomSeverity(e.target.value as "low" | "medium" | "high" | "critical")
-                }
-              >
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="critical">critical</option>
-              </Select>
-              <div className="flex items-end">
-                <Button type="submit" variant="primary" size="touch" className="w-full">
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Add</span>
-                </Button>
+                ))}
               </div>
-            </div>
-          </form>
-          {anomalyRules.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No anomaly rules configured.</p>
-          ) : (
-            <div className="space-y-2">
-              {anomalyRules.map((r) => (
-                <div
-                  key={r.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{r.name}</span>
-                      <Badge
-                        tone={
-                          r.severity === "critical" || r.severity === "high"
-                            ? "destructive"
-                            : "warning"
-                        }
-                      >
-                        {r.severity}
-                      </Badge>
-                    </div>
-                    <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                      {r.metric} &gt;= {r.threshold} / {r.windowMinutes}m
-                    </p>
-                  </div>
-                  <Button
-                    variant="destructive"
-                    size="touch"
-                    onClick={() => void handleDeleteAnomalyRule(r)}
-                  >
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                    <span>Delete</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Bell className="size-4 text-primary" aria-hidden="true" />
-                Security Alerts
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Acknowledge or resolve active anomaly alerts.
-              </p>
-            </div>
-            <Badge tone={openAlerts > 0 ? "destructive" : "success"}>{openAlerts} open</Badge>
+            )}
           </div>
-          {alerts.length === 0 ? (
-            <EmptyState
-              icon={<ShieldCheck className="size-5" aria-hidden="true" />}
-              title="No security alerts"
-              description="No anomaly rules have triggered."
-            />
-          ) : (
-            <div className="space-y-2">
-              {alerts.map((al) => (
-                <div
-                  key={al.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{al.title}</span>
-                      <Badge
-                        tone={
-                          al.severity === "critical" || al.severity === "high"
-                            ? "destructive"
-                            : "warning"
-                        }
-                      >
-                        {al.severity}
-                      </Badge>
-                      <Badge
-                        tone={
-                          al.status === "resolved"
-                            ? "success"
-                            : al.status === "acknowledged"
-                              ? "info"
-                              : "warning"
-                        }
-                      >
-                        {al.status}
-                      </Badge>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      {shortTimestamp(al.createdAt)}
-                    </p>
-                  </div>
-                  {al.status !== "resolved" ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {al.status === "open" ? (
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => void handleUpdateAlert(al, "acknowledged")}
-                        >
-                          <span>Acknowledge</span>
-                        </Button>
-                      ) : null}
-                      <Button
-                        variant="primary"
-                        size="touch"
-                        onClick={() => void handleUpdateAlert(al, "resolved")}
-                      >
-                        <span>Resolve</span>
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
+        </Disclosure>
       </div>
 
-      {/* Emergency Revoke-All Sessions & Credentials (Super Admin) */}
+      {/* Emergency Revoke-All Sessions & Credentials (Super Admin — Impact 3 stays Layer 1) */}
       <Card className="space-y-4 border-destructive/40 bg-destructive/5 p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -9239,7 +10129,7 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
             <p className="text-xs text-muted-foreground">
               Immediately revokes all browser sessions, API keys, IdP OAuth tokens/auth codes, SCIM
               tokens, agent credentials, and transactional credentials across the entire workspace
-              and bumps every user&apos;s auth generation. Requires interactive Super Admin step-up
+              and forces every user to sign in again. Requires interactive Super Admin step-up
               verification.
             </p>
           </div>
@@ -9309,6 +10199,8 @@ function IdentitySecurityAdminTab({ onNotify }: { onNotify: NotifyFn }) {
         onVerified={(proofId) => void executeEmergencyRevokeAll(proofId)}
         onNotify={onNotify}
       />
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -9335,6 +10227,7 @@ function ComplianceOpsAdminTab({
   onPendingDlpChange,
 }: ComplianceOpsAdminTabProps) {
   const [loading, setLoading] = useState(true);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
 
   // DLP
   const [dlpPolicies, setDlpPolicies] = useState<DlpPolicyItem[]>([]);
@@ -9756,7 +10649,7 @@ function ComplianceOpsAdminTab({
     }
   }
 
-  async function handleReleaseHold(hold: LegalHoldItem) {
+  async function handleReleaseHold(hold: LegalHoldItem, reason: string) {
     const res = await apiJson<{ ok?: boolean }>(
       `/api/v1/compliance/holds/${encodeURIComponent(hold.id)}/release`,
       {
@@ -9764,7 +10657,7 @@ function ComplianceOpsAdminTab({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           disposition: "apply_retention",
-          reason: "Released via admin console",
+          reason: reason.trim() || "Released via admin console",
         }),
       },
     );
@@ -10254,9 +11147,9 @@ function ComplianceOpsAdminTab({
           <Badge tone={pendingDlpCount > 0 ? "warning" : "success"}>
             {pendingDlpCount} DLP pending
           </Badge>
-          <Badge tone="neutral">{retentionPolicies.length} retention rules</Badge>
-          <Badge tone="neutral">{legalHolds.length} active holds</Badge>
-          <Badge tone="neutral">{backupRuns.length} backups</Badge>
+          <Badge tone="neutral">{pluralize(retentionPolicies.length, "retention rule")}</Badge>
+          <Badge tone="neutral">{pluralize(legalHolds.length, "active hold")}</Badge>
+          <Badge tone="neutral">{pluralize(backupRuns.length, "backup")}</Badge>
         </div>
         <Button
           variant="outline"
@@ -10265,890 +11158,11 @@ function ComplianceOpsAdminTab({
           onClick={() => void loadTabData()}
         >
           <RefreshCw className="size-4" aria-hidden="true" />
-          <span>Refresh Compliance & Ops</span>
+          <span>Refresh Compliance &amp; Ops</span>
         </Button>
       </div>
 
-      {/* Outbound DLP Policies & Review Queue */}
-      <Card className="space-y-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <ShieldAlert className="size-4 text-primary" aria-hidden="true" />
-              Outbound DLP Review Queue & Policies
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Live outbound Data Loss Prevention queue and policy rules. Zero static mock rows.
-            </p>
-          </div>
-          <Badge tone={pendingDlpCount > 0 ? "warning" : "success"}>
-            {pendingDlpCount} pending review
-          </Badge>
-        </div>
-
-        <div className="flex items-start gap-2.5 rounded-lg border border-state-warning/30 bg-state-warning-bg p-3 text-xs text-foreground">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-state-warning" aria-hidden="true" />
-          <div>
-            <span className="font-semibold">Two-person self-approval guardrail:</span> Senders
-            cannot approve their own DLP-held outbound messages. Self-approval attempts are blocked
-            in the UI, API chokepoint, and D1 database layer.
-          </div>
-        </div>
-
-        {dlpQueue.length === 0 ? (
-          <EmptyState
-            icon={<ShieldCheck className="size-5" aria-hidden="true" />}
-            title="No DLP review items"
-            description="All outbound mail cleared DLP inspection without requiring manual review."
-          />
-        ) : (
-          <div className="space-y-3">
-            {dlpQueue.map((item) => {
-              const isSelfAuthored = item.submittedByUserId === currentUserId;
-              return (
-                <div key={item.id} className="rounded-lg border border-border bg-muted/30 p-3.5">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-foreground">
-                          DLP Review {item.id}
-                        </span>
-                        <Badge
-                          tone={
-                            item.status === "approved"
-                              ? "success"
-                              : item.status === "rejected"
-                                ? "destructive"
-                                : "warning"
-                          }
-                        >
-                          {item.status}
-                        </Badge>
-                        {isSelfAuthored && item.status === "pending" ? (
-                          <Badge tone="info">Self-approval blocked</Badge>
-                        ) : null}
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        Submitted by <span className="font-mono">{item.submittedByUserId}</span>
-                        {item.mailboxId ? ` · Mailbox ${item.mailboxId}` : ""} ·{" "}
-                        {shortTimestamp(item.createdAt)}
-                      </p>
-                    </div>
-                    {item.status === "pending" ? (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          variant="primary"
-                          size="touch"
-                          disabled={isSelfAuthored}
-                          title={
-                            isSelfAuthored
-                              ? "Senders cannot approve their own DLP-held messages"
-                              : "Approve and release message"
-                          }
-                          onClick={() => void handleDlpDecision(item, "approved")}
-                        >
-                          <Check className="size-4" aria-hidden="true" />
-                          <span>Approve</span>
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="touch"
-                          onClick={() => void handleDlpDecision(item, "rejected")}
-                        >
-                          <XCircle className="size-4" aria-hidden="true" />
-                          <span>Reject</span>
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {item.matchedRules.map((rule) => (
-                      <Badge key={rule} tone="neutral">
-                        {rule}
-                      </Badge>
-                    ))}
-                  </div>
-                  <p className="mt-2 rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
-                    {item.reviewerNote
-                      ? item.reviewerNote
-                      : `SHA-256 content hash ${item.contentHash.slice(0, 20)}…`}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="space-y-3 border-t border-border pt-4">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            DLP Policies ({dlpPolicies.length})
-          </h4>
-          <form onSubmit={handleCreateDlpPolicy} className="grid grid-cols-1 gap-2 md:grid-cols-5">
-            <Input
-              label="Policy name"
-              required
-              placeholder="PCI Credit Card Guard"
-              value={dlpName}
-              onChange={(e) => setDlpName(e.target.value)}
-            />
-            <Select
-              label="Matcher"
-              value={dlpMatcher}
-              onChange={(e) =>
-                setDlpMatcher(
-                  e.target.value as
-                    | "luhn_credit_card"
-                    | "iban"
-                    | "literal"
-                    | "bounded_regex"
-                    | "recipient_domain",
-                )
-              }
-            >
-              <option value="luhn_credit_card">luhn_credit_card</option>
-              <option value="iban">iban</option>
-              <option value="literal">literal</option>
-              <option value="bounded_regex">bounded_regex</option>
-              <option value="recipient_domain">recipient_domain</option>
-            </Select>
-            <Input
-              label="Pattern (optional)"
-              placeholder="CONFIDENTIAL"
-              value={dlpPattern}
-              onChange={(e) => setDlpPattern(e.target.value)}
-            />
-            <Select
-              label="Verdict"
-              value={dlpVerdict}
-              onChange={(e) =>
-                setDlpVerdict(e.target.value as "block" | "require-approval" | "warn" | "allow")
-              }
-            >
-              <option value="require-approval">require-approval</option>
-              <option value="block">block</option>
-              <option value="warn">warn</option>
-              <option value="allow">allow</option>
-            </Select>
-            <div className="flex items-end">
-              <Button type="submit" variant="primary" size="touch" className="w-full">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Add Policy</span>
-              </Button>
-            </div>
-          </form>
-          {dlpPolicies.length > 0 ? (
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {dlpPolicies.map((pol) => (
-                <div
-                  key={pol.id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <p className="font-semibold text-foreground">{pol.name}</p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Scope: {pol.scopeType} · {pol.rules.length} rule(s)
-                    </p>
-                  </div>
-                  <Badge tone={pol.verdict === "block" ? "destructive" : "warning"}>
-                    {pol.verdict}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      </Card>
-
-      {/* Retention Policies & Legal Holds */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Archive className="size-4 text-primary" aria-hidden="true" />
-              Retention Policies
-            </h3>
-            <Button variant="outline" size="touch" onClick={() => void handleRunRetentionNow()}>
-              <Play className="size-3.5" aria-hidden="true" />
-              <span>Run Now</span>
-            </Button>
-          </div>
-          <form onSubmit={handleCreateRetention} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-            <Input
-              label="Policy name"
-              required
-              placeholder="Spam Auto-Purge"
-              value={retName}
-              onChange={(e) => setRetName(e.target.value)}
-            />
-            <Select
-              label="Target"
-              value={retTarget}
-              onChange={(e) => setRetTarget(e.target.value as "general" | "spam_trash")}
-            >
-              <option value="general">general (min 30d)</option>
-              <option value="spam_trash">spam_trash</option>
-            </Select>
-            <Input
-              label="Retain days"
-              type="number"
-              min={1}
-              value={retDays}
-              onChange={(e) => setRetDays(e.target.value)}
-            />
-            <div className="flex items-end">
-              <Button type="submit" variant="primary" size="touch" className="w-full">
-                <Plus className="size-4" aria-hidden="true" />
-                <span>Add</span>
-              </Button>
-            </div>
-          </form>
-
-          {retentionPreview ? (
-            <div className="rounded-lg border border-primary/25 bg-accent/40 p-3 text-xs">
-              <p className="font-semibold text-foreground">Dry-Run Impact Preview</p>
-              <p className="mt-1 text-muted-foreground">
-                Matching: <strong>{retentionPreview.matchingCount}</strong> · Eligible for purge:{" "}
-                <strong>{retentionPreview.eligibleForPurgeCount}</strong> · Hold-protected:{" "}
-                <strong>{retentionPreview.protectedByHoldCount}</strong> · Cutoff{" "}
-                <span className="font-mono">{shortTimestamp(retentionPreview.cutoffIso)}</span>
-              </p>
-            </div>
-          ) : null}
-
-          {retentionPolicies.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No retention policies configured yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {retentionPolicies.map((pol) => (
-                <div
-                  key={pol.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate font-semibold text-foreground">{pol.name}</p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Scope: {pol.scopeType} · Target: {pol.targetKind} ·{" "}
-                      <span className="font-mono">{pol.retainDays}d</span>
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="touch"
-                    onClick={() => void handlePreviewRetention(pol)}
-                  >
-                    <span>Dry-Run Preview</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Lock className="size-4 text-primary" aria-hidden="true" />
-              Active Legal Holds
-            </h3>
-            <Badge tone="info">{legalHolds.length} active</Badge>
-          </div>
-          <form onSubmit={handleCreateHold} className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <Input
-                label="Hold name"
-                required
-                placeholder="Litigation Matter 2026-01"
-                value={holdName}
-                onChange={(e) => setHoldName(e.target.value)}
-              />
-              <Select
-                label="Scope"
-                value={holdScope}
-                onChange={(e) => setHoldScope(e.target.value as "org" | "mailbox" | "query")}
-              >
-                <option value="org">org</option>
-                <option value="mailbox">mailbox</option>
-                <option value="query">query</option>
-              </Select>
-            </div>
-            {holdScope === "mailbox" ? (
-              <Select
-                label="Target mailbox"
-                value={holdScopeId}
-                onChange={(e) => setHoldScopeId(e.target.value)}
-              >
-                <option value="">Select mailbox…</option>
-                {mailboxes.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.primaryAddress}
-                  </option>
-                ))}
-              </Select>
-            ) : holdScope === "query" ? (
-              <Input
-                label="Preservation query"
-                placeholder="subject:settlement"
-                value={holdQuery}
-                onChange={(e) => setHoldQuery(e.target.value)}
-              />
-            ) : null}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Input
-                label="Legal reason"
-                required
-                placeholder="Regulatory inquiry preservation"
-                value={holdReason}
-                onChange={(e) => setHoldReason(e.target.value)}
-                containerClassName="sm:col-span-2"
-              />
-              <div className="flex items-end">
-                <Button type="submit" variant="primary" size="touch" className="w-full">
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Place Hold</span>
-                </Button>
-              </div>
-            </div>
-          </form>
-
-          {legalHolds.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No active legal holds.</p>
-          ) : (
-            <div className="space-y-2">
-              {legalHolds.map((hold) => (
-                <div
-                  key={hold.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{hold.name}</span>
-                      <Badge tone="success">{hold.scopeType}</Badge>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      {hold.reason} · {shortTimestamp(hold.createdAt)}
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="touch"
-                    onClick={() => void handleReleaseHold(hold)}
-                  >
-                    <span>Release</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* WORM Journaling & KEK Rotation */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card className="space-y-4 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Archive className="size-4 text-primary" aria-hidden="true" />
-                WORM Journaling
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Append-only encrypted mail journal with chained SHA-256 manifest hashes.
-              </p>
-            </div>
-            <Switch
-              checked={Boolean(settings?.wormJournalingEnabled)}
-              disabled={savingSettings || !settings}
-              aria-label="Enable WORM Journaling"
-              onCheckedChange={(checked) =>
-                void patchWorkspaceSettings(
-                  { wormJournalingEnabled: checked },
-                  `WORM journaling ${checked ? "enabled" : "disabled"}.`,
-                )
-              }
-            />
-          </div>
-          {wormEntries.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No WORM journal entries recorded yet.</p>
-          ) : (
-            <div className="space-y-1.5 text-xs">
-              {wormEntries.slice(0, 8).map((entry) => (
-                <div
-                  key={entry.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={entry.direction === "inbound" ? "info" : "primary"}>
-                      {entry.direction}
-                    </Badge>
-                    <span className="font-mono text-[11px] text-foreground">
-                      {entry.manifestHash.slice(0, 16)}…
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-muted-foreground">
-                    {formatBytes(entry.sizeBytes)} · {shortTimestamp(entry.createdAt)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <KeyRound className="size-4 text-primary" aria-hidden="true" />
-                Encryption KEK Rotation
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Re-wrap mailbox DEK envelopes under the next AES-256-GCM KEK version.
-              </p>
-            </div>
-            <Button
-              variant="primary"
-              size="touch"
-              disabled={rotatingKek}
-              onClick={() => void handleRotateKek()}
-            >
-              <RotateCw className="size-4" aria-hidden="true" />
-              <span>{rotatingKek ? "Rotating…" : "Rotate KEK"}</span>
-            </Button>
-          </div>
-          <div className="space-y-2 text-xs">
-            <div className="flex flex-wrap gap-1.5">
-              {kekVersions.length === 0 ? (
-                <Badge tone="neutral">kek_v1 (default)</Badge>
-              ) : (
-                kekVersions.map((v) => (
-                  <Badge key={v.versionId} tone={v.status === "active" ? "success" : "neutral"}>
-                    {v.versionId} ({v.status})
-                  </Badge>
-                ))
-              )}
-            </div>
-            {kekJobs.length > 0 ? (
-              <div className="space-y-1.5">
-                {kekJobs.slice(0, 5).map((job) => (
-                  <div
-                    key={job.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2"
-                  >
-                    <span className="font-mono text-foreground">
-                      {job.fromVersion} → {job.toVersion} ({job.rotatedMailboxes}/
-                      {job.totalMailboxes})
-                    </span>
-                    <Badge tone={job.status === "completed" ? "success" : "warning"}>
-                      {job.status}
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-muted-foreground">No KEK rotation jobs recorded yet.</p>
-            )}
-          </div>
-        </Card>
-      </div>
-
-      {/* eDiscovery */}
-      <Card className="space-y-4 p-4">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <Search className="size-4 text-primary" aria-hidden="true" />
-            eDiscovery Cases, Snapshots & Encrypted Exports
-          </h3>
-          <p className="text-xs text-muted-foreground">
-            Create custodian cases, capture immutable message snapshots with optional holds, and
-            generate or destroy NDJSON / mbox / EML exports.
-          </p>
-        </div>
-
-        <form onSubmit={handleCreateCase} className="grid grid-cols-1 gap-2 md:grid-cols-4">
-          <Input
-            label="Case name"
-            required
-            placeholder="2026 Audit Investigation"
-            value={caseName}
-            onChange={(e) => setCaseName(e.target.value)}
-          />
-          <Select
-            label="Custodian mailbox"
-            value={caseCustodianId}
-            onChange={(e) => setCaseCustodianId(e.target.value)}
-          >
-            {mailboxes.length === 0 ? <option value="">No mailboxes</option> : null}
-            {mailboxes.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.primaryAddress}
-              </option>
-            ))}
-          </Select>
-          <Input
-            label="Description"
-            placeholder="Scope notes"
-            value={caseDesc}
-            onChange={(e) => setCaseDesc(e.target.value)}
-          />
-          <div className="flex items-end">
-            <Button
-              type="submit"
-              variant="primary"
-              size="touch"
-              className="w-full"
-              disabled={!caseCustodianId}
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span>New Case</span>
-            </Button>
-          </div>
-        </form>
-
-        {ediscoveryCases.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No eDiscovery cases open.</p>
-        ) : (
-          <div className="space-y-2.5">
-            {ediscoveryCases.map((c) => {
-              const isSelected = selectedCaseId === c.id;
-              return (
-                <div
-                  key={c.id}
-                  className="space-y-3 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-foreground">{c.name}</span>
-                        <Badge
-                          tone={
-                            c.status === "open"
-                              ? "success"
-                              : c.status === "sealed"
-                                ? "info"
-                                : "neutral"
-                          }
-                        >
-                          {c.status}
-                        </Badge>
-                        <Badge tone="neutral">{c.custodianMailboxIds.length} custodian(s)</Badge>
-                      </div>
-                      {c.description ? (
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">{c.description}</p>
-                      ) : null}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        variant={isSelected ? "primary" : "outline"}
-                        size="touch"
-                        onClick={() => setSelectedCaseId(isSelected ? null : c.id)}
-                      >
-                        <span>{isSelected ? "Hide Snapshots" : "Snapshots & Exports"}</span>
-                      </Button>
-                      {c.status === "open" ? (
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => void handleCaseStatus(c, "sealed")}
-                        >
-                          <span>Seal</span>
-                        </Button>
-                      ) : null}
-                      {c.status !== "closed" ? (
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => void handleCaseStatus(c, "closed")}
-                        >
-                          <span>Close</span>
-                        </Button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {isSelected ? (
-                    <div className="space-y-3 rounded-lg border border-border bg-background p-3">
-                      <form
-                        onSubmit={handleCreateSnapshot}
-                        className="grid grid-cols-1 gap-2 sm:grid-cols-3"
-                      >
-                        <Input
-                          label="Snapshot query filter (optional)"
-                          placeholder="invoice OR wire"
-                          value={snapQuery}
-                          onChange={(e) => setSnapQuery(e.target.value)}
-                          containerClassName="sm:col-span-2"
-                        />
-                        <div className="flex items-end">
-                          <Button
-                            type="submit"
-                            variant="primary"
-                            size="touch"
-                            className="w-full"
-                            disabled={c.status === "closed"}
-                          >
-                            <Plus className="size-4" aria-hidden="true" />
-                            <span>Create Snapshot</span>
-                          </Button>
-                        </div>
-                      </form>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-foreground">Export format:</span>
-                        <Select
-                          aria-label="Export format"
-                          value={exportFormat}
-                          onChange={(e) =>
-                            setExportFormat(e.target.value as "ndjson" | "mbox" | "eml")
-                          }
-                          className="max-w-36"
-                        >
-                          <option value="ndjson">ndjson</option>
-                          <option value="mbox">mbox</option>
-                          <option value="eml">eml</option>
-                        </Select>
-                      </div>
-
-                      {caseSnapshots.length > 0 ? (
-                        <div className="space-y-1.5">
-                          <p className="font-semibold text-foreground">
-                            Snapshots ({caseSnapshots.length})
-                          </p>
-                          {caseSnapshots.map((s) => (
-                            <div
-                              key={s.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
-                            >
-                              <span>
-                                <code className="font-mono">{s.id}</code> · {s.messageCount}{" "}
-                                messages {s.queryText ? `· "${s.queryText}"` : ""}
-                              </span>
-                              <Button
-                                variant="outline"
-                                size="touch"
-                                onClick={() => void handleCreateExport(s.id)}
-                              >
-                                <Download className="size-3.5" aria-hidden="true" />
-                                <span>Create Export</span>
-                              </Button>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      {caseExports.length > 0 ? (
-                        <div className="space-y-1.5">
-                          <p className="font-semibold text-foreground">
-                            Exports ({caseExports.length})
-                          </p>
-                          {caseExports.map((exp) => (
-                            <div
-                              key={exp.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge tone="primary">{exp.format.toUpperCase()}</Badge>
-                                <Badge tone={exp.status === "ready" ? "success" : "neutral"}>
-                                  {exp.status}
-                                </Badge>
-                                <span className="font-mono text-[11px]">
-                                  {exp.messageCount} msgs · {formatBytes(exp.sizeBytes)}
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {exp.status === "ready" ? (
-                                  <a
-                                    href={`/api/v1/compliance/ediscovery/exports/${encodeURIComponent(exp.id)}/download`}
-                                    download={`ediscovery-${exp.id}.${exp.format}`}
-                                    className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
-                                  >
-                                    <Download className="size-3.5" aria-hidden="true" />
-                                    <span>Download</span>
-                                  </a>
-                                ) : null}
-                                {exp.status !== "destroyed" ? (
-                                  <Button
-                                    variant="destructive"
-                                    size="touch"
-                                    onClick={() => void handleDestroyExport(exp)}
-                                  >
-                                    <Trash2 className="size-3.5" aria-hidden="true" />
-                                    <span>Destroy Export</span>
-                                  </Button>
-                                ) : null}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Card>
-
-      {/* GDPR / DSAR */}
-      <Card className="space-y-4 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-              GDPR / DSAR Access, Erasure & Deletion Ledger
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Execute Data Subject Access &amp; Erasure requests with cryptographic deletion ledger
-              proofs and erased address reservations.
-            </p>
-          </div>
-          <Switch
-            checked={Boolean(settings?.gdprDsarEnabled)}
-            disabled={savingSettings || !settings}
-            aria-label="Enable GDPR/DSAR execution"
-            onCheckedChange={(checked) =>
-              void patchWorkspaceSettings(
-                { gdprDsarEnabled: checked },
-                `GDPR/DSAR execution ${checked ? "enabled" : "disabled"}.`,
-              )
-            }
-          />
-        </div>
-
-        <form onSubmit={handleCreateDsar} className="grid grid-cols-1 gap-2 md:grid-cols-4">
-          <Select
-            label="Request kind"
-            value={dsarKind}
-            onChange={(e) => setDsarKind(e.target.value as "access" | "erasure")}
-          >
-            <option value="access">access (export)</option>
-            <option value="erasure">erasure (scrub + ledger)</option>
-          </Select>
-          <Input
-            label="Data subject email"
-            type="email"
-            required
-            placeholder="person@example.com"
-            value={dsarEmail}
-            onChange={(e) => setDsarEmail(e.target.value)}
-            containerClassName="md:col-span-2"
-          />
-          <div className="flex items-end">
-            <Button type="submit" variant="primary" size="touch" className="w-full">
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Log DSAR</span>
-            </Button>
-          </div>
-        </form>
-
-        {dsarRequests.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No DSAR requests logged.</p>
-        ) : (
-          <div className="space-y-2">
-            {dsarRequests.map((req) => (
-              <div
-                key={req.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-              >
-                <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={req.kind === "erasure" ? "destructive" : "info"}>{req.kind}</Badge>
-                    <span className="font-mono font-semibold text-foreground">
-                      {req.subjectEmail}
-                    </span>
-                    <Badge tone={req.status === "completed" ? "success" : "warning"}>
-                      {req.status}
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">
-                    Created {shortTimestamp(req.createdAt)}
-                    {req.manifestSha256 ? ` · SHA-256 ${req.manifestSha256.slice(0, 14)}…` : ""}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {req.status === "pending" ? (
-                    <Button
-                      variant={req.kind === "erasure" ? "destructive" : "primary"}
-                      size="touch"
-                      disabled={!settings?.gdprDsarEnabled}
-                      onClick={() => void handleExecuteDsar(req)}
-                    >
-                      <Play className="size-3.5" aria-hidden="true" />
-                      <span>Execute {req.kind === "access" ? "Access" : "Erasure"}</span>
-                    </Button>
-                  ) : null}
-                  {req.kind === "access" && req.status === "completed" ? (
-                    <a
-                      href={`/api/v1/compliance/dsar/${encodeURIComponent(req.id)}/download`}
-                      download={`dsar-${req.id}.ndjson`}
-                      className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent"
-                    >
-                      <Download className="size-3.5" aria-hidden="true" />
-                      <span>Download Export</span>
-                    </a>
-                  ) : null}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-4 border-t border-border pt-3 text-xs lg:grid-cols-2">
-          <div className="space-y-1.5">
-            <p className="font-semibold text-foreground">
-              Signed Deletion Ledger ({deletionLedger.length})
-            </p>
-            {deletionLedger.length === 0 ? (
-              <p className="text-muted-foreground">No erasure ledger entries recorded.</p>
-            ) : (
-              deletionLedger.slice(0, 6).map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded border border-border bg-muted/20 px-2.5 py-2"
-                >
-                  <p className="font-mono text-[11px] text-foreground">
-                    {entry.entityType}:{entry.entityId} · sig {entry.signatureHex.slice(0, 14)}…
-                  </p>
-                  <p className="text-[11px] text-muted-foreground">
-                    {entry.reason} · {shortTimestamp(entry.createdAt)}
-                  </p>
-                </div>
-              ))
-            )}
-          </div>
-          <div className="space-y-1.5">
-            <p className="font-semibold text-foreground">
-              Erased Address Reservations ({reservations.length})
-            </p>
-            {reservations.length === 0 ? (
-              <p className="text-muted-foreground">No reserved erased addresses.</p>
-            ) : (
-              reservations.map((r) => (
-                <div
-                  key={r.addressHmac}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
-                >
-                  <span className="font-mono text-[11px] text-foreground">
-                    HMAC {r.addressHmac.slice(0, 16)}…
-                  </span>
-                  {r.releasedAt ? (
-                    <Badge tone="neutral">released</Badge>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => void handleReleaseReservation(r)}
-                    >
-                      <span>Release</span>
-                    </Button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      </Card>
-
-      {/* Append-Only Hash-Chained Audit Log (E2E Scenario 7 critical selectors preserved!) */}
+      {/* Position #1: Append-Only Hash-Chained Audit Log (E2E Scenario 7 locked on Layer 1!) */}
       <Card className="p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -11229,128 +11243,1105 @@ function ComplianceOpsAdminTab({
           </table>
         </div>
 
-        {/* Ed25519 Signed Audit Checkpoints */}
-        <div className="mt-4 space-y-3 border-t border-border pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-foreground">
-                <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-                Ed25519 Signed Audit Checkpoints ({auditCheckpoints.length})
-              </h4>
-              <p className="text-[11px] text-muted-foreground">
-                Cryptographically signed Ed25519 checkpoints anchoring the SHA-256 audit chain head
-                (archived to R2 when configured).
-              </p>
-            </div>
-            <Button
-              variant="primary"
-              size="touch"
-              disabled={signingCheckpoint}
-              onClick={() => void handleSignAuditCheckpoint()}
-            >
-              <ShieldCheck className="size-4" aria-hidden="true" />
-              <span>{signingCheckpoint ? "Signing…" : "Sign Checkpoint Now"}</span>
-            </Button>
-          </div>
-          {auditCheckpoints.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              No Ed25519 audit checkpoints signed yet. Click Sign Checkpoint Now to anchor the
-              current chain head.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {auditCheckpoints.slice(0, 8).map((cp, idx) => {
-                const older = auditCheckpoints[idx + 1];
-                const rangeStart = older ? older.lastSeq + 1 : 1;
-                const seqRange =
-                  cp.lastSeq >= rangeStart
-                    ? `seq #${rangeStart}–#${cp.lastSeq}`
-                    : `seq #${cp.lastSeq}`;
-                return (
-                  <div
-                    key={cp.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="primary">{seqRange}</Badge>
-                        <Badge tone="success">Ed25519 Verified</Badge>
-                        {cp.r2Key ? <Badge tone="info">R2 Archived</Badge> : null}
-                        <span className="text-[11px] text-muted-foreground">
-                          {shortTimestamp(cp.createdAt)}
-                        </span>
+        {/* Ed25519 Signed Audit Checkpoints (Layer 2 Disclosure) */}
+        <div className="mt-4">
+          <Disclosure
+            label="Ed25519 signed audit checkpoints"
+            summary={`${auditCheckpoints.length} signed`}
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">
+                  Cryptographically signed checkpoints anchoring the SHA-256 audit chain head
+                  (archived to cloud storage when configured).
+                </p>
+                <Button
+                  variant="primary"
+                  size="touch"
+                  disabled={signingCheckpoint}
+                  onClick={() => void handleSignAuditCheckpoint()}
+                >
+                  <ShieldCheck className="size-4" aria-hidden="true" />
+                  <span>{signingCheckpoint ? "Signing…" : "Sign Checkpoint Now"}</span>
+                </Button>
+              </div>
+              {auditCheckpoints.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No Ed25519 audit checkpoints signed yet. Click Sign Checkpoint Now to anchor the
+                  current chain head.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {auditCheckpoints.slice(0, 8).map((cp, idx) => {
+                    const older = auditCheckpoints[idx + 1];
+                    const rangeStart = older ? older.lastSeq + 1 : 1;
+                    const seqRange =
+                      cp.lastSeq >= rangeStart
+                        ? `seq #${rangeStart}–#${cp.lastSeq}`
+                        : `seq #${cp.lastSeq}`;
+                    return (
+                      <div
+                        key={cp.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone="primary">{seqRange}</Badge>
+                            <Badge tone="success">Ed25519 Verified</Badge>
+                            {cp.r2Key ? <Badge tone="info">Cloud Archived</Badge> : null}
+                            <span className="text-[11px] text-muted-foreground">
+                              {shortTimestamp(cp.createdAt)}
+                            </span>
+                          </div>
+                          <p className="break-all font-mono text-[11px] text-muted-foreground">
+                            Head:{" "}
+                            <span className="text-foreground">{cp.chainHash.slice(0, 20)}…</span> ·
+                            Sig:{" "}
+                            <span className="text-foreground">{cp.signatureB64.slice(0, 22)}…</span>{" "}
+                            · PubKey:{" "}
+                            <span className="text-foreground">{cp.publicKeyB64.slice(0, 14)}…</span>
+                          </p>
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="touch"
+                          onClick={() =>
+                            void copyToClipboard(
+                              JSON.stringify(cp),
+                              `Ed25519 checkpoint ${cp.id}`,
+                              onNotify,
+                            )
+                          }
+                        >
+                          <Copy className="size-3.5" aria-hidden="true" />
+                          <span>Copy Proof</span>
+                        </Button>
                       </div>
-                      <p className="break-all font-mono text-[11px] text-muted-foreground">
-                        Head: <span className="text-foreground">{cp.chainHash.slice(0, 20)}…</span>{" "}
-                        · Sig:{" "}
-                        <span className="text-foreground">{cp.signatureB64.slice(0, 22)}…</span> ·
-                        PubKey:{" "}
-                        <span className="text-foreground">{cp.publicKeyB64.slice(0, 14)}…</span>
-                      </p>
-                    </div>
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() =>
-                        void copyToClipboard(
-                          JSON.stringify(cp),
-                          `Ed25519 checkpoint ${cp.id}`,
-                          onNotify,
-                        )
-                      }
-                    >
-                      <Copy className="size-3.5" aria-hidden="true" />
-                      <span>Copy Proof</span>
-                    </Button>
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          )}
+          </Disclosure>
         </div>
       </Card>
 
-      {/* Backups & FTS5 Search Index */}
+      {/* Position #2: Outbound DLP Review Queue & Policies */}
+      <Card className="space-y-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <ShieldAlert className="size-4 text-primary" aria-hidden="true" />
+              Outbound DLP Review Queue &amp; Policies
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Review outbound messages held by Data Loss Prevention rules and manage active
+              policies.
+            </p>
+          </div>
+          <Badge tone={pendingDlpCount > 0 ? "warning" : "success"}>
+            {pendingDlpCount} pending review
+          </Badge>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-lg border border-state-warning/30 bg-state-warning-bg p-3 text-xs text-foreground">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-state-warning" aria-hidden="true" />
+          <div>
+            <span className="font-semibold">Two-person approval guardrail:</span> Senders cannot
+            approve their own DLP-held outbound messages. Self-approval attempts are blocked
+            automatically by the server.
+          </div>
+        </div>
+
+        {dlpQueue.length === 0 ? (
+          <EmptyState
+            icon={<ShieldCheck className="size-5" aria-hidden="true" />}
+            title="No DLP review items"
+            description="All outbound mail cleared DLP inspection without requiring manual review."
+          />
+        ) : (
+          <div className="space-y-3">
+            {dlpQueue.map((item) => {
+              const isSelfAuthored = item.submittedByUserId === currentUserId;
+              return (
+                <div key={item.id} className="rounded-lg border border-border bg-muted/30 p-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-foreground">
+                          DLP Review {item.id}
+                        </span>
+                        <Badge
+                          tone={
+                            item.status === "approved"
+                              ? "success"
+                              : item.status === "rejected"
+                                ? "destructive"
+                                : "warning"
+                          }
+                        >
+                          {item.status}
+                        </Badge>
+                        {isSelfAuthored && item.status === "pending" ? (
+                          <Badge tone="info">Self-approval blocked</Badge>
+                        ) : null}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        Submitted by <span className="font-mono">{item.submittedByUserId}</span>
+                        {item.mailboxId ? ` · Mailbox ${item.mailboxId}` : ""} ·{" "}
+                        {shortTimestamp(item.createdAt)}
+                      </p>
+                      {isSelfAuthored && item.status === "pending" ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          Another compliance reviewer must approve this message.
+                        </p>
+                      ) : null}
+                    </div>
+                    {item.status === "pending" ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="primary"
+                          size="touch"
+                          disabled={isSelfAuthored}
+                          onClick={() => void handleDlpDecision(item, "approved")}
+                        >
+                          <Check className="size-4" aria-hidden="true" />
+                          <span>Approve</span>
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="touch"
+                          aria-label={`Reject DLP review ${item.id}`}
+                          onClick={() =>
+                            setConfirmRequest({
+                              title: `Reject outbound message ${item.id}?`,
+                              description:
+                                "The held message will be permanently blocked from delivery and logged in the audit trail.",
+                              confirmLabel: "Reject Outbound Message",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handleDlpDecision(item, "rejected"),
+                            })
+                          }
+                        >
+                          <XCircle className="size-4" aria-hidden="true" />
+                          <span>Reject</span>
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {item.matchedRules.map((rule) => (
+                      <Badge key={rule} tone="neutral">
+                        {rule}
+                      </Badge>
+                    ))}
+                  </div>
+                  <p className="mt-2 rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+                    {item.reviewerNote
+                      ? item.reviewerNote
+                      : `SHA-256 content hash ${item.contentHash.slice(0, 20)}…`}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {dlpPolicies.length > 0 ? (
+          <div className="space-y-2 border-t border-border pt-3">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Active DLP Policies ({dlpPolicies.length})
+            </h4>
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+              {dlpPolicies.map((pol) => (
+                <div
+                  key={pol.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+                >
+                  <div>
+                    <p className="font-semibold text-foreground">{pol.name}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Scope: {pol.scopeType} · {pluralize(pol.rules.length, "rule")}
+                    </p>
+                  </div>
+                  <Badge tone={pol.verdict === "block" ? "destructive" : "warning"}>
+                    {DLP_VERDICT_LABELS[pol.verdict] ?? pol.verdict}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <Disclosure
+          label="Create DLP policy"
+          summary={pluralize(dlpPolicies.length, "active policy", "active policies")}
+        >
+          <form onSubmit={handleCreateDlpPolicy} className="grid grid-cols-1 gap-2 md:grid-cols-5">
+            <Input
+              label="Policy name"
+              required
+              placeholder="PCI Credit Card Guard"
+              value={dlpName}
+              onChange={(e) => setDlpName(e.target.value)}
+            />
+            <Select
+              label="Matcher"
+              value={dlpMatcher}
+              onChange={(e) =>
+                setDlpMatcher(
+                  e.target.value as
+                    | "luhn_credit_card"
+                    | "iban"
+                    | "literal"
+                    | "bounded_regex"
+                    | "recipient_domain",
+                )
+              }
+            >
+              <option value="luhn_credit_card">{DLP_MATCHER_LABELS.luhn_credit_card}</option>
+              <option value="iban">{DLP_MATCHER_LABELS.iban}</option>
+              <option value="literal">{DLP_MATCHER_LABELS.literal}</option>
+              <option value="bounded_regex">{DLP_MATCHER_LABELS.bounded_regex}</option>
+              <option value="recipient_domain">{DLP_MATCHER_LABELS.recipient_domain}</option>
+            </Select>
+            <Input
+              label="Pattern (optional)"
+              placeholder="CONFIDENTIAL"
+              value={dlpPattern}
+              onChange={(e) => setDlpPattern(e.target.value)}
+            />
+            <Select
+              label="Verdict"
+              value={dlpVerdict}
+              onChange={(e) =>
+                setDlpVerdict(e.target.value as "block" | "require-approval" | "warn" | "allow")
+              }
+            >
+              <option value="require-approval">{DLP_VERDICT_LABELS["require-approval"]}</option>
+              <option value="block">{DLP_VERDICT_LABELS.block}</option>
+              <option value="warn">{DLP_VERDICT_LABELS.warn}</option>
+              <option value="allow">{DLP_VERDICT_LABELS.allow}</option>
+            </Select>
+            <div className="flex items-end">
+              <Button type="submit" variant="primary" size="touch" className="w-full">
+                <Plus className="size-4" aria-hidden="true" />
+                <span>Add DLP Policy</span>
+              </Button>
+            </div>
+          </form>
+        </Disclosure>
+      </Card>
+
+      {/* Position #3: Retention Policies & Active Legal Holds */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Card className="space-y-4 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Archive className="size-4 text-primary" aria-hidden="true" />
+              Retention Policies
+            </h3>
+            <Button
+              variant="destructive"
+              size="touch"
+              onClick={() =>
+                setConfirmRequest({
+                  title: "Run retention purge now?",
+                  description:
+                    "Permanently deletes messages eligible under active retention policies. Run Dry-Run Preview on a policy first to verify message counts.",
+                  consequences: [
+                    "Eligible messages older than the configured retention window are permanently purged.",
+                    "Messages protected by active legal holds are automatically skipped.",
+                  ],
+                  confirmLabel: "Purge Eligible Messages",
+                  confirmVariant: "destructive",
+                  onConfirm: () => handleRunRetentionNow(),
+                })
+              }
+            >
+              <Play className="size-3.5" aria-hidden="true" />
+              <span>Run Retention Purge</span>
+            </Button>
+          </div>
+
+          {retentionPreview ? (
+            <div className="rounded-lg border border-primary/25 bg-accent/40 p-3 text-xs">
+              <p className="font-semibold text-foreground">Dry-Run Impact Preview</p>
+              <p className="mt-1 text-muted-foreground">
+                Matching: <strong>{retentionPreview.matchingCount}</strong> · Eligible for purge:{" "}
+                <strong>{retentionPreview.eligibleForPurgeCount}</strong> · Hold-protected:{" "}
+                <strong>{retentionPreview.protectedByHoldCount}</strong> · Cutoff{" "}
+                <span className="font-mono">{shortTimestamp(retentionPreview.cutoffIso)}</span>
+              </p>
+            </div>
+          ) : null}
+
+          {retentionPolicies.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No retention policies configured yet.</p>
+          ) : (
+            <div className="space-y-2">
+              {retentionPolicies.map((pol) => (
+                <div
+                  key={pol.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-foreground">{pol.name}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Scope: {pol.scopeType} · Target:{" "}
+                      {RETENTION_TARGET_LABELS[pol.targetKind] ?? pol.targetKind} ·{" "}
+                      <span className="font-mono">{pol.retainDays}d</span>
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    onClick={() => void handlePreviewRetention(pol)}
+                  >
+                    <span>Dry-Run Preview</span>
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <Disclosure
+            label="Create retention policy"
+            summary={pluralize(retentionPolicies.length, "policy", "policies")}
+          >
+            <form
+              onSubmit={handleCreateRetention}
+              className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+            >
+              <Input
+                label="Policy name"
+                required
+                placeholder="Spam Auto-Purge"
+                value={retName}
+                onChange={(e) => setRetName(e.target.value)}
+              />
+              <Select
+                label="Target"
+                value={retTarget}
+                onChange={(e) => setRetTarget(e.target.value as "general" | "spam_trash")}
+              >
+                <option value="general">{RETENTION_TARGET_LABELS.general}</option>
+                <option value="spam_trash">{RETENTION_TARGET_LABELS.spam_trash}</option>
+              </Select>
+              <Input
+                label="Retain days"
+                type="number"
+                min={1}
+                value={retDays}
+                onChange={(e) => setRetDays(e.target.value)}
+              />
+              <div className="flex items-end">
+                <Button type="submit" variant="primary" size="touch" className="w-full">
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Add Retention Policy</span>
+                </Button>
+              </div>
+            </form>
+          </Disclosure>
+        </Card>
+
+        <Card className="space-y-4 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Lock className="size-4 text-primary" aria-hidden="true" />
+              Active Legal Holds
+            </h3>
+            <Badge tone="info">{legalHolds.length} active</Badge>
+          </div>
+
+          {legalHolds.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No active legal holds.</p>
+          ) : (
+            <div className="space-y-2">
+              {legalHolds.map((hold) => (
+                <div
+                  key={hold.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-foreground">{hold.name}</span>
+                      <Badge tone="success">{hold.scopeType}</Badge>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      {hold.reason} · {shortTimestamp(hold.createdAt)}
+                    </p>
+                  </div>
+                  <Button
+                    variant="destructive"
+                    size="touch"
+                    aria-label={`Release legal hold ${hold.name}`}
+                    onClick={() =>
+                      setConfirmRequest({
+                        title: `Release legal hold "${hold.name}"?`,
+                        description:
+                          "Releasing this hold allows standard retention policies and deletions to apply to previously preserved messages.",
+                        consequences: [
+                          "Preservation protection ends immediately upon release.",
+                          "Your release reason is permanently recorded in the audit log.",
+                        ],
+                        requireReason: {
+                          label: "Release reason",
+                          placeholder: "e.g. Litigation matter closed per legal counsel",
+                          hint: "Recorded in the immutable audit log (minimum 3 characters).",
+                          minLength: 3,
+                        },
+                        confirmLabel: "Release Legal Hold",
+                        confirmVariant: "destructive",
+                        onConfirm: (reason) => handleReleaseHold(hold, reason ?? ""),
+                      })
+                    }
+                  >
+                    <span>Release Hold</span>
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <Disclosure
+            label="Create legal hold"
+            summary={pluralize(legalHolds.length, "active hold")}
+          >
+            <form onSubmit={handleCreateHold} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Input
+                  label="Hold name"
+                  required
+                  placeholder="Litigation Matter 2026-01"
+                  value={holdName}
+                  onChange={(e) => setHoldName(e.target.value)}
+                />
+                <Select
+                  label="Scope"
+                  value={holdScope}
+                  onChange={(e) => setHoldScope(e.target.value as "org" | "mailbox" | "query")}
+                >
+                  <option value="org">Entire workspace</option>
+                  <option value="mailbox">Specific mailbox</option>
+                  <option value="query">Search query</option>
+                </Select>
+              </div>
+              {holdScope === "mailbox" ? (
+                <Select
+                  label="Target mailbox"
+                  value={holdScopeId}
+                  onChange={(e) => setHoldScopeId(e.target.value)}
+                >
+                  <option value="">Select mailbox…</option>
+                  {mailboxes.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.primaryAddress}
+                    </option>
+                  ))}
+                </Select>
+              ) : holdScope === "query" ? (
+                <Input
+                  label="Preservation query"
+                  placeholder="subject:settlement"
+                  hint="Optional search filter (e.g. subject:settlement or from:legal@example.com)."
+                  value={holdQuery}
+                  onChange={(e) => setHoldQuery(e.target.value)}
+                />
+              ) : null}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  label="Legal reason"
+                  required
+                  placeholder="Regulatory inquiry preservation"
+                  value={holdReason}
+                  onChange={(e) => setHoldReason(e.target.value)}
+                  containerClassName="sm:col-span-2"
+                />
+                <div className="flex items-end">
+                  <Button type="submit" variant="primary" size="touch" className="w-full">
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>Place Hold</span>
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </Disclosure>
+        </Card>
+      </div>
+
+      {/* Position #4: GDPR / DSAR & eDiscovery */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card className="space-y-4 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Database className="size-4 text-primary" aria-hidden="true" />
-                Encrypted Backups & Restore Dry-Run
+                <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+                GDPR / DSAR Requests
               </h3>
               <p className="text-xs text-muted-foreground">
-                MAC-signed chunked v2 backups to R2 with GDPR deletion-ledger replay on restore.
+                Execute Data Subject Access exports and permanent erasures with cryptographic
+                deletion proofs.
               </p>
             </div>
-            <Button
-              variant="primary"
-              size="touch"
-              disabled={backupBusy}
-              onClick={() => void handleCreateBackup()}
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span>Create Backup</span>
-            </Button>
+            <Switch
+              checked={Boolean(settings?.gdprDsarEnabled)}
+              disabled={savingSettings || !settings}
+              aria-label="Enable GDPR/DSAR execution"
+              onCheckedChange={(checked) =>
+                void patchWorkspaceSettings(
+                  { gdprDsarEnabled: checked },
+                  `GDPR/DSAR execution ${checked ? "enabled" : "disabled"}.`,
+                )
+              }
+            />
           </div>
 
-          {restoreSummary ? (
-            <div className="rounded-lg border border-state-success/30 bg-state-success-bg p-3 text-xs text-foreground">
-              {restoreSummary}
+          {dsarRequests.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No DSAR requests logged.</p>
+          ) : (
+            <div className="space-y-2">
+              {dsarRequests.map((req) => (
+                <div
+                  key={req.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={req.kind === "erasure" ? "destructive" : "info"}>
+                        {req.kind === "erasure" ? "Erasure" : "Access Export"}
+                      </Badge>
+                      <span className="font-mono font-semibold text-foreground">
+                        {req.subjectEmail}
+                      </span>
+                      <Badge tone={req.status === "completed" ? "success" : "warning"}>
+                        {req.status}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      Created {shortTimestamp(req.createdAt)}
+                      {req.manifestSha256 ? ` · SHA-256 ${req.manifestSha256.slice(0, 14)}…` : ""}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {req.status === "pending" ? (
+                      <Button
+                        variant={req.kind === "erasure" ? "destructive" : "primary"}
+                        size="touch"
+                        disabled={!settings?.gdprDsarEnabled}
+                        onClick={() => {
+                          if (req.kind === "erasure") {
+                            setConfirmRequest({
+                              title: `Execute permanent GDPR erasure for ${req.subjectEmail}?`,
+                              description:
+                                "This irreversibly scrubs matching personal data and records a signed entry in the deletion ledger.",
+                              consequences: [
+                                `Data belonging to ${req.subjectEmail} will be permanently erased and cannot be restored from backups.`,
+                                "The email address will be reserved to prevent accidental reuse.",
+                              ],
+                              confirmLabel: "Execute Permanent Erasure",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handleExecuteDsar(req),
+                            });
+                          } else {
+                            void handleExecuteDsar(req);
+                          }
+                        }}
+                      >
+                        <Play className="size-3.5" aria-hidden="true" />
+                        <span>Execute {req.kind === "access" ? "Access" : "Erasure"}</span>
+                      </Button>
+                    ) : null}
+                    {req.kind === "access" && req.status === "completed" ? (
+                      <a
+                        href={`/api/v1/compliance/dsar/${encodeURIComponent(req.id)}/download`}
+                        download={`dsar-${req.id}.ndjson`}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
+                      >
+                        <Download className="size-3.5" aria-hidden="true" />
+                        <span>Download Export</span>
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
             </div>
-          ) : null}
+          )}
 
-          {backupSchedule ? (
-            <form
-              onSubmit={handleSaveBackupSchedule}
-              className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3"
-            >
+          <Disclosure
+            label="New GDPR / DSAR request"
+            summary={pluralize(dsarRequests.length, "request")}
+          >
+            <form onSubmit={handleCreateDsar} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <Select
+                label="Request kind"
+                value={dsarKind}
+                onChange={(e) => setDsarKind(e.target.value as "access" | "erasure")}
+              >
+                <option value="access">Data export (Access)</option>
+                <option value="erasure">Permanent erasure</option>
+              </Select>
+              <Input
+                label="Data subject email"
+                type="email"
+                required
+                placeholder="person@example.com"
+                value={dsarEmail}
+                onChange={(e) => setDsarEmail(e.target.value)}
+              />
+              <div className="flex items-end">
+                <Button type="submit" variant="primary" size="touch" className="w-full">
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Log DSAR</span>
+                </Button>
+              </div>
+            </form>
+          </Disclosure>
+
+          <Disclosure
+            label="Deletion ledger & erased address reservations"
+            summary={`${deletionLedger.length} ledger · ${reservations.length} reserved`}
+          >
+            <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <p className="font-semibold text-foreground">
+                  Signed Deletion Ledger ({deletionLedger.length})
+                </p>
+                {deletionLedger.length === 0 ? (
+                  <p className="text-muted-foreground">No erasure ledger entries recorded.</p>
+                ) : (
+                  deletionLedger.slice(0, 6).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="rounded border border-border bg-background px-2.5 py-2"
+                    >
+                      <p className="font-mono text-[11px] text-foreground">
+                        {entry.entityType}:{entry.entityId} · sig {entry.signatureHex.slice(0, 14)}…
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {entry.reason} · {shortTimestamp(entry.createdAt)}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <p className="font-semibold text-foreground">
+                  Erased Address Reservations ({reservations.length})
+                </p>
+                {reservations.length === 0 ? (
+                  <p className="text-muted-foreground">No reserved erased addresses.</p>
+                ) : (
+                  reservations.map((r) => (
+                    <div
+                      key={r.addressHmac}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-2"
+                    >
+                      <span className="font-mono text-[11px] text-foreground">
+                        HMAC {r.addressHmac.slice(0, 16)}…
+                      </span>
+                      {r.releasedAt ? (
+                        <Badge tone="neutral">Released</Badge>
+                      ) : (
+                        <Button
+                          variant="outline"
+                          size="touch"
+                          onClick={() =>
+                            setConfirmRequest({
+                              title: "Release erased address reservation?",
+                              description:
+                                "Allowing reuse of a previously erased email address may expose future mail to a new owner.",
+                              confirmLabel: "Release Address",
+                              confirmVariant: "destructive",
+                              onConfirm: () => handleReleaseReservation(r),
+                            })
+                          }
+                        >
+                          <span>Release Address</span>
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </Disclosure>
+        </Card>
+
+        <Card className="space-y-4 p-4">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Search className="size-4 text-primary" aria-hidden="true" />
+              eDiscovery Cases &amp; Exports
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Manage custodian cases, capture immutable message snapshots, and export NDJSON, MBOX,
+              or EML archives.
+            </p>
+          </div>
+
+          {ediscoveryCases.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No eDiscovery cases open.</p>
+          ) : (
+            <div className="space-y-2.5">
+              {ediscoveryCases.map((c) => {
+                const isSelected = selectedCaseId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className="space-y-3 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-foreground">{c.name}</span>
+                          <Badge
+                            tone={
+                              c.status === "open"
+                                ? "success"
+                                : c.status === "sealed"
+                                  ? "info"
+                                  : "neutral"
+                            }
+                          >
+                            {c.status}
+                          </Badge>
+                          <Badge tone="neutral">
+                            {pluralize(c.custodianMailboxIds.length, "custodian")}
+                          </Badge>
+                        </div>
+                        {c.description ? (
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            {c.description}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          variant={isSelected ? "primary" : "outline"}
+                          size="touch"
+                          onClick={() => setSelectedCaseId(isSelected ? null : c.id)}
+                        >
+                          <span>{isSelected ? "Hide Snapshots" : "Snapshots & Exports"}</span>
+                        </Button>
+                        {c.status === "open" ? (
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: `Seal eDiscovery case "${c.name}"?`,
+                                description:
+                                  "Sealing locks the case metadata and marks its evidence chain ready for external review.",
+                                confirmLabel: "Seal Case",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleCaseStatus(c, "sealed"),
+                              })
+                            }
+                          >
+                            <span>Seal</span>
+                          </Button>
+                        ) : null}
+                        {c.status !== "closed" ? (
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            onClick={() =>
+                              setConfirmRequest({
+                                title: `Close eDiscovery case "${c.name}"?`,
+                                description:
+                                  "Closed cases cannot capture new message snapshots. Existing exports remain downloadable until destroyed.",
+                                confirmLabel: "Close Case",
+                                confirmVariant: "destructive",
+                                onConfirm: () => handleCaseStatus(c, "closed"),
+                              })
+                            }
+                          >
+                            <span>Close</span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {isSelected ? (
+                      <div className="space-y-3 rounded-lg border border-border bg-background p-3">
+                        <form
+                          onSubmit={handleCreateSnapshot}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+                        >
+                          <Input
+                            label="Snapshot query filter (optional)"
+                            placeholder="invoice OR wire"
+                            value={snapQuery}
+                            onChange={(e) => setSnapQuery(e.target.value)}
+                            containerClassName="sm:col-span-2"
+                          />
+                          <div className="flex items-end">
+                            <Button
+                              type="submit"
+                              variant="primary"
+                              size="touch"
+                              className="w-full"
+                              disabled={c.status === "closed"}
+                            >
+                              <Plus className="size-4" aria-hidden="true" />
+                              <span>Create Snapshot</span>
+                            </Button>
+                          </div>
+                        </form>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Select
+                            label="Export format"
+                            value={exportFormat}
+                            onChange={(e) =>
+                              setExportFormat(e.target.value as "ndjson" | "mbox" | "eml")
+                            }
+                            className="max-w-36"
+                          >
+                            <option value="ndjson">NDJSON</option>
+                            <option value="mbox">MBOX</option>
+                            <option value="eml">EML</option>
+                          </Select>
+                        </div>
+
+                        {caseSnapshots.length > 0 ? (
+                          <div className="space-y-1.5">
+                            <p className="font-semibold text-foreground">
+                              Snapshots ({caseSnapshots.length})
+                            </p>
+                            {caseSnapshots.map((s) => (
+                              <div
+                                key={s.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
+                              >
+                                <span>
+                                  <code className="font-mono">{s.id}</code> · {s.messageCount}{" "}
+                                  messages {s.queryText ? `· "${s.queryText}"` : ""}
+                                </span>
+                                <Button
+                                  variant="outline"
+                                  size="touch"
+                                  onClick={() => void handleCreateExport(s.id)}
+                                >
+                                  <Download className="size-3.5" aria-hidden="true" />
+                                  <span>Create Export</span>
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {caseExports.length > 0 ? (
+                          <div className="space-y-1.5">
+                            <p className="font-semibold text-foreground">
+                              Exports ({caseExports.length})
+                            </p>
+                            {caseExports.map((exp) => (
+                              <div
+                                key={exp.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/20 px-2.5 py-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Badge tone="primary">{exp.format.toUpperCase()}</Badge>
+                                  <Badge tone={exp.status === "ready" ? "success" : "neutral"}>
+                                    {exp.status}
+                                  </Badge>
+                                  <span className="font-mono text-[11px]">
+                                    {exp.messageCount} msgs · {formatBytes(exp.sizeBytes)}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {exp.status === "ready" ? (
+                                    <a
+                                      href={`/api/v1/compliance/ediscovery/exports/${encodeURIComponent(exp.id)}/download`}
+                                      download={`ediscovery-${exp.id}.${exp.format}`}
+                                      className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
+                                    >
+                                      <Download className="size-3.5" aria-hidden="true" />
+                                      <span>Download</span>
+                                    </a>
+                                  ) : null}
+                                  {exp.status !== "destroyed" ? (
+                                    <Button
+                                      variant="destructive"
+                                      size="touch"
+                                      aria-label={`Destroy eDiscovery export ${exp.id}`}
+                                      onClick={() =>
+                                        setConfirmRequest({
+                                          title: `Destroy export ${exp.id}?`,
+                                          description:
+                                            "Permanently deletes this exported archive from cloud storage. You will need to regenerate it from a snapshot if needed later.",
+                                          confirmLabel: "Destroy Export",
+                                          confirmVariant: "destructive",
+                                          onConfirm: () => handleDestroyExport(exp),
+                                        })
+                                      }
+                                    >
+                                      <Trash2 className="size-3.5" aria-hidden="true" />
+                                      <span>Destroy Export</span>
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <Disclosure
+            label="New eDiscovery case"
+            summary={pluralize(ediscoveryCases.length, "case")}
+          >
+            <form onSubmit={handleCreateCase} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Input
+                label="Case name"
+                required
+                placeholder="2026 Audit Investigation"
+                value={caseName}
+                onChange={(e) => setCaseName(e.target.value)}
+              />
+              <Select
+                label="Custodian mailbox"
+                value={caseCustodianId}
+                onChange={(e) => setCaseCustodianId(e.target.value)}
+              >
+                {mailboxes.length === 0 ? <option value="">No mailboxes</option> : null}
+                {mailboxes.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.primaryAddress}
+                  </option>
+                ))}
+              </Select>
+              <Input
+                label="Description"
+                placeholder="Scope notes"
+                value={caseDesc}
+                onChange={(e) => setCaseDesc(e.target.value)}
+              />
+              <div className="flex items-end">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="touch"
+                  className="w-full"
+                  disabled={!caseCustodianId}
+                >
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>Create Case</span>
+                </Button>
+              </div>
+            </form>
+          </Disclosure>
+        </Card>
+      </div>
+
+      {/* Position #5: Encrypted Backups */}
+      <Card className="space-y-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Database className="size-4 text-primary" aria-hidden="true" />
+              Encrypted Backups &amp; Restore Dry-Run
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Encrypted workspace backups stored in cloud storage with automatic GDPR deletion
+              replay on restore.
+            </p>
+          </div>
+          <Button
+            variant="primary"
+            size="touch"
+            disabled={backupBusy}
+            onClick={() => void handleCreateBackup()}
+          >
+            <Plus className="size-4" aria-hidden="true" />
+            <span>Create Backup</span>
+          </Button>
+        </div>
+
+        {restoreSummary ? (
+          <div className="rounded-lg border border-state-success/30 bg-state-success-bg p-3 text-xs text-foreground">
+            {restoreSummary}
+          </div>
+        ) : null}
+
+        {backupRuns.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No backup snapshots recorded yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {backupRuns.slice(0, 6).map((run) => (
+              <div
+                key={run.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono font-semibold text-foreground">{run.id}</span>
+                    <Badge tone={run.status === "verified" ? "success" : "info"}>
+                      {run.status}
+                    </Badge>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {run.rowCount} rows · {run.chunkCount} chunks · {formatBytes(run.totalBytes)}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {run.status === "completed" || run.status === "verified" ? (
+                    <Button
+                      variant="primary"
+                      size="touch"
+                      disabled={backupBusy}
+                      onClick={() => handleStartBackupDownload(run)}
+                    >
+                      <Download className="size-3.5" aria-hidden="true" />
+                      <span>Download Backup</span>
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    disabled={backupBusy}
+                    onClick={() => void handleVerifyBackup(run)}
+                  >
+                    <span>Verify</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    disabled={backupBusy}
+                    onClick={() => void handleRestoreDryRun(run)}
+                  >
+                    <span>Restore Dry-Run</span>
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {backupSchedule ? (
+          <Disclosure
+            label="Automated backup schedule"
+            summary={
+              backupSchedule.enabled
+                ? `${backupSchedule.cadence} at ${backupSchedule.hourUtc}:00 UTC · retain ${backupSchedule.retentionCount}`
+                : "Disabled"
+            }
+          >
+            <form onSubmit={handleSaveBackupSchedule} className="space-y-2.5">
               <Switch
                 checked={backupSchedule.enabled}
                 onCheckedChange={(enabled) =>
                   setBackupSchedule((prev) => (prev ? { ...prev, enabled } : prev))
                 }
-                label="Automated backup schedule"
+                label="Enable automated backups"
               />
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                 <Select
@@ -11364,9 +12355,9 @@ function ComplianceOpsAdminTab({
                     )
                   }
                 >
-                  <option value="daily">daily</option>
-                  <option value="weekly">weekly</option>
-                  <option value="monthly">monthly</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
                 </Select>
                 <Input
                   label="Hour (UTC)"
@@ -11409,230 +12400,308 @@ function ComplianceOpsAdminTab({
                   }
                 />
                 <div className="flex items-end">
-                  <Button type="submit" variant="outline" size="touch" className="w-full">
-                    <span>Save</span>
+                  <Button type="submit" variant="primary" size="touch" className="w-full">
+                    <span>Save Backup Schedule</span>
                   </Button>
                 </div>
               </div>
             </form>
-          ) : null}
+          </Disclosure>
+        ) : null}
+      </Card>
 
-          {backupRuns.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No backup snapshots recorded yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {backupRuns.slice(0, 6).map((run) => (
-                <div
-                  key={run.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono font-semibold text-foreground">{run.id}</span>
-                      <Badge tone={run.status === "verified" ? "success" : "info"}>
-                        {run.status}
-                      </Badge>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      {run.rowCount} rows · {run.chunkCount} chunks · {formatBytes(run.totalBytes)}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {run.status === "completed" || run.status === "verified" ? (
-                      <Button
-                        variant="primary"
-                        size="touch"
-                        disabled={backupBusy}
-                        onClick={() => handleStartBackupDownload(run)}
-                      >
-                        <Download className="size-3.5" aria-hidden="true" />
-                        <span>Download Backup</span>
-                      </Button>
-                    ) : null}
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      disabled={backupBusy}
-                      onClick={() => void handleVerifyBackup(run)}
-                    >
-                      <span>Verify</span>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      disabled={backupBusy}
-                      onClick={() => void handleRestoreDryRun(run)}
-                    >
-                      <span>Restore Dry-Run</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-
-        <Card className="space-y-4 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <Search className="size-4 text-primary" aria-hidden="true" />
-                FTS5 A/B Search Index
-              </h3>
+      {/* Position #6: Secondary Compliance & Infrastructure Operations (Layer 2 Disclosures) */}
+      <div className="space-y-3">
+        <Disclosure
+          label="Immutable mail journal (WORM)"
+          summary={`${settings?.wormJournalingEnabled ? "Enabled" : "Disabled"} · ${pluralize(wormEntries.length, "entry", "entries")}`}
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-muted-foreground">
-                Zero-downtime blue/green FTS5 slot rebuild for full-text mail search.
+                Tamper-evident encrypted copy of inbound and outbound mail with chained SHA-256
+                manifest hashes.
               </p>
-            </div>
-            <Button
-              variant="primary"
-              size="touch"
-              disabled={rebuildingFts}
-              onClick={() => void handleRebuildFts()}
-            >
-              <RefreshCw className="size-4" aria-hidden="true" />
-              <span>{rebuildingFts ? "Rebuilding…" : "Rebuild Index"}</span>
-            </Button>
-          </div>
-          {ftsStatus ? (
-            <div className="space-y-3 text-xs">
-              <div className="flex flex-wrap gap-2">
-                <Badge tone="success">Active slot: {ftsStatus.activeSlot.toUpperCase()}</Badge>
-                <Badge tone="neutral">Indexed docs: {ftsStatus.indexedCount}</Badge>
-                {ftsStatus.rebuildingSlot ? (
-                  <Badge tone="warning">Rebuilding: {ftsStatus.rebuildingSlot.toUpperCase()}</Badge>
-                ) : null}
-                <Badge tone="neutral">
-                  Last rebuilt: {shortTimestamp(ftsStatus.lastRebuiltAt)}
-                </Badge>
-              </div>
-              {ftsStatus.recentJobs.length > 0 ? (
-                <div className="space-y-1.5">
-                  {ftsStatus.recentJobs.slice(0, 5).map((job) => (
-                    <div
-                      key={job.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-2"
-                    >
-                      <span className="font-mono">
-                        Slot {job.targetSlot.toUpperCase()} · {job.processedCount}/{job.totalCount}
-                      </span>
-                      <Badge tone={job.status === "completed" ? "success" : "warning"}>
-                        {job.status}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">FTS5 index status unavailable.</p>
-          )}
-        </Card>
-      </div>
-
-      {/* Runtime Workspace Branding & Quota Defaults */}
-      <Card className="space-y-4 p-4">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <Palette className="size-4 text-primary" aria-hidden="true" />
-            Runtime Workspace Branding, Logo & Quota Defaults
-          </h3>
-          <p className="text-xs text-muted-foreground">
-            Update workspace display name, primary domain, custom raster logo (PNG/JPEG/WebP/GIF),
-            and default outbound sending &amp; mailbox storage quotas.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-border bg-muted/20 p-3">
-          <div className="flex size-12 items-center justify-center overflow-hidden rounded-lg border border-border bg-background">
-            {settings?.logoR2Key ? (
-              <img
-                src={`/api/v1/branding/logo?v=${logoVersion}`}
-                alt="Workspace branding logo"
-                className="size-full object-contain"
+              <Switch
+                checked={Boolean(settings?.wormJournalingEnabled)}
+                disabled={savingSettings || !settings}
+                aria-label="Enable WORM Journaling"
+                onCheckedChange={(checked) =>
+                  void patchWorkspaceSettings(
+                    { wormJournalingEnabled: checked },
+                    `WORM journaling ${checked ? "enabled" : "disabled"}.`,
+                  )
+                }
               />
+            </div>
+            {wormEntries.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No journal entries recorded yet.</p>
             ) : (
-              <Palette className="size-5 text-muted-foreground" aria-hidden="true" />
+              <div className="space-y-1.5 text-xs">
+                {wormEntries.slice(0, 8).map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={entry.direction === "inbound" ? "info" : "primary"}>
+                        {entry.direction}
+                      </Badge>
+                      <span className="font-mono text-[11px] text-foreground">
+                        {entry.manifestHash.slice(0, 16)}…
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      {formatBytes(entry.sizeBytes)} · {shortTimestamp(entry.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
-          <div className="min-w-0 flex-1 text-xs">
-            <p className="font-semibold text-foreground">
-              {settings?.logoR2Key ? "Custom logo active" : "Default Tower branding"}
-            </p>
-            <p className="text-muted-foreground">
-              Max 2 MiB raster image. SVG is rejected server-side for XSS safety.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent">
-              <Upload className="size-4" aria-hidden="true" />
-              <span>Upload Logo</span>
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                className="sr-only"
-                onChange={(e) => void handleLogoUpload(e)}
-              />
-            </label>
-            {settings?.logoR2Key ? (
-              <Button variant="destructive" size="touch" onClick={() => void handleDeleteLogo()}>
-                <Trash2 className="size-3.5" aria-hidden="true" />
-                <span>Remove Logo</span>
-              </Button>
-            ) : null}
-          </div>
-        </div>
+        </Disclosure>
 
-        <form onSubmit={handleSaveBrandingAndQuotas} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <Input
-              label="Workspace application name"
-              required
-              value={brandAppName}
-              onChange={(e) => setBrandAppName(e.target.value)}
-            />
-            <Input
-              label="Primary domain"
-              placeholder="mail.flycockpit.app"
-              value={brandDomain}
-              onChange={(e) => setBrandDomain(e.target.value)}
-            />
+        <Disclosure
+          label="Encryption key rotation (KEK)"
+          summary={kekVersions[0]?.versionId ?? "kek_v1 (active)"}
+        >
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-muted-foreground">
+                Re-encrypt mailbox keys using the next master encryption key version with zero
+                downtime.
+              </p>
+              <Button
+                variant="destructive"
+                size="touch"
+                disabled={rotatingKek}
+                onClick={() =>
+                  setConfirmRequest({
+                    title: "Rotate workspace encryption key (KEK)?",
+                    description:
+                      "Mailbox data encryption keys will be re-wrapped under a new master key version with zero downtime.",
+                    consequences: [
+                      "A new active key version will be created and applied across all mailboxes.",
+                      "The rotation event is permanently recorded in the audit log.",
+                    ],
+                    confirmLabel: "Rotate Encryption Key",
+                    confirmVariant: "destructive",
+                    onConfirm: () => handleRotateKek(),
+                  })
+                }
+              >
+                <RotateCw className="size-4" aria-hidden="true" />
+                <span>{rotatingKek ? "Rotating…" : "Rotate KEK"}</span>
+              </Button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {kekVersions.length === 0 ? (
+                <Badge tone="neutral">kek_v1 (default)</Badge>
+              ) : (
+                kekVersions.map((v) => (
+                  <Badge key={v.versionId} tone={v.status === "active" ? "success" : "neutral"}>
+                    {v.versionId} ({v.status})
+                  </Badge>
+                ))
+              )}
+            </div>
+            {kekJobs.length > 0 ? (
+              <div className="space-y-1.5">
+                {kekJobs.slice(0, 5).map((job) => (
+                  <div
+                    key={job.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-2"
+                  >
+                    <span className="font-mono text-foreground">
+                      {job.fromVersion} → {job.toVersion} ({job.rotatedMailboxes}/
+                      {job.totalMailboxes})
+                    </span>
+                    <Badge tone={job.status === "completed" ? "success" : "warning"}>
+                      {job.status}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-muted-foreground">No key rotation jobs recorded yet.</p>
+            )}
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Input
-              label="Send limit / minute"
-              type="number"
-              min={1}
-              value={limitMin}
-              onChange={(e) => setLimitMin(e.target.value)}
-            />
-            <Input
-              label="Send limit / hour"
-              type="number"
-              min={1}
-              value={limitHour}
-              onChange={(e) => setLimitHour(e.target.value)}
-            />
-            <Input
-              label="Send limit / day"
-              type="number"
-              min={1}
-              value={limitDay}
-              onChange={(e) => setLimitDay(e.target.value)}
-            />
-            <Input
-              label="Default storage quota (MiB)"
-              type="number"
-              min={10}
-              value={quotaMb}
-              onChange={(e) => setQuotaMb(e.target.value)}
-            />
+        </Disclosure>
+
+        <Disclosure
+          label="Mail search index status & rebuild (FTS5)"
+          summary={ftsStatus ? `${ftsStatus.indexedCount} indexed docs` : "Status unavailable"}
+        >
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-muted-foreground">
+                Rebuild the full-text mail search index with zero downtime using blue/green index
+                slots.
+              </p>
+              <Button
+                variant="primary"
+                size="touch"
+                disabled={rebuildingFts}
+                onClick={() => void handleRebuildFts()}
+              >
+                <RefreshCw className="size-4" aria-hidden="true" />
+                <span>{rebuildingFts ? "Rebuilding…" : "Rebuild Index"}</span>
+              </Button>
+            </div>
+            {ftsStatus ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap gap-2">
+                  <Badge tone="success">Active slot: {ftsStatus.activeSlot.toUpperCase()}</Badge>
+                  <Badge tone="neutral">Indexed docs: {ftsStatus.indexedCount}</Badge>
+                  {ftsStatus.rebuildingSlot ? (
+                    <Badge tone="warning">
+                      Rebuilding: {ftsStatus.rebuildingSlot.toUpperCase()}
+                    </Badge>
+                  ) : null}
+                  <Badge tone="neutral">
+                    Last rebuilt: {shortTimestamp(ftsStatus.lastRebuiltAt)}
+                  </Badge>
+                </div>
+                {ftsStatus.recentJobs.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {ftsStatus.recentJobs.slice(0, 5).map((job) => (
+                      <div
+                        key={job.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-2"
+                      >
+                        <span className="font-mono">
+                          Slot {job.targetSlot.toUpperCase()} · {job.processedCount}/
+                          {job.totalCount}
+                        </span>
+                        <Badge tone={job.status === "completed" ? "success" : "warning"}>
+                          {job.status}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-muted-foreground">Search index status unavailable.</p>
+            )}
           </div>
-          <Button type="submit" variant="primary" size="touch" disabled={savingSettings}>
-            <Check className="size-4" aria-hidden="true" />
-            <span>{savingSettings ? "Saving…" : "Save Branding & Quotas"}</span>
-          </Button>
-        </form>
-      </Card>
+        </Disclosure>
+
+        <Disclosure
+          label="Workspace branding, logo & quota defaults"
+          summary={brandAppName || "Default Tower branding"}
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Update workspace display name, primary domain, custom raster logo (PNG, JPEG, WebP, or
+              GIF), and default outbound sending &amp; mailbox storage quotas.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 rounded-lg border border-border bg-background p-3">
+              <div className="flex size-12 items-center justify-center overflow-hidden rounded-lg border border-border bg-muted/30">
+                {settings?.logoR2Key ? (
+                  <img
+                    src={`/api/v1/branding/logo?v=${logoVersion}`}
+                    alt="Workspace branding logo"
+                    className="size-full object-contain"
+                  />
+                ) : (
+                  <Palette className="size-5 text-muted-foreground" aria-hidden="true" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1 text-xs">
+                <p className="font-semibold text-foreground">
+                  {settings?.logoR2Key ? "Custom logo active" : "Default Tower branding"}
+                </p>
+                <p className="text-muted-foreground">
+                  PNG, JPEG, WebP, or GIF up to 2 MB (SVG is not allowed for security).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-input bg-background px-3.5 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-accent">
+                  <Upload className="size-4" aria-hidden="true" />
+                  <span>Upload Logo</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="sr-only"
+                    onChange={(e) => void handleLogoUpload(e)}
+                  />
+                </label>
+                {settings?.logoR2Key ? (
+                  <Button
+                    variant="destructive"
+                    size="touch"
+                    onClick={() =>
+                      setConfirmRequest({
+                        title: "Remove custom workspace logo?",
+                        description:
+                          "The workspace header and sign-in pages will revert to the default Cockpit Tower logo.",
+                        confirmLabel: "Remove Logo",
+                        confirmVariant: "destructive",
+                        onConfirm: () => handleDeleteLogo(),
+                      })
+                    }
+                  >
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                    <span>Remove Logo</span>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveBrandingAndQuotas} className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <Input
+                  label="Workspace application name"
+                  required
+                  value={brandAppName}
+                  onChange={(e) => setBrandAppName(e.target.value)}
+                />
+                <Input
+                  label="Primary domain"
+                  placeholder="mail.flycockpit.app"
+                  value={brandDomain}
+                  onChange={(e) => setBrandDomain(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Input
+                  label="Send limit / minute"
+                  type="number"
+                  min={1}
+                  value={limitMin}
+                  onChange={(e) => setLimitMin(e.target.value)}
+                />
+                <Input
+                  label="Send limit / hour"
+                  type="number"
+                  min={1}
+                  value={limitHour}
+                  onChange={(e) => setLimitHour(e.target.value)}
+                />
+                <Input
+                  label="Send limit / day"
+                  type="number"
+                  min={1}
+                  value={limitDay}
+                  onChange={(e) => setLimitDay(e.target.value)}
+                />
+                <Input
+                  label="Default storage quota (MB)"
+                  type="number"
+                  min={10}
+                  value={quotaMb}
+                  onChange={(e) => setQuotaMb(e.target.value)}
+                />
+              </div>
+              <Button type="submit" variant="primary" size="touch" disabled={savingSettings}>
+                <Check className="size-4" aria-hidden="true" />
+                <span>{savingSettings ? "Saving…" : "Save Branding & Quotas"}</span>
+              </Button>
+            </form>
+          </div>
+        </Disclosure>
+      </div>
 
       <StepUpVerificationModal
         open={backupStepUpOpen}
@@ -11655,6 +12724,8 @@ function ComplianceOpsAdminTab({
         }}
         onNotify={onNotify}
       />
+
+      <ConfirmActionModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </div>
   );
 }
@@ -11724,6 +12795,14 @@ export function AppsAdminView({
   }, [mode, adminTab, refreshDirectory]);
 
   if (mode === "apps") {
+    const hasPasskey = mfaMethods.includes("passkey");
+    const hasAnyMfa = mfaMethods.length > 0;
+    const mfaBadge = hasPasskey
+      ? { tone: "success" as const, label: "Passkey Ready" }
+      : hasAnyMfa
+        ? { tone: "info" as const, label: "MFA Active · Add Passkey" }
+        : { tone: "warning" as const, label: "MFA Recommended" };
+
     return (
       <div className="min-w-0 space-y-5 pb-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -11737,11 +12816,11 @@ export function AppsAdminView({
             />
             <div className="min-w-0">
               <h2 className="text-lg font-semibold tracking-tight text-foreground">
-                Apps & Identity Provider (OIDC / SAML 2.0)
+                Single Sign-On &amp; App Launcher
               </h2>
               <p className="text-sm text-muted-foreground">
-                Use Cockpit Tower as your organization's Authentik / Okta-style SSO hub across the
-                FlyCockpit suite and external SAML / OIDC apps.
+                Launch connected workspace apps and manage OIDC and SAML 2.0 single sign-on across
+                your organization.
               </p>
             </div>
           </div>
@@ -11750,13 +12829,20 @@ export function AppsAdminView({
         {/* Enrolled 2FA & Passwordless Factors */}
         <Card className="p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
               <h3 className="text-sm font-semibold text-foreground">
-                Enrolled 2FA & Passwordless Factors
+                Enrolled 2FA &amp; Passwordless Factors
               </h3>
+              <Badge tone={mfaBadge.tone}>{mfaBadge.label}</Badge>
             </div>
-            <Badge tone="success">Phishing-resistant ready</Badge>
+            <a
+              href={buildWorkspacePath({ section: "settings", settingsTab: "security" })}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-input bg-background px-3.5 text-xs font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Shield className="size-3.5 text-primary" aria-hidden="true" />
+              <span>Manage in Security Settings</span>
+            </a>
           </div>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/40 p-3">
@@ -11764,7 +12850,7 @@ export function AppsAdminView({
               <div>
                 <p className="text-sm font-medium text-foreground">Passkeys (WebAuthn)</p>
                 <p className="text-xs text-muted-foreground">
-                  {mfaMethods.includes("passkey") ? "Enrolled · Touch ID / FIDO2" : "Not enrolled"}
+                  {hasPasskey ? "Enrolled · Touch ID / FIDO2" : "Not enrolled"}
                 </p>
               </div>
             </div>
@@ -11800,18 +12886,12 @@ export function AppsAdminView({
           onNotify={onNotify}
         />
 
-        {/* Live Federation & Developer Endpoints */}
-        <Card className="p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <KeyRound className="size-4 text-primary" aria-hidden="true" />
-              <h3 className="text-sm font-semibold text-foreground">
-                Live IdP Federation & Developer Endpoints
-              </h3>
-            </div>
-            <Badge tone="neutral">OIDC · SAML 2.0 · OpenAPI 3.1</Badge>
-          </div>
-          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Live Federation & Developer Endpoints (Layer 2 Disclosure) */}
+        <Disclosure
+          label="Identity provider metadata & endpoints"
+          summary="OIDC · SAML 2.0 · OpenAPI 3.1"
+        >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {[
               {
                 label: "OIDC Discovery",
@@ -11824,26 +12904,44 @@ export function AppsAdminView({
             ].map((ep) => {
               const EpIcon = ep.icon;
               return (
-                <a
+                <div
                   key={ep.path}
-                  href={ep.path}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+                  className="flex min-h-11 items-center gap-1 rounded-lg border border-border bg-background pe-1"
                 >
-                  <span className="flex min-w-0 items-center gap-2 truncate">
-                    <EpIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                    <span className="truncate">{ep.label}</span>
-                  </span>
-                  <ExternalLink
-                    className="size-3.5 shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                </a>
+                  <a
+                    href={ep.path}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex min-h-11 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-3 text-xs font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent"
+                  >
+                    <span className="flex min-w-0 items-center gap-2 truncate">
+                      <EpIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                      <span className="truncate">{ep.label}</span>
+                    </span>
+                    <ExternalLink
+                      className="size-3.5 shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                  </a>
+                  <Button
+                    variant="ghost"
+                    size="icon-touch"
+                    aria-label={`Copy ${ep.label} URL`}
+                    onClick={() => {
+                      const fullUrl =
+                        typeof window !== "undefined"
+                          ? `${window.location.origin}${ep.path}`
+                          : ep.path;
+                      void copyToClipboard(fullUrl, `${ep.label} URL`, onNotify);
+                    }}
+                  >
+                    <Copy className="size-3.5" aria-hidden="true" />
+                  </Button>
+                </div>
               );
             })}
           </div>
-        </Card>
+        </Disclosure>
       </div>
     );
   }
@@ -11852,10 +12950,10 @@ export function AppsAdminView({
     <div className="min-w-0 space-y-5 pb-4">
       <SectionHeader
         title="Admin, Deliverability & Compliance Console"
-        description="Live Cloudflare runtime health, users & shared mailboxes, domain DNS & outbound transports, enterprise SSO/SCIM/SIEM security, DLP, retention, WORM, eDiscovery, GDPR/DSAR, backups, and hash-chained audit logs."
+        description="Manage workspace health, users, mailboxes, mail delivery, security, and compliance."
       />
 
-      <Tabs label="Admin console sections">
+      <Tabs label="Admin console sections" className="flex-wrap">
         <a
           role="tab"
           aria-selected={adminTab === "overview"}
@@ -11871,7 +12969,7 @@ export function AppsAdminView({
           )}
         >
           <Server className="size-4" aria-hidden="true" />
-          <span>Apps & Overview</span>
+          <span>Overview</span>
         </a>
         <a
           role="tab"
@@ -11888,7 +12986,7 @@ export function AppsAdminView({
           )}
         >
           <Users className="size-4" aria-hidden="true" />
-          <span>Users & Groups</span>
+          <span>Users &amp; Groups</span>
         </a>
         <a
           role="tab"
@@ -11922,7 +13020,7 @@ export function AppsAdminView({
           )}
         >
           <Globe className="size-4" aria-hidden="true" />
-          <span>Domains & Deliverability</span>
+          <span>Domains &amp; Mail</span>
         </a>
         <a
           role="tab"
@@ -11939,7 +13037,7 @@ export function AppsAdminView({
           )}
         >
           <Shield className="size-4" aria-hidden="true" />
-          <span>Identity & Security</span>
+          <span>Security</span>
         </a>
         <a
           role="tab"
@@ -11956,7 +13054,7 @@ export function AppsAdminView({
           )}
         >
           <ShieldAlert className="size-4" aria-hidden="true" />
-          <span>Compliance & DLP</span>
+          <span>Compliance &amp; DLP</span>
           {pendingDlpBadge > 0 ? (
             <Badge tone="warning" className="ms-1">
               {pendingDlpBadge}
@@ -11997,7 +13095,7 @@ export function AppsAdminView({
       ) : adminTab === "domains" ? (
         <DomainsDeliverabilityAdminTab onNotify={onNotify} onRefreshAdmin={onRefresh} />
       ) : adminTab === "security" ? (
-        <IdentitySecurityAdminTab onNotify={onNotify} />
+        <IdentitySecurityAdminTab workspaceGroups={workspaceGroups} onNotify={onNotify} />
       ) : (
         <ComplianceOpsAdminTab
           currentUserId={currentUserId}
