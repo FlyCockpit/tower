@@ -1201,7 +1201,7 @@ async function runScenario9(baseUrl) {
   // 2. Navigate to /contacts -> create a contact card via towerRpc.contacts.cards.create -> reload & verify
   ab(["open", `${baseUrl}/contacts`]);
   await waitForBodyText("Contacts & Address Books", "Contacts view heading");
-  await waitForBodyText("Personal", "Personal address book loaded");
+  await waitForBodyText("New Card", "Personal address book loaded with New Card action");
 
   ab(["find", "role", "button", "click", "--name", "New Card"]);
   await waitForCondition("Boolean(document.querySelector('input[placeholder=\"Elena Vance\"]'))", {
@@ -1247,7 +1247,9 @@ async function runScenario9(baseUrl) {
   // 4. Groups & Teams Admin UI (/admin/users) -> create "Platform Team" -> verify persistence & SSO App Picker (/apps)
   const E2E_GROUP_NAME = "Platform Team";
   ab(["open", `${baseUrl}/admin/users`]);
+  await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
   await waitForBodyText("Groups & Teams", "Groups & Teams card on /admin/users");
+  await waitForBodyText(ADMIN_EMAIL, "Admin users list loaded before clicking New Group / Team");
   ab(["find", "role", "button", "click", "--name", "New Group / Team"]);
   await waitForBodyText("Create Group / Team", "Create Group / Team modal");
   ab(["find", "label", "Group / Team name", "fill", E2E_GROUP_NAME]);
@@ -1258,6 +1260,7 @@ async function runScenario9(baseUrl) {
   await waitForBodyText(E2E_GROUP_NAME, "Platform Team persisted after reload");
 
   ab(["open", `${baseUrl}/apps`]);
+  await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
   await waitForBodyText("Register OIDC / SAML App", "Apps view with Register button");
   ab(["find", "role", "button", "click", "--name", "Register OIDC / SAML App"]);
   await waitForBodyText(

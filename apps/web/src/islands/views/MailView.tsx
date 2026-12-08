@@ -33,6 +33,7 @@ import {
   MailOpen,
   MapPin,
   MessagesSquare,
+  MoreHorizontal,
   Paperclip,
   PenSquare,
   Plus,
@@ -888,6 +889,7 @@ export function MailView({
   const [bulkFolderTarget, setBulkFolderTarget] = useState("");
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
   const [purgeTargetIds, setPurgeTargetIds] = useState<string[] | null>(null);
+  const [purgeActionKind, setPurgeActionKind] = useState<"bulk" | "empty-trash" | "single">("bulk");
   const [purgingSingleId, setPurgingSingleId] = useState<string | null>(null);
   const [legalHoldWarning, setLegalHoldWarning] = useState<string | null>(null);
 
@@ -910,12 +912,15 @@ export function MailView({
   const [draftsLoading, setDraftsLoading] = useState(false);
   const [selectedDraftId, setSelectedDraftId] = useState<string | null>(null);
   const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
+  const [pendingDeleteDraft, setPendingDeleteDraft] = useState<SavedDraftItem | null>(null);
 
   const [spamPanelOpen, setSpamPanelOpen] = useState(false);
   const [unsubscribeModalUrl, setUnsubscribeModalUrl] = useState<string | null>(null);
   const [blockedSenders, setBlockedSenders] = useState<Record<string, boolean>>({});
   const [blockingSender, setBlockingSender] = useState(false);
+  const [pendingBlockSender, setPendingBlockSender] = useState<MailMessageView | null>(null);
 
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [labelPopoverOpen, setLabelPopoverOpen] = useState(false);
   const [mailboxLabels, setMailboxLabels] = useState<MailLabelView[]>([]);
   const [newLabelInput, setNewLabelInput] = useState("");
@@ -972,6 +977,7 @@ export function MailView({
   const attemptedCidImagesRef = useRef<Set<string>>(new Set());
   const fetchedRsvpIdsRef = useRef<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (typeof conversationViewEnabled === "boolean") {
@@ -1752,6 +1758,7 @@ export function MailView({
       if (e.key === "Escape") {
         setSenderPopoverMsgId(null);
         setLabelPopoverOpen(false);
+        setMoreMenuOpen(false);
         return;
       }
       if (!keyboardShortcutsEnabled) return;
@@ -1828,6 +1835,18 @@ export function MailView({
     updateMessageFlags,
     keyboardShortcutsEnabled,
   ]);
+
+  useEffect(() => {
+    if (!moreMenuOpen && !labelPopoverOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+        setLabelPopoverOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [moreMenuOpen, labelPopoverOpen]);
 
   const visibleIdSet = new Set(filtered.map((m) => m.id));
   const activeBulkIds = selectedBulkIds.filter((id) => visibleIdSet.has(id));
@@ -2332,7 +2351,7 @@ export function MailView({
       }
 
       if (res.status === 404 || res.status === 503) {
-        const fallbackMsg = `Demo attachment "${att.filename}" is metadata-only (not stored in R2 yet).`;
+        const fallbackMsg = `Demo attachment "${att.filename}" is a preview placeholder and cannot be downloaded.`;
         showBriefNotice(fallbackMsg);
         onNotify?.(fallbackMsg, "info");
         return;
@@ -2399,13 +2418,11 @@ export function MailView({
         {hasBlockedRemoteImages &&
           (!allowRemote ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-state-info/30 bg-state-info-bg px-3.5 py-2.5 text-xs text-foreground">
-              <span>
-                Remote images are blocked by default to prevent tracking pixels. Load via Tower
-                SSRF-safe raster proxy?
-              </span>
+              <span>External images are blocked to protect your privacy.</span>
               <Button
                 variant="outline"
                 size="sm"
+                className="h-auto min-h-11 sm:min-h-9"
                 onClick={() =>
                   setShowRemoteImagesFor((prev) => ({
                     ...prev,
@@ -2413,7 +2430,7 @@ export function MailView({
                   }))
                 }
               >
-                Load remote images via Tower proxy
+                Show images
               </Button>
             </div>
           ) : (
@@ -2421,14 +2438,14 @@ export function MailView({
               <span className="flex items-center gap-2">
                 <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>
-                  Remote images proxied via{" "}
-                  <code className="font-mono">/api/v1/mail/remote-image</code> with no cookies or
-                  referrer leaked.
+                  External images are loaded privately through Tower without sharing your IP or
+                  cookies.
                 </span>
               </span>
               <Button
                 variant="ghost"
                 size="sm"
+                className="h-auto min-h-11 sm:min-h-9"
                 onClick={() =>
                   setShowRemoteImagesFor((prev) => ({
                     ...prev,
@@ -2436,7 +2453,7 @@ export function MailView({
                   }))
                 }
               >
-                Block images
+                Hide images
               </Button>
             </div>
           ))}
@@ -2543,6 +2560,11 @@ export function MailView({
   const canLoadMore = isSearching ? Boolean(searchNextCursor) : Boolean(hasMore && onLoadMore);
   const isCurrentlyLoadingMore = isSearching ? searchLoadingMore : loadingMore;
   const effectivePurgeIds = purgeTargetIds ?? activeBulkIds;
+  const singlePurgeMessage =
+    effectivePurgeIds.length === 1
+      ? (messages.find((m) => m.id === effectivePurgeIds[0]) ??
+        (activeMessage?.id === effectivePurgeIds[0] ? activeMessage : null))
+      : null;
 
   function renderSenderTriggerAndPopover(msg: MailMessageView) {
     const popoverOpen = senderPopoverMsgId === msg.id;
@@ -2583,6 +2605,7 @@ export function MailView({
               <button
                 type="button"
                 aria-label="Close sender popover"
+                title="Close sender popover"
                 onClick={() => setSenderPopoverMsgId(null)}
                 className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
               >
@@ -2671,6 +2694,7 @@ export function MailView({
                   setMobileShowReader(false);
                   setSpamPanelOpen(false);
                   setLabelPopoverOpen(false);
+                  setMoreMenuOpen(false);
                   setSenderPopoverMsgId(null);
                 }}
                 className={cn(
@@ -2760,6 +2784,7 @@ export function MailView({
           <button
             type="button"
             aria-label="Dismiss legal hold warning"
+            title="Dismiss legal hold warning"
             onClick={() => setLegalHoldWarning(null)}
             className="inline-flex size-8 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
           >
@@ -2820,6 +2845,7 @@ export function MailView({
           <button
             type="button"
             aria-label="Dismiss notice"
+            title="Dismiss notice"
             onClick={() => setStatusNotice(null)}
             className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
           >
@@ -2853,7 +2879,7 @@ export function MailView({
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search mail…"
                 aria-label="Search mail"
-                className="min-h-11 w-full rounded-lg border border-border bg-muted/35 ps-9 pe-3 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus:border-ring focus:bg-background focus:outline-none"
+                className="min-h-11 w-full rounded-lg border border-border bg-muted/35 ps-9 pe-3 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus:border-ring focus:bg-background focus:outline-none md:text-sm"
               />
             </label>
 
@@ -2883,14 +2909,13 @@ export function MailView({
               </div>
             )}
 
-            {/* Select All Visible Row (hidden in Drafts view) */}
-            {!isDraftsView && (
+            {/* Select All Visible Row (hidden in Drafts view or when empty) */}
+            {!isDraftsView && filtered.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="inline-flex min-h-11 min-w-11 cursor-pointer select-none items-center gap-2 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground">
                   <input
                     type="checkbox"
                     checked={allVisibleSelected}
-                    disabled={filtered.length === 0}
                     onChange={toggleSelectAllVisible}
                     aria-label="Select all visible messages"
                     className="size-4 cursor-pointer rounded border-input accent-primary"
@@ -2902,12 +2927,14 @@ export function MailView({
                   </span>
                 </label>
                 <div className="flex items-center gap-1.5">
-                  {isCurrentTrash && filtered.length > 0 && (
+                  {isCurrentTrash && (
                     <Button
                       variant="destructive"
                       size="sm"
+                      className="h-auto min-h-11 sm:min-h-9"
                       disabled={bulkPending}
                       onClick={() => {
+                        setPurgeActionKind("empty-trash");
                         setPurgeTargetIds(filtered.map((m) => m.id));
                         setPurgeConfirmOpen(true);
                       }}
@@ -3019,6 +3046,7 @@ export function MailView({
                     size="sm"
                     disabled={bulkPending}
                     onClick={() => {
+                      setPurgeActionKind("bulk");
                       setPurgeTargetIds(null);
                       setPurgeConfirmOpen(true);
                     }}
@@ -3102,11 +3130,9 @@ export function MailView({
                           {snippet || "Empty draft"}
                         </p>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">
-                            Draft v{draft.version ?? draft.revision ?? 1}
-                          </Badge>
+                          <Badge tone="neutral">Draft</Badge>
                           {(draft.attachmentIds?.length ?? 0) > 0 && (
-                            <Badge tone="info">
+                            <Badge tone="info" className="tabular-nums">
                               <Paperclip className="size-3" aria-hidden="true" />
                               {draft.attachmentIds?.length}
                             </Badge>
@@ -3125,7 +3151,7 @@ export function MailView({
                           variant="ghost"
                           size="sm"
                           disabled={deletingDraftId === draft.id}
-                          onClick={() => void handleDeleteDraft(draft)}
+                          onClick={() => setPendingDeleteDraft(draft)}
                         >
                           Delete
                         </Button>
@@ -3136,26 +3162,49 @@ export function MailView({
               )
             ) : filtered.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 px-6 py-16 text-center">
-                <MailOpen className="size-8 text-muted-foreground" aria-hidden="true" />
-                <p className="text-sm font-medium text-foreground">No messages in this view</p>
-                <p className="text-xs text-muted-foreground">
-                  Try clearing your search or switching folders.
-                </p>
-                <div className="mt-2">
-                  {activeFolder === "inbox" ||
-                  activeFolder === "drafts" ||
-                  activeFolder === "sent" ? (
-                    <Button variant="outline" size="touch" onClick={() => onOpenCompose()}>
-                      <PenSquare className="size-4" aria-hidden="true" />
-                      <span>Compose</span>
-                    </Button>
-                  ) : (
-                    <Button variant="outline" size="touch" onClick={() => onSelectFolder("inbox")}>
-                      <Inbox className="size-4" aria-hidden="true" />
-                      <span>Back to Inbox</span>
-                    </Button>
-                  )}
-                </div>
+                {isSearching ? (
+                  <>
+                    <Search className="size-8 text-muted-foreground" aria-hidden="true" />
+                    <p className="break-words text-sm font-medium text-foreground">
+                      No messages match &quot;{search.trim()}&quot;
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Check your spelling or try a different search term.
+                    </p>
+                    <div className="mt-2">
+                      <Button variant="outline" size="touch" onClick={() => setSearch("")}>
+                        <span>Clear search</span>
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <MailOpen className="size-8 text-muted-foreground" aria-hidden="true" />
+                    <p className="text-sm font-medium text-foreground">No messages in this view</p>
+                    <p className="text-xs text-muted-foreground">
+                      Switch folders or compose a new message.
+                    </p>
+                    <div className="mt-2">
+                      {activeFolder === "inbox" ||
+                      activeFolder === "drafts" ||
+                      activeFolder === "sent" ? (
+                        <Button variant="outline" size="touch" onClick={() => onOpenCompose()}>
+                          <PenSquare className="size-4" aria-hidden="true" />
+                          <span>Compose</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="outline"
+                          size="touch"
+                          onClick={() => onSelectFolder("inbox")}
+                        >
+                          <Inbox className="size-4" aria-hidden="true" />
+                          <span>Back to Inbox</span>
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               filtered.map((msg) => {
@@ -3174,7 +3223,7 @@ export function MailView({
                           : "hover:bg-muted/60",
                     )}
                   >
-                    <label className="flex min-h-11 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-muted">
+                    <label className="flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-muted">
                       <input
                         type="checkbox"
                         checked={isChecked}
@@ -3186,8 +3235,9 @@ export function MailView({
                     <button
                       type="button"
                       aria-label={msg.starred ? "Remove star" : "Star message"}
+                      title={msg.starred ? "Remove star" : "Star message"}
                       onClick={() => void updateMessageFlags(msg.id, { starred: !msg.starred })}
-                      className="flex min-h-11 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+                      className="flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
                     >
                       <Star
                         className={cn(
@@ -3204,6 +3254,7 @@ export function MailView({
                         setMobileShowReader(true);
                         setSpamPanelOpen(false);
                         setLabelPopoverOpen(false);
+                        setMoreMenuOpen(false);
                         setSenderPopoverMsgId(null);
                         if (!msg.read) void updateMessageFlags(msg.id, { read: true });
                       }}
@@ -3317,13 +3368,12 @@ export function MailView({
                       size="icon-touch"
                       className="lg:hidden"
                       aria-label="Back to message list"
+                      title="Back to message list"
                       onClick={() => setMobileShowReader(false)}
                     >
                       <ArrowLeft className="size-4" aria-hidden="true" />
                     </Button>
-                    <Badge tone="info">
-                      Draft v{activeDraft.version ?? activeDraft.revision ?? 1}
-                    </Badge>
+                    <Badge tone="info">Draft</Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -3338,7 +3388,7 @@ export function MailView({
                       variant="destructive"
                       size="touch"
                       disabled={deletingDraftId === activeDraft.id}
-                      onClick={() => void handleDeleteDraft(activeDraft)}
+                      onClick={() => setPendingDeleteDraft(activeDraft)}
                     >
                       <Trash2 className="size-4" aria-hidden="true" />
                       <span>Delete Draft</span>
@@ -3378,13 +3428,14 @@ export function MailView({
           ) : (
             <>
               {/* Reader Action Toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     variant="ghost"
                     size="icon-touch"
                     className="lg:hidden"
                     aria-label="Back to message list"
+                    title="Back to message list"
                     onClick={() => setMobileShowReader(false)}
                   >
                     <ArrowLeft className="size-4" aria-hidden="true" />
@@ -3392,6 +3443,7 @@ export function MailView({
                   <Button
                     variant="outline"
                     size="sm"
+                    className="h-auto min-h-11 sm:min-h-9"
                     onClick={() => openReply(activeMessage, false)}
                   >
                     <Reply className="size-3.5" aria-hidden="true" />
@@ -3400,108 +3452,279 @@ export function MailView({
                   <Button
                     variant="outline"
                     size="sm"
+                    className="h-auto min-h-11 sm:min-h-9"
                     onClick={() => openReply(activeMessage, true)}
                   >
                     <ReplyAll className="size-3.5" aria-hidden="true" />
                     <span>Reply All</span>
                   </Button>
-                  <Button variant="outline" size="sm" onClick={() => openForward(activeMessage)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-auto min-h-11 sm:min-h-9"
+                    onClick={() => openForward(activeMessage)}
+                  >
                     <Forward className="size-3.5" aria-hidden="true" />
                     <span>Forward</span>
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      void updateMessageFlags(activeMessage.id, { read: !activeMessage.read })
-                    }
-                  >
-                    {activeMessage.read ? (
-                      <Mail className="size-3.5" aria-hidden="true" />
-                    ) : (
-                      <MailCheck className="size-3.5" aria-hidden="true" />
-                    )}
-                    <span>{activeMessage.read ? "Mark Unread" : "Mark Read"}</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      void updateMessageFlags(activeMessage.id, {
-                        status: activeMessage.status === "spam" ? "received" : "spam",
-                      })
-                    }
-                  >
-                    <ShieldAlert className="size-3.5" aria-hidden="true" />
-                    <span>{activeMessage.status === "spam" ? "Not Spam" : "Report Spam"}</span>
-                  </Button>
 
-                  {/* Move to Folder Dropdown */}
-                  <div className="relative inline-flex items-center">
-                    <FolderInput
-                      className="pointer-events-none absolute start-2 size-3.5 text-muted-foreground"
-                      aria-hidden="true"
-                    />
-                    <select
-                      aria-label="Move message to folder"
-                      value=""
-                      onChange={(e) => {
-                        const target = e.target.value;
-                        if (!target) return;
-                        if (target === "__inbox") {
-                          void updateMessageFlags(activeMessage.id, {
-                            status: "received",
-                            folderId: null,
-                          });
-                        } else if (target === "__archive") {
-                          void updateMessageFlags(activeMessage.id, { status: "archived" });
-                        } else if (target === "__trash") {
-                          void updateMessageFlags(activeMessage.id, { status: "trashed" });
-                        } else {
-                          void updateMessageFlags(activeMessage.id, {
-                            status: "received",
-                            folderId: target,
-                          });
-                        }
-                      }}
-                      className="min-h-8 cursor-pointer rounded-md border border-border bg-background ps-7 pe-2 text-xs text-foreground transition-colors duration-150 hover:bg-muted"
-                    >
-                      <option value="">Move to…</option>
-                      <option value="__inbox">Inbox</option>
-                      <option value="__archive">Archive</option>
-                      <option value="__trash">Trash</option>
-                      {customFolders.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {f.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {/* Label Tagger Popover */}
-                  <div className="relative">
+                  {isCurrentTrash ||
+                  activeFolder === "spam" ||
+                  isArchiveFolder(activeFolder) ||
+                  activeMessage.status === "trashed" ||
+                  activeMessage.status === "spam" ||
+                  activeMessage.status === "archived" ? (
                     <Button
                       variant="ghost"
                       size="sm"
-                      aria-expanded={labelPopoverOpen}
-                      onClick={() => setLabelPopoverOpen((v) => !v)}
+                      className="h-auto min-h-11 sm:min-h-9"
+                      onClick={() =>
+                        void updateMessageFlags(activeMessage.id, {
+                          status: "received",
+                          folderId: null,
+                        })
+                      }
                     >
-                      <Tag className="size-3.5" aria-hidden="true" />
-                      <span>Labels</span>
+                      <Inbox className="size-3.5" aria-hidden="true" />
+                      <span>Restore to Inbox</span>
                     </Button>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-auto min-h-11 sm:min-h-9"
+                      onClick={() =>
+                        void updateMessageFlags(activeMessage.id, { status: "archived" })
+                      }
+                    >
+                      <Archive className="size-3.5" aria-hidden="true" />
+                      <span>Archive</span>
+                    </Button>
+                  )}
+
+                  {!isCurrentTrash && activeMessage.status !== "trashed" && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-auto min-h-11 sm:min-h-9"
+                      onClick={() =>
+                        void updateMessageFlags(activeMessage.id, { status: "trashed" })
+                      }
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>Trash</span>
+                    </Button>
+                  )}
+
+                  {(canPurgeCurrentFolder ||
+                    activeMessage.status === "trashed" ||
+                    activeMessage.status === "spam") && (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      className="h-auto min-h-11 sm:min-h-9"
+                      disabled={purgingSingleId === activeMessage.id}
+                      onClick={() => {
+                        setPurgeActionKind("single");
+                        setPurgeTargetIds([activeMessage.id]);
+                        setPurgeConfirmOpen(true);
+                      }}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>
+                        {purgingSingleId === activeMessage.id ? "Purging…" : "Purge Permanently"}
+                      </span>
+                    </Button>
+                  )}
+
+                  {/* Layer 2 More Actions Popover + Labels Popover */}
+                  <div ref={moreMenuRef} className="relative">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-auto min-h-11 sm:min-h-9"
+                      aria-label="More message actions"
+                      title="More message actions"
+                      aria-haspopup="menu"
+                      aria-expanded={moreMenuOpen}
+                      onClick={() => {
+                        setMoreMenuOpen((v) => !v);
+                        setLabelPopoverOpen(false);
+                      }}
+                    >
+                      <MoreHorizontal className="size-4" aria-hidden="true" />
+                      <span>More</span>
+                    </Button>
+
+                    {moreMenuOpen && (
+                      <div
+                        role="menu"
+                        aria-label="More message actions"
+                        className="absolute end-0 top-full z-30 mt-1 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg sm:start-0 sm:end-auto"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void updateMessageFlags(activeMessage.id, {
+                              read: !activeMessage.read,
+                            });
+                          }}
+                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
+                        >
+                          {activeMessage.read ? (
+                            <Mail className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          ) : (
+                            <MailCheck
+                              className="size-3.5 text-muted-foreground"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>{activeMessage.read ? "Mark Unread" : "Mark Read"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleSnoozeOneDay(activeMessage);
+                          }}
+                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
+                        >
+                          <Clock className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span>Snooze 1 day</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setLabelPopoverOpen(true);
+                          }}
+                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
+                        >
+                          <Tag className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span>Labels</span>
+                        </button>
+
+                        <div className="px-2 py-1.5">
+                          <div className="relative flex items-center">
+                            <FolderInput
+                              className="pointer-events-none absolute start-2.5 size-3.5 text-muted-foreground"
+                              aria-hidden="true"
+                            />
+                            <select
+                              aria-label="Move message to folder"
+                              value=""
+                              onChange={(e) => {
+                                const target = e.target.value;
+                                if (!target) return;
+                                setMoreMenuOpen(false);
+                                if (target === "__inbox") {
+                                  void updateMessageFlags(activeMessage.id, {
+                                    status: "received",
+                                    folderId: null,
+                                  });
+                                } else if (target === "__archive") {
+                                  void updateMessageFlags(activeMessage.id, {
+                                    status: "archived",
+                                  });
+                                } else if (target === "__trash") {
+                                  void updateMessageFlags(activeMessage.id, {
+                                    status: "trashed",
+                                  });
+                                } else {
+                                  void updateMessageFlags(activeMessage.id, {
+                                    status: "received",
+                                    folderId: target,
+                                  });
+                                }
+                              }}
+                              className="min-h-11 w-full cursor-pointer rounded-md border border-border bg-background ps-8 pe-2 text-base text-foreground transition-colors duration-150 hover:bg-muted sm:min-h-9 md:text-xs"
+                            >
+                              <option value="">Move to folder…</option>
+                              <option value="__inbox">Inbox</option>
+                              <option value="__archive">Archive</option>
+                              <option value="__trash">Trash</option>
+                              {customFolders.map((f) => (
+                                <option key={f.id} value={f.id}>
+                                  {f.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <hr className="my-1 border-border" />
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void updateMessageFlags(activeMessage.id, {
+                              status: activeMessage.status === "spam" ? "received" : "spam",
+                            });
+                          }}
+                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
+                        >
+                          <ShieldAlert
+                            className="size-3.5 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {activeMessage.status === "spam" ? "Not Spam" : "Report Spam"}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleDownloadEml(activeMessage);
+                          }}
+                          className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
+                        >
+                          <Download className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span>Download .eml</span>
+                        </button>
+
+                        {activeMessage.direction === "inbound" && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={blockingSender || activeSenderBlocked}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setPendingBlockSender(activeMessage);
+                            }}
+                            className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+                          >
+                            <Ban className="size-3.5" aria-hidden="true" />
+                            <span>{activeSenderBlocked ? "Sender Blocked" : "Block Sender"}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {labelPopoverOpen && (
                       <div
                         role="dialog"
                         aria-label="Manage message labels"
-                        className="absolute start-0 top-full z-30 mt-1 w-60 rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+                        className="absolute end-0 top-full z-30 mt-1 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg sm:start-0 sm:end-auto"
                       >
                         <div className="mb-2 flex items-center justify-between">
                           <span className="text-xs font-semibold">Apply Labels</span>
                           <button
                             type="button"
                             aria-label="Close labels popover"
+                            title="Close labels popover"
                             onClick={() => setLabelPopoverOpen(false)}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                            className="inline-flex size-8 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                           >
                             <X className="size-3.5" aria-hidden="true" />
                           </button>
@@ -3521,7 +3744,7 @@ export function MailView({
                                   onClick={() =>
                                     void handleToggleMessageLabel(activeMessage, labelName)
                                   }
-                                  className="flex min-h-9 w-full cursor-pointer items-center justify-between rounded-md px-2 text-xs text-foreground transition-colors duration-150 hover:bg-accent"
+                                  className="flex min-h-11 w-full cursor-pointer items-center justify-between rounded-md px-2 text-xs text-foreground transition-colors duration-150 hover:bg-accent sm:min-h-9"
                                 >
                                   <span className="truncate">{labelName}</span>
                                   {applied && (
@@ -3550,12 +3773,13 @@ export function MailView({
                             onChange={(e) => setNewLabelInput(e.target.value)}
                             placeholder="Add label…"
                             aria-label="New label name"
-                            className="min-h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                            className="min-h-11 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-base text-foreground sm:min-h-9 md:text-xs"
                           />
                           <button
                             type="submit"
                             aria-label="Add label"
-                            className="inline-flex min-h-8 min-w-8 cursor-pointer items-center justify-center rounded-md bg-primary text-primary-foreground"
+                            title="Add label"
+                            className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md bg-primary text-primary-foreground sm:min-h-9 sm:min-w-9"
                           >
                             <Plus className="size-3.5" aria-hidden="true" />
                           </button>
@@ -3563,84 +3787,58 @@ export function MailView({
                       </div>
                     )}
                   </div>
+                </div>
 
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void handleSnoozeOneDay(activeMessage)}
-                  >
-                    <Clock className="size-3.5" aria-hidden="true" />
-                    <span>Snooze 1d</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void handleDownloadEml(activeMessage)}
-                  >
-                    <Download className="size-3.5" aria-hidden="true" />
-                    <span>Download .eml</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      void updateMessageFlags(activeMessage.id, { status: "archived" })
-                    }
-                  >
-                    <Archive className="size-3.5" aria-hidden="true" />
-                    <span>Archive</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void updateMessageFlags(activeMessage.id, { status: "trashed" })}
-                  >
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                    <span>Trash</span>
-                  </Button>
-                  {(canPurgeCurrentFolder ||
-                    activeMessage.status === "trashed" ||
-                    activeMessage.status === "spam") && (
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={purgingSingleId === activeMessage.id}
-                      onClick={() => void handlePurgeMessage(activeMessage)}
+                {/* Honest Clickable Security & Spam Pill */}
+                {(() => {
+                  const { spf, dkim, dmarc } = activeMessage.authSummary;
+                  const hasAuthFail = spf === "fail" || dkim === "fail" || dmarc === "fail";
+                  const isSenderVerified = dmarc === "pass" && spf !== "fail" && dkim !== "fail";
+                  const showSpamSuffix =
+                    activeMessage.spamScore > 0 || activeMessage.spamVerdict !== "inbox";
+                  const pillLabel = hasAuthFail
+                    ? "Auth warning"
+                    : isSenderVerified
+                      ? "Sender verified"
+                      : "Unverified";
+                  return (
+                    <button
+                      type="button"
+                      aria-expanded={spamPanelOpen}
+                      title="Inspect sender authentication and spam details"
+                      onClick={() => setSpamPanelOpen((v) => !v)}
+                      className={cn(
+                        "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium tabular-nums transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-9",
+                        hasAuthFail
+                          ? "border-state-warning/40 bg-state-warning-bg text-foreground hover:bg-state-warning-bg/80"
+                          : isSenderVerified
+                            ? "border-state-success/35 bg-state-success-bg text-state-success hover:opacity-90"
+                            : "border-border bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
                     >
-                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      {isSenderVerified && !hasAuthFail ? (
+                        <ShieldCheck className="size-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert
+                          className={cn(
+                            "size-3.5 shrink-0",
+                            hasAuthFail ? "text-state-warning" : "text-muted-foreground",
+                          )}
+                          aria-hidden="true"
+                        />
+                      )}
                       <span>
-                        {purgingSingleId === activeMessage.id ? "Purging…" : "Purge Permanently"}
+                        {pillLabel}
+                        {showSpamSuffix ? ` · Spam ${activeMessage.spamScore}` : ""}
                       </span>
-                    </Button>
-                  )}
-                </div>
-
-                {/* Safety & Spam Analysis Badges */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone={activeMessage.authSummary.dmarc === "pass" ? "success" : "warning"}>
-                    {activeMessage.authSummary.dmarc === "pass" ? (
-                      <ShieldCheck className="size-3" aria-hidden="true" />
-                    ) : (
-                      <ShieldAlert className="size-3" aria-hidden="true" />
-                    )}
-                    <span>SPF / DKIM / DMARC {activeMessage.authSummary.dmarc}</span>
-                  </Badge>
-                  <button
-                    type="button"
-                    aria-expanded={spamPanelOpen}
-                    onClick={() => setSpamPanelOpen((v) => !v)}
-                    className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-border bg-muted/50 px-2.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-muted"
-                  >
-                    <span>
-                      Spam {activeMessage.spamScore}/100 ({activeMessage.spamVerdict})
-                    </span>
-                    {spamPanelOpen ? (
-                      <ChevronDown className="size-3" aria-hidden="true" />
-                    ) : (
-                      <ChevronRight className="size-3" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
+                      {spamPanelOpen ? (
+                        <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })()}
               </div>
 
               <div data-mail-reader-scroll="" className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
@@ -3653,6 +3851,7 @@ export function MailView({
                       <Button
                         variant="outline"
                         size="sm"
+                        className="h-auto min-h-11 sm:min-h-9"
                         onClick={() => setUnsubscribeModalUrl(activeUnsubscribeUrl)}
                       >
                         <ExternalLink className="size-3.5" aria-hidden="true" />
@@ -3663,8 +3862,9 @@ export function MailView({
                       <Button
                         variant="outline"
                         size="sm"
+                        className="h-auto min-h-11 sm:min-h-9"
                         disabled={blockingSender || activeSenderBlocked}
-                        onClick={() => void handleBlockSender(activeMessage)}
+                        onClick={() => setPendingBlockSender(activeMessage)}
                       >
                         <Ban className="size-3.5" aria-hidden="true" />
                         <span>{activeSenderBlocked ? "Sender Blocked" : "Block Sender"}</span>
@@ -3680,23 +3880,41 @@ export function MailView({
                     className="mt-3 space-y-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-foreground">
+                      <span className="font-semibold tabular-nums text-foreground">
                         Spam Analysis · Score {activeMessage.spamScore}/100 · Verdict:{" "}
                         <span className="uppercase">{activeMessage.spamVerdict}</span>
                       </span>
                       <div className="flex flex-wrap gap-1.5">
                         <Badge
-                          tone={activeMessage.authSummary.spf === "pass" ? "success" : "warning"}
+                          tone={
+                            activeMessage.authSummary.spf === "pass"
+                              ? "success"
+                              : activeMessage.authSummary.spf === "fail"
+                                ? "warning"
+                                : "neutral"
+                          }
                         >
                           SPF: {activeMessage.authSummary.spf}
                         </Badge>
                         <Badge
-                          tone={activeMessage.authSummary.dkim === "pass" ? "success" : "warning"}
+                          tone={
+                            activeMessage.authSummary.dkim === "pass"
+                              ? "success"
+                              : activeMessage.authSummary.dkim === "fail"
+                                ? "warning"
+                                : "neutral"
+                          }
                         >
                           DKIM: {activeMessage.authSummary.dkim}
                         </Badge>
                         <Badge
-                          tone={activeMessage.authSummary.dmarc === "pass" ? "success" : "warning"}
+                          tone={
+                            activeMessage.authSummary.dmarc === "pass"
+                              ? "success"
+                              : activeMessage.authSummary.dmarc === "fail"
+                                ? "warning"
+                                : "neutral"
+                          }
                         >
                           DMARC: {activeMessage.authSummary.dmarc}
                         </Badge>
@@ -3725,6 +3943,7 @@ export function MailView({
                         <button
                           type="button"
                           aria-label={`Remove label ${lbl}`}
+                          title={`Remove label ${lbl}`}
                           onClick={() => void handleToggleMessageLabel(activeMessage, lbl)}
                           className="ms-1 cursor-pointer opacity-75 hover:opacity-100"
                         >
@@ -4025,7 +4244,7 @@ export function MailView({
 
                 {activeMessage.attachments.length > 0 && (
                   <div className="mt-6 border-t border-border pt-4">
-                    <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    <p className="mb-2 text-xs font-semibold uppercase tracking-wide tabular-nums text-muted-foreground">
                       Attachments ({activeMessage.attachments.length})
                     </p>
                     <div className="flex flex-wrap gap-2">
@@ -4055,7 +4274,7 @@ export function MailView({
                               <span className="truncate font-medium text-foreground">
                                 {att.filename}
                               </span>
-                              <span className="shrink-0 text-muted-foreground">
+                              <span className="shrink-0 tabular-nums text-muted-foreground">
                                 ({formatBytes(att.sizeBytes)})
                               </span>
                               <Eye
@@ -4066,6 +4285,7 @@ export function MailView({
                             <button
                               type="button"
                               aria-label={`Download ${att.filename}`}
+                              title={`Download ${att.filename}`}
                               disabled={downloadingAttachmentKey === attKey}
                               onClick={() =>
                                 void handleDownloadAttachment(att, activeMessage.mailboxId)
@@ -4086,14 +4306,14 @@ export function MailView({
         </section>
       </div>
 
-      {/* Sandboxed Attachment Preview Modal (Images, PDF, Plain Text) */}
+      {/* Attachment Preview Modal (Images, PDF, Plain Text) */}
       <Modal
         open={previewAttachment !== null}
         onClose={() => setPreviewAttachment(null)}
         title={previewAttachment?.attachment.filename ?? "Attachment Preview"}
         description={
           previewAttachment
-            ? `From "${previewAttachment.messageSubject}" · Sandboxed zero-script inspection`
+            ? `From "${previewAttachment.messageSubject}" · Safe preview`
             : undefined
         }
         footer={
@@ -4128,52 +4348,9 @@ export function MailView({
       >
         {previewAttachment && (
           <div className="space-y-4">
-            <div className="flex items-start gap-3 rounded-lg border border-state-info/30 bg-state-info-bg p-3 text-xs text-foreground">
-              <ShieldCheck className="mt-0.5 size-4 shrink-0 text-state-info" aria-hidden="true" />
-              <div className="space-y-1">
-                <p className="font-semibold text-foreground">Sandboxed Attachment Isolation</p>
-                <p className="text-muted-foreground">
-                  Tower never executes scripts, active HTML, SVG payloads, or embedded macros
-                  inline. Binary blobs are verified by magic-byte sniffing and served with{" "}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                    Content-Disposition: attachment
-                  </code>{" "}
-                  and strict CSP isolation.
-                </p>
-              </div>
-            </div>
-
-            <dl className="grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs sm:grid-cols-2">
-              <div>
-                <dt className="text-muted-foreground">Filename</dt>
-                <dd className="mt-0.5 break-all font-medium text-foreground">
-                  {previewAttachment.attachment.filename}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">MIME Type</dt>
-                <dd className="mt-0.5 font-mono font-medium text-foreground">
-                  {previewAttachment.attachment.mimeType}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Size</dt>
-                <dd className="mt-0.5 font-medium text-foreground">
-                  {formatBytes(previewAttachment.attachment.sizeBytes)} (
-                  {previewAttachment.attachment.sizeBytes.toLocaleString()} bytes)
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Storage Key / ID</dt>
-                <dd className="mt-0.5 break-all font-mono text-foreground">
-                  {getAttachmentKey(previewAttachment.attachment)}
-                </dd>
-              </div>
-            </dl>
-
             {previewLoading ? (
               <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-background/70 px-6 py-8 text-center text-xs text-muted-foreground">
-                Decrypting attachment preview from R2…
+                Loading preview…
               </div>
             ) : previewBlobUrl ? (
               <div className="flex flex-col items-center justify-center rounded-xl border border-border bg-background/70 p-4">
@@ -4200,18 +4377,39 @@ export function MailView({
                 <div className="flex size-12 items-center justify-center rounded-xl bg-accent text-primary">
                   <FileText className="size-6" aria-hidden="true" />
                 </div>
-                <p className="mt-3 text-sm font-medium text-foreground">
-                  Safe metadata preview active
-                </p>
+                <p className="mt-3 text-sm font-medium text-foreground">Preview unavailable</p>
                 <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                  {previewAttachment.attachment.mimeType.startsWith("image/")
-                    ? "Raster image preview is isolated behind Tower's authenticated blob endpoint with zero SVG execution."
-                    : previewAttachment.attachment.mimeType === "application/pdf"
-                      ? "PDF preview renders inside a sandboxed viewer frame with scripting disabled."
-                      : "Binary or structured document detected. Encrypted R2 blob contents remain sealed until downloaded."}
+                  Preview unavailable for this file type. Download the file to open it on your
+                  device.
                 </p>
               </div>
             )}
+
+            <dl className="grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs sm:grid-cols-3">
+              <div>
+                <dt className="text-muted-foreground">Filename</dt>
+                <dd className="mt-0.5 break-all font-medium text-foreground">
+                  {previewAttachment.attachment.filename}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">File type</dt>
+                <dd className="mt-0.5 font-mono font-medium text-foreground">
+                  {previewAttachment.attachment.mimeType}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Size</dt>
+                <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                  {formatBytes(previewAttachment.attachment.sizeBytes)}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="flex items-center gap-2 rounded-lg border border-state-info/30 bg-state-info-bg px-3 py-2 text-xs text-muted-foreground">
+              <ShieldCheck className="size-4 shrink-0 text-state-info" aria-hidden="true" />
+              <span>Files are checked before opening and never run scripts in your browser.</span>
+            </div>
           </div>
         )}
       </Modal>
@@ -4221,7 +4419,7 @@ export function MailView({
         open={unsubscribeModalUrl !== null}
         onClose={() => setUnsubscribeModalUrl(null)}
         title="Confirm Unsubscribe Link"
-        description="Verify the target destination before opening an external unsubscribe URL."
+        description="Review the destination below before opening this link."
         footer={
           <>
             <Button
@@ -4235,7 +4433,11 @@ export function MailView({
               }}
             >
               <ExternalLink className="size-4" aria-hidden="true" />
-              <span>Open in New Tab</span>
+              <span>
+                {unsubscribeModalUrl?.toLowerCase().startsWith("mailto:")
+                  ? "Open Mail Client"
+                  : "Open in New Tab"}
+              </span>
             </Button>
             <Button variant="outline" size="touch" onClick={() => setUnsubscribeModalUrl(null)}>
               Cancel
@@ -4245,8 +4447,8 @@ export function MailView({
       >
         <div className="space-y-3 text-xs">
           <p className="text-muted-foreground">
-            This message includes a <code className="font-mono">List-Unsubscribe</code> header.
-            Opening the link below will navigate in a new tab with no referrer leaked:
+            The sender provided this link to unsubscribe from their mailing list. It opens in a new
+            tab without sharing your activity.
           </p>
           <div className="break-all rounded-lg border border-border bg-muted/40 p-3 font-mono text-foreground">
             {unsubscribeModalUrl}
@@ -4254,33 +4456,52 @@ export function MailView({
         </div>
       </Modal>
 
-      {/* Bulk Purge / Empty Trash Confirmation Modal */}
+      {/* Single / Bulk Purge & Empty Trash Confirmation Modal */}
       <Modal
         open={purgeConfirmOpen}
         onClose={() => {
           setPurgeConfirmOpen(false);
           setPurgeTargetIds(null);
         }}
-        title={purgeTargetIds ? "Empty Trash Permanently?" : "Permanently Purge Messages?"}
-        description="This action permanently deletes the selected messages and cannot be undone."
+        size="sm"
+        title={
+          effectivePurgeIds.length === 1 && purgeActionKind !== "empty-trash"
+            ? "Permanently Purge Message?"
+            : purgeActionKind === "empty-trash"
+              ? "Empty Trash Permanently?"
+              : "Permanently Purge Messages?"
+        }
+        description={
+          effectivePurgeIds.length === 1
+            ? "This action permanently deletes this message and cannot be undone."
+            : "This action permanently deletes the selected messages and cannot be undone."
+        }
         footer={
           <>
             <Button
               variant="destructive"
               size="touch"
-              disabled={bulkPending || effectivePurgeIds.length === 0}
+              disabled={bulkPending || purgingSingleId !== null || effectivePurgeIds.length === 0}
               onClick={() => {
                 const idsToPurge = effectivePurgeIds;
+                const kind = purgeActionKind;
+                const singleTarget = singlePurgeMessage;
                 setPurgeConfirmOpen(false);
                 setPurgeTargetIds(null);
-                void runBulkAction("purge", undefined, idsToPurge);
+                if (kind === "single" && singleTarget) {
+                  void handlePurgeMessage(singleTarget);
+                } else {
+                  void runBulkAction("purge", undefined, idsToPurge);
+                }
               }}
             >
               <Trash2 className="size-4" aria-hidden="true" />
-              <span>
-                {purgeTargetIds
-                  ? `Empty Trash (${effectivePurgeIds.length})`
-                  : `Purge ${effectivePurgeIds.length} Message(s)`}
+              <span className="tabular-nums">
+                {effectivePurgeIds.length === 1 && purgeActionKind !== "empty-trash"
+                  ? "Purge Permanently"
+                  : purgeActionKind === "empty-trash"
+                    ? `Empty Trash (${effectivePurgeIds.length})`
+                    : `Purge ${effectivePurgeIds.length} Message${effectivePurgeIds.length === 1 ? "" : "s"}`}
               </span>
             </Button>
             <Button
@@ -4296,11 +4517,119 @@ export function MailView({
           </>
         }
       >
-        <p className="text-sm text-muted-foreground">
-          You are about to permanently remove <strong>{effectivePurgeIds.length}</strong> message(s)
-          from {activeFolder === "spam" ? "Spam" : "Trash"}. Any messages under active legal hold
-          will be protected and return a legal hold warning.
-        </p>
+        {effectivePurgeIds.length === 1 && singlePurgeMessage ? (
+          <p className="text-sm text-muted-foreground">
+            You are about to permanently remove{" "}
+            <strong className="break-words text-foreground">
+              &quot;{singlePurgeMessage.subject || "(No subject)"}&quot;
+            </strong>{" "}
+            from{" "}
+            {activeFolder === "spam" || singlePurgeMessage.status === "spam" ? "Spam" : "Trash"}.
+            Any message under active legal hold will be protected and return a legal hold warning.
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            You are about to permanently remove{" "}
+            <strong className="tabular-nums text-foreground">{effectivePurgeIds.length}</strong>{" "}
+            message{effectivePurgeIds.length === 1 ? "" : "s"} from{" "}
+            {activeFolder === "spam" ? "Spam" : "Trash"}. Any messages under active legal hold will
+            be protected and return a legal hold warning.
+          </p>
+        )}
+      </Modal>
+
+      {/* Delete Draft Confirmation Modal */}
+      <Modal
+        open={pendingDeleteDraft !== null}
+        onClose={() => setPendingDeleteDraft(null)}
+        size="sm"
+        title="Delete this draft?"
+        description="This draft will be permanently removed and cannot be recovered."
+        footer={
+          <>
+            <Button
+              variant="destructive"
+              size="touch"
+              disabled={pendingDeleteDraft !== null && deletingDraftId === pendingDeleteDraft.id}
+              onClick={() => {
+                if (!pendingDeleteDraft) return;
+                const target = pendingDeleteDraft;
+                setPendingDeleteDraft(null);
+                void handleDeleteDraft(target);
+              }}
+            >
+              <Trash2 className="size-4" aria-hidden="true" />
+              <span>Delete Draft</span>
+            </Button>
+            <Button variant="outline" size="touch" onClick={() => setPendingDeleteDraft(null)}>
+              Cancel
+            </Button>
+          </>
+        }
+      >
+        {pendingDeleteDraft && (
+          <div className="space-y-2 text-sm text-muted-foreground">
+            <p>
+              Delete{" "}
+              <strong className="break-words text-foreground">
+                &quot;{pendingDeleteDraft.subject || "(No subject)"}&quot;
+              </strong>
+              {pendingDeleteDraft.to.length > 0 ? (
+                <>
+                  {" "}
+                  addressed to{" "}
+                  <strong className="break-all text-foreground">
+                    {pendingDeleteDraft.to.join(", ")}
+                  </strong>
+                </>
+              ) : (
+                " (no recipients)"
+              )}
+              ?
+            </p>
+          </div>
+        )}
+      </Modal>
+
+      {/* Block Sender Confirmation Modal */}
+      <Modal
+        open={pendingBlockSender !== null}
+        onClose={() => setPendingBlockSender(null)}
+        size="sm"
+        title="Block Sender?"
+        description="Future messages from this address will be blocked."
+        footer={
+          <>
+            <Button
+              variant="destructive"
+              size="touch"
+              disabled={blockingSender}
+              onClick={() => {
+                if (!pendingBlockSender) return;
+                const target = pendingBlockSender;
+                setPendingBlockSender(null);
+                void handleBlockSender(target);
+              }}
+            >
+              <Ban className="size-4" aria-hidden="true" />
+              <span>Block Sender</span>
+            </Button>
+            <Button variant="outline" size="touch" onClick={() => setPendingBlockSender(null)}>
+              Cancel
+            </Button>
+          </>
+        }
+      >
+        {pendingBlockSender && (
+          <p className="text-sm text-muted-foreground">
+            Future mail from{" "}
+            <strong className="break-all font-mono text-foreground">
+              {pendingBlockSender.fromAddress}
+            </strong>{" "}
+            will be blocked. You can review or unblock senders anytime in{" "}
+            <strong className="font-medium text-foreground">Contacts → Blocked Senders</strong>.
+          </p>
+        )}
       </Modal>
 
       {/* Keyboard Shortcuts Help Modal */}
@@ -4319,7 +4648,7 @@ export function MailView({
           {[
             { key: "J", desc: "Select next message" },
             { key: "K", desc: "Select previous message" },
-            { key: "/", desc: "Focus FTS5 mail search" },
+            { key: "/", desc: "Focus mail search" },
             { key: "C", desc: "Open new message composer" },
             { key: "⌘K / Ctrl+K", desc: "Open quick jump command palette" },
             { key: "?", desc: "Toggle this shortcuts guide" },

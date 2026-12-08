@@ -493,13 +493,14 @@ export function RichTextComposer({
               }}
               placeholder="https://example.com"
               aria-label="Link URL"
-              className="min-h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+              className="min-h-11 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-base text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none sm:min-h-9 md:text-sm"
             />
             <button
               type="button"
               onClick={applyLink}
               aria-label="Apply link"
-              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-opacity duration-150 hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              title="Apply link"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-opacity duration-150 hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-9"
             >
               <Check className="size-3.5" aria-hidden="true" />
               <span>Apply</span>
@@ -509,7 +510,8 @@ export function RichTextComposer({
                 type="button"
                 onClick={removeLink}
                 aria-label="Remove link"
-                className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 text-xs text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                title="Remove link"
+                className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-md border border-border bg-background px-2 text-xs text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-9 sm:min-w-9"
               >
                 <Unlink className="size-3.5" aria-hidden="true" />
               </button>
@@ -522,7 +524,8 @@ export function RichTextComposer({
                 editor?.commands.focus();
               }}
               aria-label="Cancel link edit"
-              className="inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              title="Cancel link edit"
+              className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-9 sm:min-w-9"
             >
               <X className="size-3.5" aria-hidden="true" />
             </button>

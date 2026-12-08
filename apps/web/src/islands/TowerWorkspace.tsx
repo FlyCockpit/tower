@@ -22,7 +22,8 @@ import {
   Calendar,
   ChevronRight,
   Clock,
-  FileText,
+  Eye,
+  EyeOff,
   Grid,
   HardDrive,
   Info,
@@ -30,6 +31,7 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Maximize2,
   MessageSquare,
   Minimize2,
   Moon,
@@ -342,6 +344,11 @@ function getActiveRecipientToken(raw: string): string {
   return (lastComma < 0 ? raw : raw.slice(lastComma + 1)).trim().toLowerCase();
 }
 
+function toLocalDateTimeInputValue(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps = {}) {
   const initialRoute = useMemo(
     () =>
@@ -443,6 +450,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
   const [pendingLargeMailFiles, setPendingLargeMailFiles] = useState<File[]>([]);
   const [largeMailExpiry, setLargeMailExpiry] = useState<FileShareExpiryOption>("7d");
   const [largeMailPasscode, setLargeMailPasscode] = useState("");
+  const [largeMailShowPasscode, setLargeMailShowPasscode] = useState(false);
   const [largeMailUploading, setLargeMailUploading] = useState(false);
   const [largeMailError, setLargeMailError] = useState<string | null>(null);
 
@@ -1775,6 +1783,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         if (prev.length === 0) {
           setLargeMailExpiry("7d");
           setLargeMailPasscode("");
+          setLargeMailShowPasscode(false);
           setLargeMailError(null);
         }
         return [...prev, ...oversizedQueue];
@@ -1782,10 +1791,19 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     }
   }
 
+  function handleCloseCompose() {
+    if (composeDirty && !composeSending && composeDraftStatus !== "conflict") {
+      void saveDraftNow();
+    }
+    setComposeOpen(false);
+    setComposeMinimized(false);
+  }
+
   function handleSkipLargeMailFile() {
     if (largeMailUploading) return;
     setPendingLargeMailFiles((prev) => prev.slice(1));
     setLargeMailPasscode("");
+    setLargeMailShowPasscode(false);
     setLargeMailExpiry("7d");
     setLargeMailError(null);
   }
@@ -1794,6 +1812,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     if (largeMailUploading) return;
     setPendingLargeMailFiles([]);
     setLargeMailPasscode("");
+    setLargeMailShowPasscode(false);
     setLargeMailExpiry("7d");
     setLargeMailError(null);
   }
@@ -1882,6 +1901,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
 
       setPendingLargeMailFiles((prev) => prev.slice(1));
       setLargeMailPasscode("");
+      setLargeMailShowPasscode(false);
       setLargeMailExpiry("7d");
       setLargeMailError(null);
     } catch {
@@ -2170,6 +2190,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       notify("Wait for attachments to finish uploading before sending.", "warning");
       return;
     }
+    if (composeAttachments.some((a) => a.status === "error")) {
+      notify("Remove failed attachments before sending.", "error");
+      return;
+    }
 
     setComposeSending(true);
     try {
@@ -2257,12 +2281,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               ...prev.filter((j) => j.jobId !== sendResult.sendJobId),
             ]);
           }
-          notify(
-            scheduledIso
-              ? "Message scheduled with idempotency protection."
-              : "Message queued & sent with idempotency protection.",
-            "success",
-          );
+          notify(scheduledIso ? "Message scheduled." : "Message sent.", "success");
         }
       } else {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -2897,6 +2916,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   <button
                     type="button"
                     aria-label="Dismiss DLP review notice"
+                    title="Dismiss DLP review notice"
                     onClick={() => setDlpHoldBanner(null)}
                     className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:m-0"
                   >
@@ -3371,14 +3391,28 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/60 px-3.5 py-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate text-xs font-semibold text-foreground">
-                {composeDraftId ? "Draft Message" : "New Message"}
+                {composeMinimized
+                  ? composeSubject.trim() || "New Message"
+                  : composeDraftId
+                    ? "Draft Message"
+                    : "New Message"}
               </span>
               {composeDraftStatus === "saving" && (
-                <span className="text-[11px] text-muted-foreground">Saving draft…</span>
+                <span className="shrink-0 text-[11px] text-muted-foreground">Saving draft…</span>
               )}
               {composeDraftStatus === "saved" && (
-                <span className="text-[11px] text-state-success">
-                  Draft saved (v{composeDraftRevision})
+                <span className="shrink-0 text-[11px] text-state-success">Draft saved</span>
+              )}
+              {composeDraftStatus === "error" && (
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-destructive">
+                  <span>Save failed</span>
+                  <button
+                    type="button"
+                    onClick={() => void saveDraftNow()}
+                    className="cursor-pointer underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    Retry
+                  </button>
                 </span>
               )}
               {composeDraftStatus === "conflict" && <Badge tone="warning">Draft conflict</Badge>}
@@ -3386,16 +3420,22 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                aria-label="Minimize composer"
+                aria-label={composeMinimized ? "Expand composer" : "Minimize composer"}
+                title={composeMinimized ? "Expand composer" : "Minimize composer"}
                 onClick={() => setComposeMinimized((v) => !v)}
                 className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
               >
-                <Minimize2 className="size-3.5" aria-hidden="true" />
+                {composeMinimized ? (
+                  <Maximize2 className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Minimize2 className="size-3.5" aria-hidden="true" />
+                )}
               </button>
               <button
                 type="button"
                 aria-label="Close composer"
-                onClick={() => setComposeOpen(false)}
+                title="Close composer"
+                onClick={handleCloseCompose}
                 className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
               >
                 <X className="size-3.5" aria-hidden="true" />
@@ -3419,10 +3459,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       className="size-4 shrink-0 text-state-warning"
                       aria-hidden="true"
                     />
-                    <span>
-                      This draft was updated in another session (rev{" "}
-                      {composeDraftConflictRev ?? "?"}).
-                    </span>
+                    <span>This draft was updated in another tab or device.</span>
                   </span>
                   <div className="flex items-center gap-1.5">
                     <Button
@@ -3456,7 +3493,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 <div className="flex items-center gap-2">
                   <label
                     htmlFor="compose-from-select"
-                    className="w-10 shrink-0 text-xs font-medium text-muted-foreground"
+                    className="w-14 shrink-0 text-xs font-medium text-muted-foreground"
                   >
                     From
                   </label>
@@ -3468,7 +3505,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       setComposeFrom(e.target.value);
                       setComposeDirty(true);
                     }}
-                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:min-h-10 md:text-xs"
+                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:min-h-10 md:text-sm"
                   >
                     {composeSendAsOptions.map((addr) => (
                       <option key={addr} value={addr}>
@@ -3480,121 +3517,170 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               )}
 
               {/* Recipients (To) + Cc/Bcc Toggle */}
-              <div className="relative space-y-2">
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    inputMode="email"
-                    required
-                    value={composeTo}
-                    onFocus={() => setActiveRecipientField("to")}
-                    onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
-                    onChange={(e) => {
-                      setComposeTo(e.target.value);
-                      setComposeDirty(true);
-                    }}
-                    placeholder="To (e.g. elena@northstar-ops.io)"
-                    aria-label="Recipients"
-                    className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setComposeShowCcBcc((v) => !v)}
-                    aria-expanded={composeShowCcBcc}
-                    className="inline-flex min-h-11 shrink-0 cursor-pointer items-center rounded-lg border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
-                  >
-                    Cc / Bcc
-                  </button>
-                </div>
-
-                {composeShowCcBcc && (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      inputMode="email"
-                      value={composeCc}
-                      onFocus={() => setActiveRecipientField("cc")}
-                      onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
-                      onChange={(e) => {
-                        setComposeCc(e.target.value);
-                        setComposeDirty(true);
-                      }}
-                      placeholder="Cc"
-                      aria-label="Cc recipients"
-                      className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-xs"
-                    />
-                    <input
-                      type="text"
-                      inputMode="email"
-                      value={composeBcc}
-                      onFocus={() => setActiveRecipientField("bcc")}
-                      onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
-                      onChange={(e) => {
-                        setComposeBcc(e.target.value);
-                        setComposeDirty(true);
-                      }}
-                      placeholder="Bcc"
-                      aria-label="Bcc recipients"
-                      className="min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-xs"
-                    />
-                  </div>
-                )}
-
-                {/* Recipient Autocomplete Suggestions */}
-                {filteredRecipientSuggestions.length > 0 && activeRecipientField && (
-                  <div
-                    role="listbox"
-                    aria-label="Suggested recipients"
-                    className="absolute inset-x-0 top-full z-30 mt-1 overflow-hidden rounded-lg border border-border bg-popover shadow-lg"
-                  >
-                    {filteredRecipientSuggestions.map((item) => (
-                      <button
-                        key={item.email}
-                        type="button"
-                        role="option"
-                        aria-selected={false}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          if (activeRecipientField === "to") {
-                            setComposeTo((prev) => replaceLastRecipientToken(prev, item.email));
-                          } else if (activeRecipientField === "cc") {
-                            setComposeCc((prev) => replaceLastRecipientToken(prev, item.email));
-                          } else {
-                            setComposeBcc((prev) => replaceLastRecipientToken(prev, item.email));
-                          }
-                          setComposeDirty(true);
-                          setActiveRecipientField(null);
-                        }}
-                        className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-start text-xs transition-colors duration-150 hover:bg-accent"
+              {(() => {
+                const ccBccCount =
+                  parseEmailList(composeCc).length + parseEmailList(composeBcc).length;
+                return (
+                  <div className="relative space-y-2">
+                    <div className="flex items-center gap-2">
+                      <label
+                        htmlFor="compose-to-input"
+                        className="w-14 shrink-0 text-xs font-medium text-muted-foreground"
                       >
-                        <span className="min-w-0 truncate">
-                          <span className="font-medium text-foreground">{item.displayName}</span>{" "}
-                          <span className="text-muted-foreground">&lt;{item.email}&gt;</span>
-                        </span>
-                        <Badge
-                          tone={
-                            item.source === "list"
-                              ? "primary"
-                              : item.source === "contact"
-                                ? "info"
-                                : "neutral"
-                          }
-                        >
-                          {item.source === "list"
-                            ? "List"
-                            : item.source === "contact"
-                              ? "Contact"
-                              : "Directory"}
-                        </Badge>
+                        To
+                      </label>
+                      <input
+                        id="compose-to-input"
+                        type="text"
+                        inputMode="email"
+                        required
+                        value={composeTo}
+                        onFocus={() => setActiveRecipientField("to")}
+                        onBlur={() => window.setTimeout(() => setActiveRecipientField(null), 160)}
+                        onChange={(e) => {
+                          setComposeTo(e.target.value);
+                          setComposeDirty(true);
+                        }}
+                        placeholder="name@example.com"
+                        aria-label="Recipients"
+                        className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setComposeShowCcBcc((v) => !v)}
+                        aria-expanded={composeShowCcBcc}
+                        className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+                      >
+                        <span>Cc / Bcc</span>
+                        {!composeShowCcBcc && ccBccCount > 0 ? (
+                          <span className="tabular-nums text-primary">({ccBccCount})</span>
+                        ) : null}
                       </button>
-                    ))}
+                    </div>
+
+                    {composeShowCcBcc && (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="flex items-center gap-2">
+                          <label
+                            htmlFor="compose-cc-input"
+                            className="w-14 shrink-0 text-xs font-medium text-muted-foreground sm:w-8"
+                          >
+                            Cc
+                          </label>
+                          <input
+                            id="compose-cc-input"
+                            type="text"
+                            inputMode="email"
+                            value={composeCc}
+                            onFocus={() => setActiveRecipientField("cc")}
+                            onBlur={() =>
+                              window.setTimeout(() => setActiveRecipientField(null), 160)
+                            }
+                            onChange={(e) => {
+                              setComposeCc(e.target.value);
+                              setComposeDirty(true);
+                            }}
+                            placeholder="Cc recipients"
+                            aria-label="Cc recipients"
+                            className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-sm"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <label
+                            htmlFor="compose-bcc-input"
+                            className="w-14 shrink-0 text-xs font-medium text-muted-foreground sm:w-8"
+                          >
+                            Bcc
+                          </label>
+                          <input
+                            id="compose-bcc-input"
+                            type="text"
+                            inputMode="email"
+                            value={composeBcc}
+                            onFocus={() => setActiveRecipientField("bcc")}
+                            onBlur={() =>
+                              window.setTimeout(() => setActiveRecipientField(null), 160)
+                            }
+                            onChange={(e) => {
+                              setComposeBcc(e.target.value);
+                              setComposeDirty(true);
+                            }}
+                            placeholder="Bcc recipients"
+                            aria-label="Bcc recipients"
+                            className="min-h-11 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-base text-foreground md:min-h-10 md:text-sm"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Recipient Autocomplete Suggestions */}
+                    {filteredRecipientSuggestions.length > 0 && activeRecipientField && (
+                      <div
+                        role="listbox"
+                        aria-label="Suggested recipients"
+                        className="absolute inset-x-0 top-full z-30 mt-1 overflow-hidden rounded-lg border border-border bg-popover shadow-lg"
+                      >
+                        {filteredRecipientSuggestions.map((item) => (
+                          <button
+                            key={item.email}
+                            type="button"
+                            role="option"
+                            aria-selected={false}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              if (activeRecipientField === "to") {
+                                setComposeTo((prev) => replaceLastRecipientToken(prev, item.email));
+                              } else if (activeRecipientField === "cc") {
+                                setComposeCc((prev) => replaceLastRecipientToken(prev, item.email));
+                              } else {
+                                setComposeBcc((prev) =>
+                                  replaceLastRecipientToken(prev, item.email),
+                                );
+                              }
+                              setComposeDirty(true);
+                              setActiveRecipientField(null);
+                            }}
+                            className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-start text-xs transition-colors duration-150 hover:bg-accent"
+                          >
+                            <span className="min-w-0 truncate">
+                              <span className="font-medium text-foreground">
+                                {item.displayName}
+                              </span>{" "}
+                              <span className="text-muted-foreground">&lt;{item.email}&gt;</span>
+                            </span>
+                            <Badge
+                              tone={
+                                item.source === "list"
+                                  ? "primary"
+                                  : item.source === "contact"
+                                    ? "info"
+                                    : "neutral"
+                              }
+                            >
+                              {item.source === "list"
+                                ? "List"
+                                : item.source === "contact"
+                                  ? "Contact"
+                                  : "Directory"}
+                            </Badge>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()}
 
               {/* Subject + Insert Template */}
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="compose-subject-input"
+                  className="w-14 shrink-0 text-xs font-medium text-muted-foreground"
+                >
+                  Subject
+                </label>
                 <input
+                  id="compose-subject-input"
                   type="text"
                   required
                   value={composeSubject}
@@ -3611,7 +3697,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     aria-label="Insert email template"
                     value={composeSelectedTemplateId}
                     onChange={(e) => handleInsertTemplate(e.target.value)}
-                    className="min-h-11 max-w-44 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:text-xs"
+                    className="min-h-11 max-w-44 rounded-lg border border-input bg-background px-2.5 text-base text-foreground md:text-sm"
                   >
                     <option value="">Insert template…</option>
                     {composeTemplates.map((tpl) => (
@@ -3659,7 +3745,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     <div
                       key={att.clientId}
                       className={cn(
-                        "inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs",
+                        "inline-flex max-w-full items-center gap-1.5 rounded-lg border py-1 ps-2.5 pe-1 text-xs",
                         att.status === "error"
                           ? "border-destructive/40 bg-destructive/10 text-destructive"
                           : "border-border bg-muted/40 text-foreground",
@@ -3667,30 +3753,42 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     >
                       {att.status === "uploading" ? (
                         <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                      ) : att.status === "error" ? (
+                        <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
                       ) : (
                         <Paperclip
                           className="size-3.5 shrink-0 text-muted-foreground"
                           aria-hidden="true"
                         />
                       )}
-                      <span className="max-w-40 truncate font-medium">{att.filename}</span>
-                      {att.sizeBytes > 0 && (
-                        <span className="shrink-0 text-muted-foreground">
-                          ({formatStorageBytes(att.sizeBytes)})
-                        </span>
-                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <span className="max-w-40 truncate font-medium">{att.filename}</span>
+                          {att.sizeBytes > 0 && (
+                            <span className="shrink-0 tabular-nums text-muted-foreground">
+                              ({formatStorageBytes(att.sizeBytes)})
+                            </span>
+                          )}
+                        </div>
+                        {att.status === "error" && (
+                          <p className="truncate text-[11px] font-medium text-destructive">
+                            {att.error || "Upload failed"}
+                          </p>
+                        )}
+                      </div>
                       <button
                         type="button"
                         aria-label={`Remove ${att.filename}`}
+                        title={`Remove ${att.filename}`}
                         onClick={() => {
                           setComposeAttachments((prev) =>
                             prev.filter((item) => item.clientId !== att.clientId),
                           );
                           setComposeDirty(true);
                         }}
-                        className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                        className="inline-flex min-h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
                       >
-                        <X className="size-3" aria-hidden="true" />
+                        <X className="size-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   ))}
@@ -3699,40 +3797,46 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
 
               {/* Optional Schedule Send Picker */}
               {composeScheduleOpen && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs">
-                  <Clock className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  <label htmlFor="compose-schedule-input" className="font-medium text-foreground">
-                    Schedule send:
-                  </label>
-                  <input
-                    id="compose-schedule-input"
-                    type="datetime-local"
-                    aria-label="Schedule send time"
-                    value={composeScheduledAt}
-                    onChange={(e) => {
-                      setComposeScheduledAt(e.target.value);
-                      setComposeDirty(true);
-                    }}
-                    className="min-h-11 flex-1 rounded-md border border-input bg-background px-2 text-base text-foreground md:min-h-9 md:text-xs"
-                  />
-                  {composeScheduledAt && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setComposeScheduledAt("");
-                        setComposeScheduleOpen(false);
+                <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Clock className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <label htmlFor="compose-schedule-input" className="font-medium text-foreground">
+                      Schedule send:
+                    </label>
+                    <input
+                      id="compose-schedule-input"
+                      type="datetime-local"
+                      min={toLocalDateTimeInputValue(new Date())}
+                      aria-label="Schedule send time"
+                      value={composeScheduledAt}
+                      onChange={(e) => {
+                        setComposeScheduledAt(e.target.value);
+                        setComposeDirty(true);
                       }}
-                      className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      Clear
-                    </button>
-                  )}
+                      className="min-h-11 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-base text-foreground md:min-h-9 md:text-sm"
+                    />
+                    {composeScheduledAt && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setComposeScheduledAt("");
+                          setComposeScheduleOpen(false);
+                        }}
+                        className="inline-flex min-h-9 cursor-pointer items-center rounded-md px-2 text-xs text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Uses your local time zone; you can cancel before delivery.
+                  </p>
                 </div>
               )}
 
               {/* Composer Footer Controls */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex items-center gap-1">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -3752,13 +3856,22 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   </Button>
                   <Button
                     type="button"
-                    variant={composeScheduleOpen ? "secondary" : "ghost"}
+                    variant={composeScheduleOpen || composeScheduledAt ? "secondary" : "ghost"}
                     size="touch"
                     disabled={composeSending}
                     onClick={() => setComposeScheduleOpen((v) => !v)}
                   >
                     <Clock className="size-3.5" aria-hidden="true" />
-                    <span>Schedule</span>
+                    <span className="tabular-nums">
+                      {composeScheduledAt
+                        ? new Date(composeScheduledAt).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "Schedule send"}
+                    </span>
                   </Button>
                   <a
                     href={buildWorkspacePath({ section: "settings", settingsTab: "links" })}
@@ -3769,17 +3882,17 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                     <Link2 className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>Manage shared links</span>
                   </a>
-                  {composeTemplates.length === 0 && (
-                    <span className="hidden items-center gap-1 text-[11px] text-muted-foreground sm:inline-flex">
-                      <FileText className="size-3" aria-hidden="true" />
-                      <span>Idempotent</span>
-                    </span>
-                  )}
                 </div>
-                <Button type="submit" variant="primary" size="touch" disabled={composeSending}>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="touch"
+                  disabled={composeSending}
+                  className="ms-auto shrink-0"
+                >
                   <Send className="size-3.5" aria-hidden="true" />
                   <span>
-                    {composeSending ? "Sending…" : composeScheduledAt ? "Schedule" : "Send"}
+                    {composeSending ? "Sending…" : composeScheduledAt ? "Schedule Send" : "Send"}
                   </span>
                 </Button>
               </div>
@@ -3811,7 +3924,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 {pendingLargeMailFiles[0].size > FILE_SHARE_LIMITS.mailDropSingleThresholdBytes
                   ? "exceeds the 10 MB email attachment limit."
                   : "would exceed the 18 MB total email attachment limit."}{" "}
-                Upload it to Tower R2 and insert a secure download link into your email instead?
+                Upload it to Tower and insert a secure download link into your email instead?
               </p>
             </div>
 
@@ -3838,17 +3951,45 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               <option value="never">Never expire</option>
             </Select>
 
-            <Input
-              label="Passcode (optional)"
-              type="password"
-              value={largeMailPasscode}
-              onChange={(e) => setLargeMailPasscode(e.target.value)}
-              placeholder="Leave blank for link-only access"
-              autoComplete="new-password"
-              maxLength={FILE_SHARE_LIMITS.maxPasscodeLength}
-              disabled={largeMailUploading}
-              className="text-base md:text-sm"
-            />
+            <div className="space-y-1.5">
+              <label
+                htmlFor="large-mail-passcode-input"
+                className="block text-xs font-medium text-foreground"
+              >
+                Passcode (optional)
+              </label>
+              <div className="relative">
+                <Input
+                  id="large-mail-passcode-input"
+                  type={largeMailShowPasscode ? "text" : "password"}
+                  value={largeMailPasscode}
+                  onChange={(e) => setLargeMailPasscode(e.target.value)}
+                  placeholder="Leave blank for link-only access"
+                  autoComplete="new-password"
+                  aria-describedby="large-mail-passcode-hint"
+                  maxLength={FILE_SHARE_LIMITS.maxPasscodeLength}
+                  disabled={largeMailUploading}
+                  className="pe-12 text-base md:text-sm"
+                />
+                <button
+                  type="button"
+                  aria-label={largeMailShowPasscode ? "Hide passcode" : "Show passcode"}
+                  title={largeMailShowPasscode ? "Hide passcode" : "Show passcode"}
+                  disabled={largeMailUploading}
+                  onClick={() => setLargeMailShowPasscode((v) => !v)}
+                  className="absolute end-0 top-0 inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-e-lg text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+                >
+                  {largeMailShowPasscode ? (
+                    <EyeOff className="size-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="size-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+              <p id="large-mail-passcode-hint" className="text-xs text-muted-foreground">
+                Share the passcode separately with recipients.
+              </p>
+            </div>
 
             <div className="flex flex-wrap justify-end gap-2 pt-2">
               <Button
@@ -3858,7 +3999,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 disabled={largeMailUploading}
                 onClick={handleSkipLargeMailFile}
               >
-                Cancel
+                {pendingLargeMailFiles.length > 1 ? "Skip file" : "Cancel"}
               </Button>
               <Button type="submit" variant="primary" size="touch" disabled={largeMailUploading}>
                 {largeMailUploading ? (
