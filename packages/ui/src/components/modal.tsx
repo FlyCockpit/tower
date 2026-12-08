@@ -73,6 +73,7 @@ export function Modal({
             </div>
             <DialogPrimitive.Close
               aria-label="Close dialog"
+              title="Close dialog"
               render={<Button variant="ghost" size="icon-touch" className="-me-1.5 -mt-1.5" />}
             >
               <X className="size-4" aria-hidden="true" />

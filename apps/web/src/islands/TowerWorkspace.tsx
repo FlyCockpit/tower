@@ -2835,11 +2835,11 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
               {workspace && mailSetupBanner && !mailSetupBannerDismissed && (
                 <div
                   role="status"
-                  className="mb-2.5 grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border border-state-info/25 bg-state-info-bg px-3 py-2 text-xs text-foreground md:flex md:items-center md:justify-between md:gap-3 md:px-3.5"
+                  className="mb-2.5 grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2 rounded-lg border border-state-info/25 bg-state-info-bg px-3 py-2 text-xs text-foreground xl:flex xl:items-center xl:justify-between xl:gap-3 xl:px-3.5"
                 >
-                  <div className="flex min-w-0 items-start gap-2 md:flex-1 md:items-center">
+                  <div className="flex min-w-0 items-start gap-2 xl:flex-1 xl:items-center">
                     <Info
-                      className="mt-0.5 size-4 shrink-0 text-state-info md:mt-0"
+                      className="mt-0.5 size-4 shrink-0 text-state-info xl:mt-0"
                       aria-hidden="true"
                     />
                     <span className="min-w-0 break-words leading-snug">
@@ -2856,8 +2856,9 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   <button
                     type="button"
                     aria-label="Dismiss mail setup notice"
+                    title="Dismiss mail setup notice"
                     onClick={() => setMailSetupBannerDismissed(true)}
-                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-background/60 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-3 md:m-0 md:min-h-8 md:min-w-8"
+                    className="-me-1.5 -mt-1.5 inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-background/60 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring xl:order-3 xl:m-0 xl:min-h-8 xl:min-w-8"
                   >
                     <X className="size-4" aria-hidden="true" />
                   </button>
@@ -2868,7 +2869,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       e.preventDefault();
                       navigateWorkspace({ section: "admin", adminTab: "domains" });
                     }}
-                    className="col-span-2 inline-flex min-h-11 items-center justify-center rounded-md border border-primary/25 bg-card/90 px-3 py-1 text-center text-xs font-medium text-primary no-underline transition-colors duration-150 hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:order-2 md:min-h-8 md:shrink-0"
+                    className="col-span-2 inline-flex min-h-11 items-center justify-center rounded-md border border-primary/25 bg-card/90 px-3 py-1 text-center text-xs font-medium text-primary no-underline transition-colors duration-150 hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring xl:order-2 xl:min-h-8 xl:shrink-0"
                   >
                     Finish Mail Setup: Configure Inbound DNS &amp; Outbound Transport
                   </a>

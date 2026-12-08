@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  Disclosure,
   EmptyState,
   Input,
   Modal,
@@ -99,6 +100,24 @@ describe("@tower/ui FlyCockpit accessible primitives", () => {
 
     const cardHtml = renderToStaticMarkup(<Card>Inside card</Card>);
     expect(cardHtml).toContain("Inside card");
+
+    const closedDisclosureHtml = renderToStaticMarkup(
+      <Disclosure label="Repeat, timezone & privacy" summary="Weekly">
+        <p>Hidden details</p>
+      </Disclosure>,
+    );
+    expect(closedDisclosureHtml).toContain('aria-expanded="false"');
+    expect(closedDisclosureHtml).toContain("min-h-11");
+    expect(closedDisclosureHtml).toContain("Weekly");
+    expect(closedDisclosureHtml).not.toContain("Hidden details");
+
+    const openDisclosureHtml = renderToStaticMarkup(
+      <Disclosure label="Repeat, timezone & privacy" defaultOpen={true}>
+        <p>Visible details</p>
+      </Disclosure>,
+    );
+    expect(openDisclosureHtml).toContain('aria-expanded="true"');
+    expect(openDisclosureHtml).toContain("Visible details");
 
     expect(renderToStaticMarkup(<Toaster />)).toBe("");
     expect(renderToStaticMarkup(<Toaster position="bottom-center" offset={16} />)).toBe("");

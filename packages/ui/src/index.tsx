@@ -13,6 +13,7 @@ import { cn } from "./lib/utils.ts";
 
 export { Badge, type BadgeProps, badgeVariants } from "./components/badge.tsx";
 export { Button, type ButtonProps, buttonVariants } from "./components/button.tsx";
+export { Disclosure, type DisclosureProps } from "./components/disclosure.tsx";
 export {
   Drawer,
   DrawerClose,

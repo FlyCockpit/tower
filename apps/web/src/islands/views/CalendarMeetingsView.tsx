@@ -9,6 +9,7 @@ import {
   Button,
   Card,
   cn,
+  Disclosure,
   EmptyState,
   Input,
   Modal,
@@ -34,6 +35,8 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   Globe,
   ListTodo,
@@ -69,6 +72,7 @@ import {
   useRealtimeMeeting,
 } from "../hooks/useRealtimeMeeting.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
 interface CalendarMeetingsViewProps {
   mode: "calendar" | "meetings";
@@ -223,6 +227,20 @@ interface AttendeeSuggestion {
   email: string;
   displayName: string;
   source: "directory" | "contacts";
+}
+
+interface DirectoryUserItem {
+  id: string;
+  displayName: string;
+  email: string;
+}
+
+interface PendingConfirmState {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void> | void;
+  onCancel?: () => void;
 }
 
 const RRULE_PRESETS = [
@@ -415,6 +433,84 @@ function getTaskPriorityMeta(
   return { label: "Low", tone: "info" };
 }
 
+function formatPrivacyLabel(privacy: CalendarPrivacy | undefined): string {
+  switch (privacy) {
+    case "public":
+      return "Public";
+    case "private":
+      return "Private";
+    case "busy-only":
+      return "Busy only";
+    default:
+      return "Default";
+  }
+}
+
+function formatAttendeeStatusLabel(status: string): string {
+  switch (status.toLowerCase()) {
+    case "accepted":
+      return "Accepted";
+    case "declined":
+      return "Declined";
+    case "tentative":
+      return "Tentative";
+    case "pending":
+    case "needs-action":
+      return "Pending";
+    default:
+      return status.charAt(0).toUpperCase() + status.slice(1);
+  }
+}
+
+function formatGrantTypeLabel(type: CalendarGrantItem["granteeType"]): string {
+  return type === "group" ? "Group" : "Person";
+}
+
+function formatGrantPermissionLabel(permission: CalendarGrantItem["permission"]): string {
+  switch (permission) {
+    case "freebusy":
+      return "Free / Busy";
+    case "read":
+      return "Read";
+    case "write":
+      return "Read & Write";
+  }
+}
+
+function formatRoleLabel(role: string): string {
+  switch (role.toLowerCase()) {
+    case "host":
+      return "Host";
+    case "cohost":
+      return "Co-host";
+    case "guest":
+      return "Guest";
+    case "participant":
+      return "Participant";
+    default:
+      return role.charAt(0).toUpperCase() + role.slice(1);
+  }
+}
+
+function formatStatusLabel(status: string): string {
+  switch (status.toLowerCase()) {
+    case "ready":
+      return "Ready";
+    case "recording":
+      return "Recording";
+    case "processing":
+      return "Processing";
+    case "queued":
+      return "Queued";
+    case "pending":
+      return "Pending";
+    case "failed":
+      return "Failed";
+    default:
+      return status.charAt(0).toUpperCase() + status.slice(1);
+  }
+}
+
 export function CalendarMeetingsView({
   mode,
   events,
@@ -453,8 +549,10 @@ export function CalendarMeetingsView({
   const [fetchedMeetings, setFetchedMeetings] = useState<RichMeetingRoomView[]>([]);
   const [localCreatedMeetings, setLocalCreatedMeetings] = useState<RichMeetingRoomView[]>([]);
   const [createMeetingOpen, setCreateMeetingOpen] = useState(false);
-  const [newMeetingTitle, setNewMeetingTitle] = useState("Ad-hoc Tower Call");
+  const [newMeetingTitle, setNewMeetingTitle] = useState("Quick Video Call");
   const [newMeetingPasscode, setNewMeetingPasscode] = useState("");
+  const [showMeetingPasscode, setShowMeetingPasscode] = useState(false);
+  const [meetingAdvancedOpen, setMeetingAdvancedOpen] = useState(false);
   const [newMeetingWaitingRoom, setNewMeetingWaitingRoom] = useState(true);
   const [newMeetingAllowGuests, setNewMeetingAllowGuests] = useState(true);
   const [newMeetingTranscriptionEnabled, setNewMeetingTranscriptionEnabled] = useState(false);
@@ -500,8 +598,10 @@ export function CalendarMeetingsView({
   const [newTaskPriority, setNewTaskPriority] = useState<number>(0);
   const [newTaskCalendarId, setNewTaskCalendarId] = useState("");
   const [creatingTask, setCreatingTask] = useState(false);
+  const [taskOptionsOpen, setTaskOptionsOpen] = useState(false);
   const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
 
   // Attendee Autocomplete State (org directory + contacts address books)
   const [attendeeSuggestions, setAttendeeSuggestions] = useState<AttendeeSuggestion[]>([]);
@@ -527,8 +627,12 @@ export function CalendarMeetingsView({
   const [attachVideoMeeting, setAttachVideoMeeting] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduleSubmitting, setScheduleSubmitting] = useState(false);
+  const [eventAdvancedOpen, setEventAdvancedOpen] = useState(false);
   const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
   const [scheduleBanner, setScheduleBanner] = useState<string | null>(null);
+  const [calendarPageError, setCalendarPageError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Calendar Sharing & Free/Busy Modal State
   const [shareModalOpen, setShareModalOpen] = useState(false);
@@ -536,8 +640,12 @@ export function CalendarMeetingsView({
   const [shareCalendarId, setShareCalendarId] = useState("");
   const [grants, setGrants] = useState<CalendarGrantItem[]>([]);
   const [grantsLoading, setGrantsLoading] = useState(false);
+  const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserItem[]>([]);
+  const [directoryUsersLoading, setDirectoryUsersLoading] = useState(false);
+  const directoryUsersLoadedRef = useRef(false);
   const [workspaceGroups, setWorkspaceGroups] = useState<WorkspaceGroup[]>([]);
   const [workspaceGroupsLoading, setWorkspaceGroupsLoading] = useState(false);
+  const [confirmRevokeGrantId, setConfirmRevokeGrantId] = useState<string | null>(null);
   const [grantType, setGrantType] = useState<"user" | "group">("user");
   const [grantTarget, setGrantTarget] = useState("");
   const [grantPermission, setGrantPermission] = useState<"freebusy" | "read" | "write">("read");
@@ -699,8 +807,9 @@ export function CalendarMeetingsView({
       if (Array.isArray(data.rooms)) {
         setFetchedMeetings(data.rooms as unknown as RichMeetingRoomView[]);
       }
-    } catch {
-      // Offline / preview fallback
+      setCalendarPageError(null);
+    } catch (err) {
+      setCalendarPageError(getOrpcErrorMessage(err, "Unable to load video meetings."));
     }
   }, []);
 
@@ -710,7 +819,7 @@ export function CalendarMeetingsView({
     }
   }, [mode, activeCallId, loadMeetingRooms]);
 
-  // ---- Load Calendars, Events & CalDAV VTODO Tasks via towerRpc ----
+  // ---- Load Calendars, Events & Tasks via towerRpc ----
   const loadCalendars = useCallback(async () => {
     try {
       const data = await towerRpc.calendar.calendars.list();
@@ -722,8 +831,9 @@ export function CalendarMeetingsView({
         setShareCalendarId((prev) => prev || list[0]?.id || "");
         setFbCalendarIds((prev) => (prev.length > 0 ? prev : list.map((c) => c.id)));
       }
-    } catch {
-      // Offline / preview fallback
+      setCalendarPageError(null);
+    } catch (err) {
+      setCalendarPageError(getOrpcErrorMessage(err, "Unable to load calendars."));
     }
   }, []);
 
@@ -736,8 +846,9 @@ export function CalendarMeetingsView({
       if (Array.isArray(data.events)) {
         setFetchedEvents(data.events as unknown as RichCalendarEvent[]);
       }
-    } catch {
-      // Offline / preview fallback
+      setCalendarPageError(null);
+    } catch (err) {
+      setCalendarPageError(getOrpcErrorMessage(err, "Unable to load calendar events."));
     } finally {
       setCalendarLoading(false);
     }
@@ -754,7 +865,7 @@ export function CalendarMeetingsView({
         setTasks(data.tasks as unknown as CalendarTaskItem[]);
       }
     } catch (err) {
-      setTasksError(getOrpcErrorMessage(err, "Unable to load CalDAV tasks."));
+      setTasksError(getOrpcErrorMessage(err, "Unable to load tasks."));
     } finally {
       setTasksLoading(false);
     }
@@ -1222,7 +1333,7 @@ export function CalendarMeetingsView({
           recordingId,
         });
         setScheduleBanner(
-          `Transcribed recording with Whisper (${result.wordCount} word${result.wordCount === 1 ? "" : "s"}).`,
+          `Transcribed recording (${result.wordCount} word${result.wordCount === 1 ? "" : "s"}).`,
         );
         await loadRoomRecordings(roomId);
         setTranscriptCopied(false);
@@ -1239,7 +1350,7 @@ export function CalendarMeetingsView({
       } catch (err) {
         setRecordingsErrorByRoomId((prev) => ({
           ...prev,
-          [roomId]: getOrpcErrorMessage(err, "Unable to transcribe recording with Whisper."),
+          [roomId]: getOrpcErrorMessage(err, "Unable to transcribe recording."),
         }));
       } finally {
         setTranscribingRecordingId(null);
@@ -1282,7 +1393,7 @@ export function CalendarMeetingsView({
       displayName: null,
       role: null,
       iceServersCount: 0,
-      detail: "Requesting RealtimeKit token…",
+      detail: "Connecting to video call…",
     });
 
     // Live WebSocket subscription to /ws/meetings/:id + gentle 8s background reconcile
@@ -1371,7 +1482,7 @@ export function CalendarMeetingsView({
             displayName: null,
             role: null,
             iceServersCount: 0,
-            detail: data?.error ?? `Token request failed (HTTP ${res.status})`,
+            detail: data?.error ?? `Unable to connect to video call (HTTP ${res.status})`,
           });
           return;
         }
@@ -1404,7 +1515,7 @@ export function CalendarMeetingsView({
             displayName: returnedDisplayName,
             role: returnedRole,
             iceServersCount: iceCount,
-            detail: `Cloudflare RealtimeKit token minted (${iceCount} ICE server${iceCount === 1 ? "" : "s"}).`,
+            detail: "Connected to live video call.",
           });
         } else if (data?.mode === "waiting") {
           setTokenState({
@@ -1416,7 +1527,7 @@ export function CalendarMeetingsView({
             displayName: returnedDisplayName,
             role: returnedRole,
             iceServersCount: 0,
-            detail: "Waiting room active — pending host admission.",
+            detail: "Waiting room active — waiting for the host to admit you.",
           });
         } else {
           setTokenState({
@@ -1429,8 +1540,7 @@ export function CalendarMeetingsView({
             displayName: returnedDisplayName,
             role: returnedRole,
             iceServersCount: iceCount,
-            detail:
-              "Preview mode: CF_REALTIME_APP_ID / CF_REALTIME_API_TOKEN not configured on Worker.",
+            detail: "Local preview mode — live video calling is not configured for this workspace.",
           });
         }
 
@@ -1448,7 +1558,7 @@ export function CalendarMeetingsView({
           displayName: null,
           role: null,
           iceServersCount: 0,
-          detail: "Network error while requesting meeting token.",
+          detail: "Network error while connecting to the video call.",
         });
       });
 
@@ -1686,7 +1796,7 @@ export function CalendarMeetingsView({
           void loadRoomRecordings(meetingId);
         }
       } else if (action === "enable_transcription") {
-        setScheduleBanner("AI transcription (Whisper) enabled — all participants are notified.");
+        setScheduleBanner("AI transcription enabled — all participants are notified.");
       } else if (action === "disable_transcription") {
         setScheduleBanner("AI transcription disabled for this meeting.");
       } else if (action === "end_meeting") {
@@ -1750,8 +1860,10 @@ export function CalendarMeetingsView({
   }
 
   function openCreateMeetingModal() {
-    setNewMeetingTitle("Ad-hoc Tower Call");
+    setNewMeetingTitle("Quick Video Call");
     setNewMeetingPasscode("");
+    setShowMeetingPasscode(false);
+    setMeetingAdvancedOpen(false);
     setNewMeetingWaitingRoom(true);
     setNewMeetingAllowGuests(true);
     setNewMeetingTranscriptionEnabled(false);
@@ -1900,6 +2012,7 @@ export function CalendarMeetingsView({
     setEventAttendees("");
     setEventDescription("");
     setAttachVideoMeeting(true);
+    setEventAdvancedOpen(false);
     setScheduleError(null);
     setScheduleOpen(true);
   }
@@ -1909,6 +2022,15 @@ export function CalendarMeetingsView({
     const endDate = new Date(evt.endsAt);
     const isAllDay = Boolean(evt.allDay);
     const normalizedRrule = evt.rrule ? evt.rrule.replace(/^RRULE:/i, "").trim() : "";
+    const browserTz = getBrowserTimezone();
+    const resolvedTz = evt.timezone || browserTz;
+    const resolvedPrivacy = evt.privacy ?? "default";
+    const hasNonDefaultAdvanced =
+      Boolean(normalizedRrule) ||
+      resolvedPrivacy !== "default" ||
+      Boolean(evt.hideGuestList) ||
+      resolvedTz !== browserTz;
+
     setEditingEvent(evt);
     setEventTitle(evt.title);
     setEventCalendarId(evt.calendarId ?? calendars[0]?.id ?? "");
@@ -1919,14 +2041,15 @@ export function CalendarMeetingsView({
     setEventEndsAt(
       isAllDay ? extractAllDayEndYmd(evt.startsAt, evt.endsAt) : toLocalDateTimeInputValue(endDate),
     );
-    setEventTimezone(evt.timezone || getBrowserTimezone());
+    setEventTimezone(resolvedTz);
     setEventRrule(normalizedRrule);
     setEventLocation(evt.location ?? "");
-    setEventPrivacy(evt.privacy ?? "default");
+    setEventPrivacy(resolvedPrivacy);
     setEventHideGuestList(Boolean(evt.hideGuestList));
     setEventAttendees(evt.attendees.map((a) => a.email).join(", "));
     setEventDescription(evt.description ?? "");
     setAttachVideoMeeting(Boolean(evt.meetingId));
+    setEventAdvancedOpen(hasNonDefaultAdvanced);
     setScheduleError(null);
     setScheduleOpen(true);
   }
@@ -2017,7 +2140,7 @@ export function CalendarMeetingsView({
         if (res.status === 412) {
           setScheduleError(
             data?.error ??
-              "This event was modified elsewhere (ETag mismatch). Refresh and try again.",
+              "This event was updated somewhere else. We refreshed your calendar — please try again.",
           );
           await loadCalendarEvents(selectedCalendarId);
           return;
@@ -2098,7 +2221,7 @@ export function CalendarMeetingsView({
             allDay: eventAllDay,
             timezone: eventTimezone.trim() || "UTC",
             rrule: eventRrule || null,
-            location: eventLocation.trim() || (attachVideoMeeting ? "Tower Video Room" : ""),
+            location: eventLocation.trim() || (attachVideoMeeting ? "Video Call" : ""),
             description: eventDescription.trim(),
             privacy: eventPrivacy,
             hideGuestList: eventHideGuestList,
@@ -2138,7 +2261,7 @@ export function CalendarMeetingsView({
           allDay: eventAllDay,
           timezone: eventTimezone.trim() || "UTC",
           rrule: eventRrule || null,
-          location: eventLocation.trim() || (attachVideoMeeting ? "Tower Video Room" : ""),
+          location: eventLocation.trim() || (attachVideoMeeting ? "Video Call" : ""),
           description: eventDescription.trim(),
           privacy: eventPrivacy,
           hideGuestList: eventHideGuestList,
@@ -2152,7 +2275,7 @@ export function CalendarMeetingsView({
       setScheduleOpen(false);
       setScheduleBanner(
         createdEvent.meetingId
-          ? `Scheduled "${createdEvent.title}" with an attached Tower Video room.`
+          ? `Scheduled "${createdEvent.title}" with an attached video call.`
           : `Scheduled "${createdEvent.title}".`,
       );
       void loadCalendarEvents(selectedCalendarId);
@@ -2165,6 +2288,7 @@ export function CalendarMeetingsView({
 
   async function handleDeleteEvent(evt: RichCalendarEvent) {
     setDeletingEventId(evt.id);
+    setCalendarPageError(null);
     try {
       await towerRpc.calendar.events.delete({ id: evt.id });
       setDeletedEventIds((prev) => new Set(prev).add(evt.id));
@@ -2177,7 +2301,9 @@ export function CalendarMeetingsView({
         setScheduleBanner(`Deleted "${evt.title}".`);
         return;
       }
-      setScheduleError(getOrpcErrorMessage(err, "Unable to delete event."));
+      const message = getOrpcErrorMessage(err, "Unable to delete event.");
+      setScheduleError(message);
+      setCalendarPageError(message);
     } finally {
       setDeletingEventId(null);
     }
@@ -2229,9 +2355,9 @@ export function CalendarMeetingsView({
       setNewTaskSummary("");
       setNewTaskDueAt("");
       setNewTaskPriority(0);
-      setScheduleBanner(`Added task "${summary}" (synced via CalDAV VTODO).`);
+      setScheduleBanner(`Added task "${summary}".`);
     } catch (err) {
-      setTasksError(getOrpcErrorMessage(err, "Unable to create CalDAV task."));
+      setTasksError(getOrpcErrorMessage(err, "Unable to create task."));
     } finally {
       setCreatingTask(false);
     }
@@ -2275,6 +2401,7 @@ export function CalendarMeetingsView({
   async function handleDeleteTask(task: CalendarTaskItem) {
     if (deletingTaskId === task.id) return;
     setDeletingTaskId(task.id);
+    setConfirmDeleteTaskId(null);
     setTasksError(null);
     try {
       await towerRpc.calendar.tasks.delete({ id: task.id });
@@ -2382,13 +2509,16 @@ export function CalendarMeetingsView({
     if (deletingCalendarId) return;
     setDeletingCalendarId(cal.id);
     setNewCalError(null);
+    setCalendarPageError(null);
     try {
       const res = await fetch(`/api/v1/calendar/calendars/${encodeURIComponent(cal.id)}`, {
         method: "DELETE",
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setNewCalError(err?.error ?? "Unable to delete calendar.");
+        const message = err?.error ?? "Unable to delete calendar.";
+        setNewCalError(message);
+        setCalendarPageError(message);
         return;
       }
       setCalendars((prev) => prev.filter((c) => c.id !== cal.id));
@@ -2401,7 +2531,9 @@ export function CalendarMeetingsView({
       setScheduleBanner(`Deleted calendar "${cal.name}".`);
       void loadCalendarEvents("all");
     } catch {
-      setNewCalError("Network error while deleting calendar.");
+      const message = "Network error while deleting calendar.";
+      setNewCalError(message);
+      setCalendarPageError(message);
     } finally {
       setDeletingCalendarId(null);
     }
@@ -2433,13 +2565,42 @@ export function CalendarMeetingsView({
     }
   }, []);
 
+  const loadDirectoryUsers = useCallback(async () => {
+    setDirectoryUsersLoading(true);
+    try {
+      const res = await fetch("/api/v1/directory", {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        users?: Array<{ id?: string; displayName?: string; email?: string }>;
+      };
+      if (Array.isArray(data.users)) {
+        setDirectoryUsers(
+          data.users
+            .filter((u): u is { id: string; displayName?: string; email?: string } => Boolean(u.id))
+            .map((u) => ({
+              id: u.id,
+              displayName: u.displayName?.trim() || u.email?.trim() || u.id,
+              email: u.email?.trim() || "",
+            })),
+        );
+        directoryUsersLoadedRef.current = true;
+      }
+    } catch {
+      // Non-fatal directory lookup fallback
+    } finally {
+      setDirectoryUsersLoading(false);
+    }
+  }, []);
+
   const loadWorkspaceGroups = useCallback(async () => {
     setWorkspaceGroupsLoading(true);
     try {
       const data = await towerRpc.groups.list();
       setWorkspaceGroups(Array.isArray(data.groups) ? data.groups : []);
     } catch {
-      // Non-fatal: falls back to manual group ID input if unavailable
+      // Non-fatal group lookup fallback
     } finally {
       setWorkspaceGroupsLoading(false);
     }
@@ -2447,12 +2608,17 @@ export function CalendarMeetingsView({
 
   useEffect(() => {
     if (shareModalOpen) {
+      setConfirmRevokeGrantId(null);
       void loadWorkspaceGroups();
+      if (!directoryUsersLoadedRef.current) {
+        void loadDirectoryUsers();
+      }
     }
-  }, [shareModalOpen, loadWorkspaceGroups]);
+  }, [shareModalOpen, loadWorkspaceGroups, loadDirectoryUsers]);
 
   useEffect(() => {
     if (shareModalOpen && shareTab === "grants" && shareCalendarId) {
+      setConfirmRevokeGrantId(null);
       void loadCalendarGrants(shareCalendarId);
     }
   }, [shareModalOpen, shareTab, shareCalendarId, loadCalendarGrants]);
@@ -2462,7 +2628,9 @@ export function CalendarMeetingsView({
     if (!shareCalendarId || grantSaving) return;
     const granteeId = grantTarget.trim();
     if (!granteeId) {
-      setGrantError("Enter a user ID or group ID to share with.");
+      setGrantError(
+        grantType === "user" ? "Select a person to share with." : "Select a group to share with.",
+      );
       return;
     }
 
@@ -2483,13 +2651,13 @@ export function CalendarMeetingsView({
       );
       const data = (await res.json().catch(() => null)) as { error?: string } | null;
       if (!res.ok) {
-        setGrantError(data?.error ?? "Unable to add calendar grant.");
+        setGrantError(data?.error ?? "Unable to share calendar access.");
         return;
       }
       setGrantTarget("");
       await loadCalendarGrants(shareCalendarId);
     } catch {
-      setGrantError("Network error while saving calendar grant.");
+      setGrantError("Network error while saving calendar access.");
     } finally {
       setGrantSaving(false);
     }
@@ -2497,6 +2665,7 @@ export function CalendarMeetingsView({
 
   async function handleRevokeGrant(grantId: string) {
     if (!shareCalendarId) return;
+    setConfirmRevokeGrantId(null);
     try {
       const res = await fetch(
         `/api/v1/calendar/calendars/${encodeURIComponent(shareCalendarId)}/grants/${encodeURIComponent(grantId)}`,
@@ -2506,10 +2675,10 @@ export function CalendarMeetingsView({
         setGrants((prev) => prev.filter((g) => g.id !== grantId));
       } else {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setGrantError(err?.error ?? "Unable to revoke grant.");
+        setGrantError(err?.error ?? "Unable to revoke access.");
       }
     } catch {
-      setGrantError("Network error while revoking grant.");
+      setGrantError("Network error while revoking access.");
     }
   }
 
@@ -2761,6 +2930,194 @@ export function CalendarMeetingsView({
     return map;
   }, [calendars]);
 
+  const directoryUserById = useMemo(() => {
+    const map = new Map<string, DirectoryUserItem>();
+    for (const u of directoryUsers) map.set(u.id, u);
+    return map;
+  }, [directoryUsers]);
+
+  const userPrincipalOptions = useMemo<PrincipalOption[]>(
+    () =>
+      directoryUsers.map((u) => ({
+        id: u.id,
+        label: u.displayName,
+        secondary: u.email || undefined,
+        badge: "Person",
+      })),
+    [directoryUsers],
+  );
+
+  const groupPrincipalOptions = useMemo<PrincipalOption[]>(
+    () =>
+      workspaceGroups.map((g) => ({
+        id: g.id,
+        label: g.displayName,
+        secondary:
+          g.description?.trim() || `${g.memberCount} ${g.memberCount === 1 ? "member" : "members"}`,
+        badge: "Group",
+      })),
+    [workspaceGroups],
+  );
+
+  const browserTimezone = useMemo(() => getBrowserTimezone(), []);
+
+  const eventAdvancedSummary = useMemo(() => {
+    const parts: string[] = [];
+    const repeatLabel = formatRruleLabel(eventRrule);
+    if (repeatLabel) parts.push(repeatLabel);
+    if (eventPrivacy !== "default") parts.push(formatPrivacyLabel(eventPrivacy));
+    if (eventHideGuestList) parts.push("Guest list hidden");
+    const tz = eventTimezone.trim();
+    if (tz && tz !== browserTimezone) parts.push(tz);
+    return parts.length > 0 ? parts.join(" · ") : "Defaults";
+  }, [eventRrule, eventPrivacy, eventHideGuestList, eventTimezone, browserTimezone]);
+
+  const meetingAdvancedSummary = useMemo(() => {
+    const parts = [
+      newMeetingWaitingRoom ? "Waiting room on" : "Waiting room off",
+      newMeetingAllowGuests ? "Guest link on" : "Guest link off",
+    ];
+    if (newMeetingPasscode.trim()) {
+      parts.push("Passcode set");
+    }
+    return parts.join(" · ");
+  }, [newMeetingWaitingRoom, newMeetingAllowGuests, newMeetingPasscode]);
+
+  const taskOptionsSummary = useMemo(() => {
+    const parts: string[] = [];
+    const prio = getTaskPriorityMeta(newTaskPriority);
+    if (prio) parts.push(`${prio.label} priority`);
+    if (newTaskDueAt.trim()) {
+      const parsed = new Date(newTaskDueAt);
+      if (!Number.isNaN(parsed.getTime())) {
+        parts.push(
+          `Due ${parsed.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`,
+        );
+      }
+    }
+    if (selectedCalendarId === "all" && calendars.length > 1 && newTaskCalendarId) {
+      const cal = calendarNameById.get(newTaskCalendarId);
+      if (cal) parts.push(cal.name);
+    }
+    return parts.length > 0 ? parts.join(" · ") : "Optional";
+  }, [
+    newTaskPriority,
+    newTaskDueAt,
+    selectedCalendarId,
+    calendars.length,
+    newTaskCalendarId,
+    calendarNameById,
+  ]);
+
+  const periodUnit = calendarView === "month" ? "month" : calendarView === "week" ? "week" : "day";
+  const canUseHostControls = selfRole === "host" || selfRole === "cohost" || !selfRole;
+
+  const dayEventsForAnchor = useMemo(
+    () => mergedEvents.filter((evt) => eventOccursOnLocalDay(evt, anchorDate)),
+    [mergedEvents, anchorDate],
+  );
+  const dayAllDayEvents = useMemo(
+    () => dayEventsForAnchor.filter((evt) => Boolean(evt.allDay)),
+    [dayEventsForAnchor],
+  );
+  const dayEarlyEvents = useMemo(
+    () => dayEventsForAnchor.filter((evt) => !evt.allDay && new Date(evt.startsAt).getHours() < 7),
+    [dayEventsForAnchor],
+  );
+  const dayLateEvents = useMemo(
+    () => dayEventsForAnchor.filter((evt) => !evt.allDay && new Date(evt.startsAt).getHours() > 22),
+    [dayEventsForAnchor],
+  );
+
+  function requestDeleteCalendarConfirm(cal: CalendarItem, fromEditModal = false) {
+    if (fromEditModal) {
+      setCalModalMode(null);
+    }
+    setPendingConfirm({
+      title: `Delete '${cal.name}'?`,
+      description: "This permanently removes the calendar, its events, and its sharing access.",
+      confirmLabel: "Delete Calendar",
+      onConfirm: () => handleDeleteCalendar(cal),
+      onCancel: fromEditModal ? () => setCalModalMode("edit") : undefined,
+    });
+  }
+
+  function requestDeleteEventConfirm(evt: RichCalendarEvent, fromEditModal = false) {
+    if (fromEditModal) {
+      setScheduleOpen(false);
+    }
+    setPendingConfirm({
+      title: `Delete '${evt.title}'?`,
+      description: "This removes the event from your calendar.",
+      confirmLabel: "Delete Event",
+      onConfirm: () => handleDeleteEvent(evt),
+      onCancel: fromEditModal ? () => setScheduleOpen(true) : undefined,
+    });
+  }
+
+  function requestEndMeetingConfirm(meetingId: string) {
+    setPendingConfirm({
+      title: "End meeting for everyone?",
+      description: "All participants will be disconnected immediately.",
+      confirmLabel: "End Meeting",
+      onConfirm: () => handleModerateRoom(meetingId, "end_meeting"),
+    });
+  }
+
+  function requestRemoveParticipantConfirm(
+    meetingId: string,
+    participantId: string,
+    displayName: string,
+  ) {
+    setPendingConfirm({
+      title: `Remove ${displayName}?`,
+      description: "They will be disconnected from this video call.",
+      confirmLabel: "Remove Participant",
+      onConfirm: () => handleModerateRoom(meetingId, "remove_participant", participantId),
+    });
+  }
+
+  function renderDayTimelineEvent(evt: RichCalendarEvent) {
+    return (
+      <div
+        key={evt.id}
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-accent/50 px-3 py-2"
+      >
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-foreground">{evt.title}</p>
+          <p className="text-xs tabular-nums text-muted-foreground">
+            {evt.allDay
+              ? "All day"
+              : `${new Date(evt.startsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} – ${new Date(evt.endsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
+            {evt.location ? ` · ${evt.location}` : ""}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {evt.meetingId && (
+            <Button
+              variant="primary"
+              size="sm"
+              className="min-h-11"
+              onClick={() => evt.meetingId && onJoinCall(evt.meetingId)}
+            >
+              <Video className="size-3.5" aria-hidden="true" />
+              <span>Join Video Call</span>
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="min-h-11"
+            onClick={() => openEditEventModal(evt)}
+          >
+            <Edit3 className="size-3.5" aria-hidden="true" />
+            <span>Edit</span>
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
       if (taskStatusFilter === "open") return t.status !== "COMPLETED" && t.status !== "CANCELLED";
@@ -2831,8 +3188,8 @@ export function CalendarMeetingsView({
           </div>
         ) : items.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            No recordings archived for this room yet. Start recording during a live call to archive
-            media in R2.
+            No recordings saved for this meeting yet. Start recording during a live call to save a
+            copy here.
           </p>
         ) : (
           <div className="space-y-2">
@@ -2859,7 +3216,7 @@ export function CalendarMeetingsView({
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone={statusTone}>{rec.status}</Badge>
+                      <Badge tone={statusTone}>{formatStatusLabel(rec.status)}</Badge>
                       {rec.transcriptStatus && rec.transcriptStatus !== "disabled" && (
                         <Badge
                           tone={
@@ -2870,7 +3227,7 @@ export function CalendarMeetingsView({
                                 : "warning"
                           }
                         >
-                          Transcript: {rec.transcriptStatus}
+                          Transcript: {formatStatusLabel(rec.transcriptStatus)}
                         </Badge>
                       )}
                       {rec.transcriptLanguage && (
@@ -2925,7 +3282,7 @@ export function CalendarMeetingsView({
                         onClick={() => void handleTranscribeRecording(roomId, rec.id)}
                       >
                         <Sparkles className="size-3.5" aria-hidden="true" />
-                        <span>{isTranscribing ? "Transcribing…" : "Transcribe with Whisper"}</span>
+                        <span>{isTranscribing ? "Transcribing…" : "Transcribe Recording"}</span>
                       </Button>
                     )}
                   </div>
@@ -2956,11 +3313,11 @@ export function CalendarMeetingsView({
             <Calendar className="size-5" />
           )
         }
-        title={mode === "calendar" ? "Calendar & Scheduling" : "Cloudflare Realtime Video Calls"}
+        title={mode === "calendar" ? "Calendar & Scheduling" : "Video Meetings"}
         description={
           mode === "calendar"
-            ? "CalDAV-ready scheduling with automatic Tower Video links, sharing grants, free/busy, and iMIP invitations."
-            : "Edge-native WebRTC meetings powered by Cloudflare RealtimeKit + Anycast TURN + MeetingRoomHub Durable Objects."
+            ? "Manage calendars, events, availability, and video calls — synced via CalDAV."
+            : "Host video calls with waiting rooms, guest links, passcodes, and optional recordings."
         }
         actions={
           <>
@@ -2978,7 +3335,7 @@ export function CalendarMeetingsView({
                   }}
                 >
                   <Share2 className="size-4" aria-hidden="true" />
-                  <span>Share &amp; Free/Busy</span>
+                  <span>Share &amp; Availability</span>
                 </Button>
                 <Button variant="primary" size="touch" onClick={() => openCreateEventModal()}>
                   <CalendarPlus className="size-4" aria-hidden="true" />
@@ -2998,6 +3355,46 @@ export function CalendarMeetingsView({
         }
       />
 
+      {calendarPageError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span>{calendarPageError}</span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              onClick={() => {
+                setCalendarPageError(null);
+                if (mode === "calendar") {
+                  void loadCalendars();
+                  void loadCalendarEvents(selectedCalendarId);
+                } else {
+                  void loadMeetingRooms();
+                }
+              }}
+            >
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <span>Retry</span>
+            </Button>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              title="Dismiss error"
+              onClick={() => setCalendarPageError(null)}
+              className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg text-destructive/80 transition-colors duration-150 hover:bg-destructive/15 hover:text-destructive focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {scheduleBanner && (
         <div
           role="status"
@@ -3010,6 +3407,7 @@ export function CalendarMeetingsView({
           <button
             type="button"
             aria-label="Dismiss banner"
+            title="Dismiss banner"
             onClick={() => setScheduleBanner(null)}
             className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
@@ -3062,6 +3460,7 @@ export function CalendarMeetingsView({
               variant="ghost"
               size="icon-touch"
               aria-label="Close greenroom"
+              title="Close greenroom"
               onClick={() => setGreenroomRoomId(null)}
             >
               <X className="size-4" aria-hidden="true" />
@@ -3250,7 +3649,7 @@ export function CalendarMeetingsView({
                   }}
                 >
                   <Video className="size-4" aria-hidden="true" />
-                  <span>Enter Room</span>
+                  <span>Join Video Call</span>
                 </Button>
               </div>
             </div>
@@ -3277,20 +3676,20 @@ export function CalendarMeetingsView({
                 <Radio className="size-3" aria-hidden="true" />
                 <span>
                   {rtkConnected
-                    ? "RealtimeKit Live"
+                    ? "Live"
                     : rtk.connectionState === "connecting"
-                      ? "Connecting WebRTC…"
+                      ? "Connecting…"
                       : rtk.connectionState === "error"
-                        ? "WebRTC Error"
+                        ? "Connection Error"
                         : tokenState.status === "live"
-                          ? "Media Token Ready"
+                          ? "Ready"
                           : tokenState.status === "loading"
-                            ? "Minting Token…"
+                            ? "Connecting…"
                             : tokenState.status === "waiting"
                               ? "In Waiting Room"
                               : tokenState.status === "error"
-                                ? "Token Error"
-                                : "Preview Mode (Unconfigured)"}
+                                ? "Connection Error"
+                                : "Local Preview"}
                 </span>
               </Badge>
               <h3 className="truncate text-sm font-semibold text-foreground">{activeCall.title}</h3>
@@ -3318,7 +3717,7 @@ export function CalendarMeetingsView({
                   AI Transcription
                 </Badge>
               )}
-              {meetingWsConnected && <Badge tone="info">Live Roster Sync</Badge>}
+              {meetingWsConnected && <Badge tone="info">Live Sync</Badge>}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <Button
@@ -3378,20 +3777,20 @@ export function CalendarMeetingsView({
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {activeCallRecording && <Badge tone="destructive">REC</Badge>}
-                {activeCallTranscription && <Badge tone="warning">Whisper Opt-In</Badge>}
+                {activeCallTranscription && <Badge tone="warning">AI Transcription</Badge>}
               </div>
             </div>
           )}
 
-          {/* Honest RealtimeKit & Local Media Status Bar */}
+          {/* Call Connection & Local Media Status Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background/70 px-4 py-2 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <AlertCircle className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
               <span>
                 {rtkConnected
-                  ? `Connected to Cloudflare RealtimeKit WebRTC SFU · ${mergedRemoteTiles.length + 1} participant${mergedRemoteTiles.length === 0 ? "" : "s"} in room.`
+                  ? `Connected · ${mergedRemoteTiles.length + 1} participant${mergedRemoteTiles.length === 0 ? "" : "s"} in call.`
                   : rtk.connectionState === "connecting"
-                    ? "Joining Cloudflare RealtimeKit WebRTC media transport…"
+                    ? "Connecting audio and video…"
                     : tokenState.detail}
               </span>
             </span>
@@ -3460,8 +3859,8 @@ export function CalendarMeetingsView({
                         <p className="truncate text-sm font-medium text-foreground">
                           {guest.displayName}
                         </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {guest.role} · joined{" "}
+                        <p className="text-[11px] tabular-nums text-muted-foreground">
+                          {formatRoleLabel(guest.role)} · joined{" "}
                           {new Date(guest.joinedAt).toLocaleTimeString([], {
                             hour: "numeric",
                             minute: "2-digit",
@@ -3637,7 +4036,7 @@ export function CalendarMeetingsView({
                       {p.displayName}
                     </span>
                   )}
-                  <Badge tone="neutral">{p.role}</Badge>
+                  <Badge tone="neutral">{formatRoleLabel(p.role)}</Badge>
                   {p.audioMuted && <Badge tone="destructive">Muted</Badge>}
                   {p.screenSharing && <Badge tone="info">Sharing screen</Badge>}
                 </div>
@@ -3668,10 +4067,10 @@ export function CalendarMeetingsView({
                       disabled={moderatingKey === `remove_participant:${p.serverParticipantId}`}
                       onClick={() => {
                         if (p.serverParticipantId) {
-                          void handleModerateRoom(
+                          requestRemoveParticipantConfirm(
                             activeCall.id,
-                            "remove_participant",
                             p.serverParticipantId,
+                            p.displayName,
                           );
                         }
                       }}
@@ -3686,156 +4085,183 @@ export function CalendarMeetingsView({
           </div>
 
           {/* Call & Host Moderation Bar */}
-          <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border bg-card px-4 py-3">
-            <Button
-              variant={effectiveMicMuted ? "destructive" : "outline"}
-              size="touch"
-              aria-pressed={effectiveMicMuted}
-              onClick={() => {
-                if (rtkConnected) {
-                  const nextMuted = !effectiveMicMuted;
-                  setMicMuted(nextMuted);
-                  void rtk.setAudioEnabled(!nextMuted);
-                } else {
-                  setMicMuted((v) => !v);
-                }
-              }}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-card px-4 py-3">
+            {/* Personal Media & Exit */}
+            <fieldset
+              aria-label="Personal call controls"
+              className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
             >
-              {effectiveMicMuted ? (
-                <MicOff className="size-4" aria-hidden="true" />
-              ) : (
-                <Mic className="size-4" aria-hidden="true" />
-              )}
-              <span>{effectiveMicMuted ? "Unmute" : "Mute"}</span>
-            </Button>
-            <Button
-              variant={effectiveCamMuted ? "destructive" : "outline"}
-              size="touch"
-              aria-pressed={effectiveCamMuted}
-              onClick={() => {
-                if (rtkConnected) {
-                  const nextMuted = !effectiveCamMuted;
-                  setCamMuted(nextMuted);
-                  void rtk.setVideoEnabled(!nextMuted);
-                } else {
-                  setCamMuted((v) => !v);
-                }
-              }}
-            >
-              {effectiveCamMuted ? (
-                <VideoOff className="size-4" aria-hidden="true" />
-              ) : (
-                <Video className="size-4" aria-hidden="true" />
-              )}
-              <span>{effectiveCamMuted ? "Camera Off" : "Camera On"}</span>
-            </Button>
-            <Button
-              variant={effectiveSharing ? "primary" : "outline"}
-              size="touch"
-              aria-pressed={effectiveSharing}
-              onClick={() => {
-                if (rtkConnected) {
-                  void rtk.toggleScreenShare();
-                } else {
-                  void handleTogglePreviewScreenShare();
-                }
-              }}
-            >
-              <MonitorUp className="size-4" aria-hidden="true" />
-              <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
-            </Button>
-            <Button
-              variant={activeCallRecording ? "destructive" : "outline"}
-              size="touch"
-              aria-pressed={activeCallRecording}
-              disabled={
-                moderatingKey === "start_recording:room" || moderatingKey === "stop_recording:room"
-              }
-              onClick={() =>
-                void handleModerateRoom(
-                  activeCall.id,
-                  activeCallRecording ? "stop_recording" : "start_recording",
-                )
-              }
-            >
-              {activeCallRecording ? (
-                <>
-                  <Square className="size-4" aria-hidden="true" />
-                  <span>Stop Recording</span>
-                </>
-              ) : (
-                <>
-                  <Radio className="size-4" aria-hidden="true" />
-                  <span>Record</span>
-                </>
-              )}
-            </Button>
-            {capabilities.transcriptionGloballyEnabled && (
               <Button
-                variant={activeCallTranscription ? "secondary" : "outline"}
+                variant={effectiveMicMuted ? "destructive" : "outline"}
                 size="touch"
-                aria-pressed={activeCallTranscription}
-                disabled={
-                  moderatingKey === "enable_transcription:room" ||
-                  moderatingKey === "disable_transcription:room"
-                }
-                onClick={() =>
-                  void handleModerateRoom(
-                    activeCall.id,
-                    activeCallTranscription ? "disable_transcription" : "enable_transcription",
-                  )
-                }
+                aria-pressed={effectiveMicMuted}
+                onClick={() => {
+                  if (rtkConnected) {
+                    const nextMuted = !effectiveMicMuted;
+                    setMicMuted(nextMuted);
+                    void rtk.setAudioEnabled(!nextMuted);
+                  } else {
+                    setMicMuted((v) => !v);
+                  }
+                }}
               >
-                <Sparkles className="size-4" aria-hidden="true" />
-                <span>
-                  {activeCallTranscription
-                    ? "Disable AI Transcription"
-                    : "Enable AI Transcription (Whisper)"}
-                </span>
+                {effectiveMicMuted ? (
+                  <MicOff className="size-4" aria-hidden="true" />
+                ) : (
+                  <Mic className="size-4" aria-hidden="true" />
+                )}
+                <span>{effectiveMicMuted ? "Unmute" : "Mute"}</span>
               </Button>
+              <Button
+                variant={effectiveCamMuted ? "destructive" : "outline"}
+                size="touch"
+                aria-pressed={effectiveCamMuted}
+                onClick={() => {
+                  if (rtkConnected) {
+                    const nextMuted = !effectiveCamMuted;
+                    setCamMuted(nextMuted);
+                    void rtk.setVideoEnabled(!nextMuted);
+                  } else {
+                    setCamMuted((v) => !v);
+                  }
+                }}
+              >
+                {effectiveCamMuted ? (
+                  <VideoOff className="size-4" aria-hidden="true" />
+                ) : (
+                  <Video className="size-4" aria-hidden="true" />
+                )}
+                <span>{effectiveCamMuted ? "Camera Off" : "Camera On"}</span>
+              </Button>
+              <Button
+                variant={effectiveSharing ? "primary" : "outline"}
+                size="touch"
+                aria-pressed={effectiveSharing}
+                onClick={() => {
+                  if (rtkConnected) {
+                    void rtk.toggleScreenShare();
+                  } else {
+                    void handleTogglePreviewScreenShare();
+                  }
+                }}
+              >
+                <MonitorUp className="size-4" aria-hidden="true" />
+                <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
+              </Button>
+              <Button
+                variant="destructive"
+                size="touch"
+                disabled={leavingCall}
+                onClick={() => void handleLeaveCall()}
+              >
+                <PhoneOff className="size-4" aria-hidden="true" />
+                <span>{leavingCall ? "Leaving…" : "Leave"}</span>
+              </Button>
+            </fieldset>
+
+            {/* Host Controls */}
+            {canUseHostControls && (
+              <fieldset
+                aria-label="Host controls"
+                className="m-0 flex flex-wrap items-center gap-2 border-0 border-t border-border p-0 pt-2.5 lg:border-t-0 lg:border-s lg:ps-3 lg:pt-0"
+              >
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Host
+                </span>
+                <Button
+                  variant={activeCallRecording ? "destructive" : "outline"}
+                  size="touch"
+                  aria-pressed={activeCallRecording}
+                  title={
+                    !activeCallRecording && capabilitiesLoaded && !capabilities.recordingSupported
+                      ? "Recording is not enabled for this workspace"
+                      : undefined
+                  }
+                  disabled={
+                    moderatingKey === "start_recording:room" ||
+                    moderatingKey === "stop_recording:room" ||
+                    (!activeCallRecording && capabilitiesLoaded && !capabilities.recordingSupported)
+                  }
+                  onClick={() =>
+                    void handleModerateRoom(
+                      activeCall.id,
+                      activeCallRecording ? "stop_recording" : "start_recording",
+                    )
+                  }
+                >
+                  {activeCallRecording ? (
+                    <>
+                      <Square className="size-4" aria-hidden="true" />
+                      <span>Stop Recording</span>
+                    </>
+                  ) : (
+                    <>
+                      <Radio className="size-4" aria-hidden="true" />
+                      <span>Record</span>
+                    </>
+                  )}
+                </Button>
+                {capabilities.transcriptionGloballyEnabled && (
+                  <Button
+                    variant={activeCallTranscription ? "secondary" : "outline"}
+                    size="touch"
+                    aria-pressed={activeCallTranscription}
+                    disabled={
+                      moderatingKey === "enable_transcription:room" ||
+                      moderatingKey === "disable_transcription:room"
+                    }
+                    onClick={() =>
+                      void handleModerateRoom(
+                        activeCall.id,
+                        activeCallTranscription ? "disable_transcription" : "enable_transcription",
+                      )
+                    }
+                  >
+                    <Sparkles className="size-4" aria-hidden="true" />
+                    <span>
+                      {activeCallTranscription
+                        ? "Disable AI Transcription"
+                        : "Enable AI Transcription"}
+                    </span>
+                  </Button>
+                )}
+                <Button
+                  variant={activeCallLocked ? "secondary" : "outline"}
+                  size="touch"
+                  disabled={
+                    moderatingKey === "lock_room:room" || moderatingKey === "unlock_room:room"
+                  }
+                  onClick={() =>
+                    void handleModerateRoom(
+                      activeCall.id,
+                      activeCallLocked ? "unlock_room" : "lock_room",
+                    )
+                  }
+                >
+                  {activeCallLocked ? (
+                    <>
+                      <Unlock className="size-4" aria-hidden="true" />
+                      <span>Unlock Room</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="size-4" aria-hidden="true" />
+                      <span>Lock Room</span>
+                    </>
+                  )}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  className="text-destructive"
+                  disabled={moderatingKey === "end_meeting:room"}
+                  onClick={() => requestEndMeetingConfirm(activeCall.id)}
+                >
+                  <Shield className="size-4" aria-hidden="true" />
+                  <span>End Meeting</span>
+                </Button>
+              </fieldset>
             )}
-            <Button
-              variant={activeCallLocked ? "secondary" : "outline"}
-              size="touch"
-              disabled={moderatingKey === "lock_room:room" || moderatingKey === "unlock_room:room"}
-              onClick={() =>
-                void handleModerateRoom(
-                  activeCall.id,
-                  activeCallLocked ? "unlock_room" : "lock_room",
-                )
-              }
-            >
-              {activeCallLocked ? (
-                <>
-                  <Unlock className="size-4" aria-hidden="true" />
-                  <span>Unlock Room</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="size-4" aria-hidden="true" />
-                  <span>Lock Room</span>
-                </>
-              )}
-            </Button>
-            <Button
-              variant="outline"
-              size="touch"
-              className="text-destructive"
-              disabled={moderatingKey === "end_meeting:room"}
-              onClick={() => void handleModerateRoom(activeCall.id, "end_meeting")}
-            >
-              <Shield className="size-4" aria-hidden="true" />
-              <span>End Meeting</span>
-            </Button>
-            <Button
-              variant="destructive"
-              size="touch"
-              disabled={leavingCall}
-              onClick={() => void handleLeaveCall()}
-            >
-              <PhoneOff className="size-4" aria-hidden="true" />
-              <span>{leavingCall ? "Leaving…" : "Leave"}</span>
-            </Button>
           </div>
           {expandedRecordingsRoomIds.has(activeCall.id) && renderRecordingsPanel(activeCall.id)}
         </Card>
@@ -3907,7 +4333,7 @@ export function CalendarMeetingsView({
                       size="sm"
                       className="min-h-11 text-destructive"
                       disabled={deletingCalendarId === selectedCalendar.id}
-                      onClick={() => void handleDeleteCalendar(selectedCalendar)}
+                      onClick={() => requestDeleteCalendarConfirm(selectedCalendar, false)}
                     >
                       <Trash2 className="size-3.5" aria-hidden="true" />
                       <span>
@@ -3943,7 +4369,8 @@ export function CalendarMeetingsView({
                   <Button
                     variant="outline"
                     size="icon-touch"
-                    aria-label="Previous period"
+                    aria-label={`Previous ${periodUnit}`}
+                    title={`Previous ${periodUnit}`}
                     onClick={() => shiftDate(-1)}
                   >
                     <ChevronLeft className="size-4" aria-hidden="true" />
@@ -3954,7 +4381,8 @@ export function CalendarMeetingsView({
                   <Button
                     variant="outline"
                     size="icon-touch"
-                    aria-label="Next period"
+                    aria-label={`Next ${periodUnit}`}
+                    title={`Next ${periodUnit}`}
                     onClick={() => shiftDate(1)}
                   >
                     <ChevronRight className="size-4" aria-hidden="true" />
@@ -3992,7 +4420,7 @@ export function CalendarMeetingsView({
           {/* MONTH VIEW */}
           {calendarView === "month" && (
             <Card className="overflow-x-auto p-2 sm:p-3">
-              <div className="sm:min-w-[640px]">
+              <div className="lg:min-w-[640px]">
                 <div className="grid grid-cols-7 gap-1 pb-2 text-center text-xs font-semibold text-muted-foreground">
                   {DAY_NAMES.map((day) => (
                     <div key={day} className="py-1">
@@ -4005,6 +4433,7 @@ export function CalendarMeetingsView({
                     const inCurrentMonth = day.getMonth() === anchorDate.getMonth();
                     const isToday = isSameLocalDay(day, today);
                     const dayEvents = mergedEvents.filter((evt) => eventOccursOnLocalDay(evt, day));
+                    const dayAriaLabel = `View ${day.toDateString()}${dayEvents.length > 0 ? ` (${dayEvents.length} ${dayEvents.length === 1 ? "event" : "events"})` : ""}`;
                     return (
                       <div
                         key={day.toISOString()}
@@ -4020,13 +4449,14 @@ export function CalendarMeetingsView({
                         <div className="flex items-center justify-center sm:justify-between">
                           <button
                             type="button"
+                            aria-label={dayAriaLabel}
                             title={`View ${day.toDateString()}`}
                             onClick={() => {
                               setAnchorDate(day);
                               setCalendarView("day");
                             }}
                             className={cn(
-                              "inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-full text-xs font-semibold tabular-nums transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-7 sm:min-h-0 sm:min-w-0",
+                              "inline-flex min-h-11 w-full cursor-pointer items-center justify-center rounded-full text-xs font-semibold tabular-nums transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-8 sm:min-h-0 sm:w-8",
                               isToday ? "bg-primary text-primary-foreground" : "hover:bg-muted",
                             )}
                           >
@@ -4035,6 +4465,7 @@ export function CalendarMeetingsView({
                           <button
                             type="button"
                             aria-label={`Schedule event on ${day.toDateString()}`}
+                            title={`Schedule event on ${day.toDateString()}`}
                             onClick={() => openCreateEventModal(day)}
                             className="hidden size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:inline-flex sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                           >
@@ -4080,9 +4511,16 @@ export function CalendarMeetingsView({
                             );
                           })}
                           {dayEvents.length > 3 && (
-                            <span className="block px-1 text-[10px] font-medium tabular-nums text-muted-foreground">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAnchorDate(day);
+                                setCalendarView("day");
+                              }}
+                              className="block w-full cursor-pointer rounded px-1 py-0.5 text-start text-[10px] font-medium tabular-nums text-primary transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            >
                               +{dayEvents.length - 3} more
-                            </span>
+                            </button>
                           )}
                         </div>
                       </div>
@@ -4123,6 +4561,7 @@ export function CalendarMeetingsView({
                           variant="ghost"
                           size="icon-touch"
                           aria-label={`Add event on ${day.toDateString()}`}
+                          title={`Add event on ${day.toDateString()}`}
                           onClick={() => openCreateEventModal(day)}
                         >
                           <Plus className="size-3.5" aria-hidden="true" />
@@ -4166,63 +4605,55 @@ export function CalendarMeetingsView({
           {/* DAY TIMELINE VIEW */}
           {calendarView === "day" && (
             <Card className="divide-y divide-border overflow-hidden">
+              {dayAllDayEvents.length > 0 && (
+                <div className="grid grid-cols-[88px_minmax(0,1fr)] gap-3 bg-muted/25 px-4 py-3">
+                  <div className="pt-1">
+                    <Badge tone="info">All day</Badge>
+                  </div>
+                  <div className="space-y-2">{dayAllDayEvents.map(renderDayTimelineEvent)}</div>
+                </div>
+              )}
+
+              {dayEarlyEvents.length > 0 && (
+                <div className="grid grid-cols-[88px_minmax(0,1fr)] gap-3 bg-muted/15 px-4 py-3">
+                  <div className="pt-1">
+                    <p className="text-xs font-semibold text-foreground">Early hours</p>
+                    <p className="text-[11px] tabular-nums text-muted-foreground">
+                      12:00 AM – 6:59 AM
+                    </p>
+                  </div>
+                  <div className="space-y-2">{dayEarlyEvents.map(renderDayTimelineEvent)}</div>
+                </div>
+              )}
+
               {TIMELINE_HOURS.map((hour) => {
-                const hourEvents = mergedEvents.filter((evt) => {
-                  if (!eventOccursOnLocalDay(evt, anchorDate)) return false;
-                  if (evt.allDay) return hour === 7;
-                  return new Date(evt.startsAt).getHours() === hour;
-                });
+                const hourEvents = dayEventsForAnchor.filter(
+                  (evt) => !evt.allDay && new Date(evt.startsAt).getHours() === hour,
+                );
                 const label = `${hour % 12 === 0 ? 12 : hour % 12}:00 ${hour < 12 ? "AM" : "PM"}`;
                 return (
-                  <div key={hour} className="grid grid-cols-[80px_minmax(0,1fr)] gap-3 px-4 py-2.5">
+                  <div key={hour} className="grid grid-cols-[88px_minmax(0,1fr)] gap-3 px-4 py-2.5">
                     <span className="pt-1 text-xs font-medium tabular-nums text-muted-foreground">
                       {label}
                     </span>
                     <div className="min-h-10 space-y-2">
-                      {hourEvents.map((evt) => (
-                        <div
-                          key={evt.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-accent/50 px-3 py-2"
-                        >
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-semibold text-foreground">
-                              {evt.title}
-                            </p>
-                            <p className="text-xs tabular-nums text-muted-foreground">
-                              {evt.allDay
-                                ? "All day"
-                                : `${new Date(evt.startsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} – ${new Date(evt.endsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
-                              {evt.location ? ` · ${evt.location}` : ""}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            {evt.meetingId && (
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                className="min-h-11"
-                                onClick={() => evt.meetingId && onJoinCall(evt.meetingId)}
-                              >
-                                <Video className="size-3.5" aria-hidden="true" />
-                                <span>Join</span>
-                              </Button>
-                            )}
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="min-h-11"
-                              onClick={() => openEditEventModal(evt)}
-                            >
-                              <Edit3 className="size-3.5" aria-hidden="true" />
-                              <span>Edit</span>
-                            </Button>
-                          </div>
-                        </div>
-                      ))}
+                      {hourEvents.map(renderDayTimelineEvent)}
                     </div>
                   </div>
                 );
               })}
+
+              {dayLateEvents.length > 0 && (
+                <div className="grid grid-cols-[88px_minmax(0,1fr)] gap-3 bg-muted/15 px-4 py-3">
+                  <div className="pt-1">
+                    <p className="text-xs font-semibold text-foreground">Late night</p>
+                    <p className="text-[11px] tabular-nums text-muted-foreground">
+                      11:00 PM – 11:59 PM
+                    </p>
+                  </div>
+                  <div className="space-y-2">{dayLateEvents.map(renderDayTimelineEvent)}</div>
+                </div>
+              )}
             </Card>
           )}
 
@@ -4252,13 +4683,32 @@ export function CalendarMeetingsView({
               ) : mergedEvents.length === 0 ? (
                 <EmptyState
                   icon={<Calendar className="size-5" />}
-                  title="No scheduled events"
-                  description="Create your first calendar event with optional recurrence, privacy controls, and a Tower Video room."
+                  title={
+                    selectedCalendar
+                      ? `No events in ${selectedCalendar.name}`
+                      : "No scheduled events"
+                  }
+                  description={
+                    selectedCalendar
+                      ? "Switch back to all calendars or schedule an event on this calendar."
+                      : "Create your first calendar event with optional repeat rules, privacy settings, and a video call."
+                  }
                   action={
-                    <Button variant="primary" size="touch" onClick={() => openCreateEventModal()}>
-                      <CalendarPlus className="size-4" aria-hidden="true" />
-                      <span>Schedule Event</span>
-                    </Button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {selectedCalendar && (
+                        <Button
+                          variant="outline"
+                          size="touch"
+                          onClick={() => setSelectedCalendarId("all")}
+                        >
+                          Show All Calendars
+                        </Button>
+                      )}
+                      <Button variant="primary" size="touch" onClick={() => openCreateEventModal()}>
+                        <CalendarPlus className="size-4" aria-hidden="true" />
+                        <span>Schedule Event</span>
+                      </Button>
+                    </div>
                   }
                 />
               ) : (
@@ -4283,7 +4733,7 @@ export function CalendarMeetingsView({
                             </Badge>
                           )}
                           {evt.privacy && evt.privacy !== "default" && (
-                            <Badge tone="neutral">{evt.privacy}</Badge>
+                            <Badge tone="neutral">{formatPrivacyLabel(evt.privacy)}</Badge>
                           )}
                         </div>
                         <p className="mt-1 flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
@@ -4308,7 +4758,7 @@ export function CalendarMeetingsView({
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             {evt.attendees.map((att) => (
                               <Badge key={att.email} tone="neutral">
-                                {att.email} · {att.status}
+                                {att.email} · {formatAttendeeStatusLabel(att.status)}
                               </Badge>
                             ))}
                           </div>
@@ -4327,8 +4777,9 @@ export function CalendarMeetingsView({
                           variant="ghost"
                           size="icon-touch"
                           aria-label={`Delete ${evt.title}`}
+                          title={`Delete ${evt.title}`}
                           disabled={deletingEventId === evt.id}
-                          onClick={() => void handleDeleteEvent(evt)}
+                          onClick={() => requestDeleteEventConfirm(evt, false)}
                         >
                           <Trash2 className="size-4 text-destructive" aria-hidden="true" />
                         </Button>
@@ -4341,7 +4792,7 @@ export function CalendarMeetingsView({
                             }}
                           >
                             <Video className="size-4" aria-hidden="true" />
-                            <span>Join Tower Call</span>
+                            <span>Join Video Call</span>
                           </Button>
                         )}
                       </div>
@@ -4352,19 +4803,24 @@ export function CalendarMeetingsView({
             </div>
           )}
 
-          {/* CALDAV VTODO TASKS & REMINDERS VIEW */}
+          {/* TASKS & REMINDERS VIEW */}
           {calendarView === "tasks" && (
             <div className="space-y-4">
               <Card className="space-y-3 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ListTodo className="size-4 text-primary" aria-hidden="true" />
-                    <h3 className="text-sm font-semibold text-foreground">
-                      Tasks &amp; Reminders (CalDAV VTODO)
-                    </h3>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <ListTodo className="size-4 text-primary" aria-hidden="true" />
+                      <h3 className="text-sm font-semibold text-foreground">
+                        Tasks &amp; Reminders
+                      </h3>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Synced via CalDAV with Apple Reminders, Thunderbird, and DAVx5.
+                    </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="info">Apple Reminders &amp; DAVx5 synced</Badge>
+                    <Badge tone="info">CalDAV synced</Badge>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -4381,74 +4837,92 @@ export function CalendarMeetingsView({
                 {tasksError && (
                   <div
                     role="alert"
-                    className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
                   >
-                    {tasksError}
+                    <span>{tasksError}</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => void loadCalendarTasks(selectedCalendarId)}
+                    >
+                      <RefreshCw className="size-3.5" aria-hidden="true" />
+                      <span>Retry</span>
+                    </Button>
                   </div>
                 )}
 
                 <form
                   onSubmit={handleCreateTask}
-                  className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/25 p-3 md:grid-cols-12"
+                  className="space-y-3 rounded-lg border border-border bg-muted/25 p-3"
                 >
-                  <div className="md:col-span-5">
-                    <Input
-                      id="new-calendar-task-input"
-                      label="New task"
-                      required
-                      maxLength={300}
-                      placeholder="e.g. Review Q4 incident runbook"
-                      value={newTaskSummary}
-                      onChange={(e) => setNewTaskSummary(e.target.value)}
-                    />
-                  </div>
-                  <div className="md:col-span-3">
-                    <Input
-                      label="Due date (optional)"
-                      type="datetime-local"
-                      value={newTaskDueAt}
-                      onChange={(e) => setNewTaskDueAt(e.target.value)}
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <Select
-                      label="Priority"
-                      value={String(newTaskPriority)}
-                      onChange={(e) => setNewTaskPriority(Number(e.target.value) || 0)}
-                    >
-                      <option value="0">None</option>
-                      <option value="1">High</option>
-                      <option value="5">Medium</option>
-                      <option value="9">Low</option>
-                    </Select>
-                  </div>
-                  <div className="flex items-end md:col-span-2">
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+                    <div className="min-w-0 flex-1">
+                      <Input
+                        id="new-calendar-task-input"
+                        label="New task"
+                        required
+                        maxLength={300}
+                        placeholder="e.g. Review Q4 incident runbook"
+                        value={newTaskSummary}
+                        onChange={(e) => setNewTaskSummary(e.target.value)}
+                      />
+                    </div>
                     <Button
                       type="submit"
                       variant="primary"
                       size="touch"
-                      className="w-full"
+                      className="shrink-0 sm:w-auto"
                       disabled={creatingTask}
                     >
                       <Plus className="size-4" aria-hidden="true" />
                       <span>{creatingTask ? "Adding…" : "Add Task"}</span>
                     </Button>
                   </div>
-                  {selectedCalendarId === "all" && calendars.length > 1 && (
-                    <div className="md:col-span-4">
+
+                  <Disclosure
+                    label="Due date, priority & calendar"
+                    summary={taskOptionsSummary}
+                    open={taskOptionsOpen}
+                    onOpenChange={setTaskOptionsOpen}
+                  >
+                    <div
+                      className={cn(
+                        "grid grid-cols-1 gap-3 sm:grid-cols-2",
+                        selectedCalendarId === "all" && calendars.length > 1 && "md:grid-cols-3",
+                      )}
+                    >
+                      <Input
+                        label="Due date (optional)"
+                        type="datetime-local"
+                        value={newTaskDueAt}
+                        onChange={(e) => setNewTaskDueAt(e.target.value)}
+                      />
                       <Select
-                        label="Target calendar"
-                        value={newTaskCalendarId}
-                        onChange={(e) => setNewTaskCalendarId(e.target.value)}
+                        label="Priority"
+                        value={String(newTaskPriority)}
+                        onChange={(e) => setNewTaskPriority(Number(e.target.value) || 0)}
                       >
-                        {calendars.map((cal) => (
-                          <option key={cal.id} value={cal.id}>
-                            {cal.name}
-                          </option>
-                        ))}
+                        <option value="0">None</option>
+                        <option value="1">High</option>
+                        <option value="5">Medium</option>
+                        <option value="9">Low</option>
                       </Select>
+                      {selectedCalendarId === "all" && calendars.length > 1 && (
+                        <Select
+                          label="Target calendar"
+                          value={newTaskCalendarId}
+                          onChange={(e) => setNewTaskCalendarId(e.target.value)}
+                        >
+                          {calendars.map((cal) => (
+                            <option key={cal.id} value={cal.id}>
+                              {cal.name}
+                            </option>
+                          ))}
+                        </Select>
+                      )}
                     </div>
-                  )}
+                  </Disclosure>
                 </form>
 
                 {/* Status Filter Pills */}
@@ -4479,7 +4953,7 @@ export function CalendarMeetingsView({
 
               {tasksLoading && tasks.length === 0 ? (
                 <div role="status" className="space-y-2.5">
-                  <span className="sr-only">Loading CalDAV VTODO tasks…</span>
+                  <span className="sr-only">Loading tasks…</span>
                   {[0, 1, 2].map((idx) => (
                     <Card
                       key={idx}
@@ -4497,15 +4971,31 @@ export function CalendarMeetingsView({
                     </Card>
                   ))}
                 </div>
-              ) : filteredTasks.length === 0 ? (
+              ) : tasksError && tasks.length === 0 ? null : filteredTasks.length === 0 ? (
                 <EmptyState
                   icon={<ListTodo className="size-5" />}
                   title={
-                    tasks.length === 0 ? "No tasks or reminders yet" : "No tasks match this filter"
+                    tasks.length === 0
+                      ? selectedCalendar
+                        ? `No tasks in ${selectedCalendar.name}`
+                        : "No tasks or reminders yet"
+                      : "No tasks match this filter"
                   }
-                  description="Tasks created here sync live as CalDAV VTODO items with Apple Reminders, Thunderbird, and DAVx5."
+                  description={
+                    tasks.length === 0 && selectedCalendar
+                      ? "Switch back to all calendars or add a task above."
+                      : "Tasks created here sync via CalDAV with Apple Reminders, Thunderbird, and DAVx5."
+                  }
                   action={
-                    tasks.length > 0 && taskStatusFilter !== "all" ? (
+                    tasks.length === 0 && selectedCalendar ? (
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => setSelectedCalendarId("all")}
+                      >
+                        Show All Calendars
+                      </Button>
+                    ) : tasks.length > 0 && taskStatusFilter !== "all" ? (
                       <Button
                         variant="outline"
                         size="touch"
@@ -4527,6 +5017,10 @@ export function CalendarMeetingsView({
                       Boolean(task.dueAt) &&
                       Date.parse(task.dueAt ?? "") < Date.now();
                     const isBusy = updatingTaskId === task.id || deletingTaskId === task.id;
+                    const toggleTaskLabel = isCompleted
+                      ? `Mark "${task.summary}" incomplete`
+                      : `Mark "${task.summary}" complete`;
+                    const isConfirmingDelete = confirmDeleteTaskId === task.id;
 
                     return (
                       <Card
@@ -4536,11 +5030,8 @@ export function CalendarMeetingsView({
                         <div className="flex min-w-0 flex-1 items-start gap-3">
                           <button
                             type="button"
-                            aria-label={
-                              isCompleted
-                                ? `Mark "${task.summary}" incomplete`
-                                : `Mark "${task.summary}" complete`
-                            }
+                            aria-label={toggleTaskLabel}
+                            title={toggleTaskLabel}
                             aria-pressed={isCompleted}
                             disabled={isBusy}
                             onClick={() => void handleToggleTaskComplete(task)}
@@ -4613,15 +5104,39 @@ export function CalendarMeetingsView({
                           </div>
                         </div>
 
-                        <Button
-                          variant="ghost"
-                          size="icon-touch"
-                          aria-label={`Delete task ${task.summary}`}
-                          disabled={isBusy}
-                          onClick={() => void handleDeleteTask(task)}
-                        >
-                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                        </Button>
+                        {isConfirmingDelete ? (
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="destructive"
+                              size="sm"
+                              className="min-h-11"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteTask(task)}
+                            >
+                              {deletingTaskId === task.id ? "Deleting…" : "Confirm"}
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="min-h-11"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteTaskId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon-touch"
+                            aria-label={`Delete task ${task.summary}`}
+                            title={`Delete task ${task.summary}`}
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteTaskId(task.id)}
+                          >
+                            <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                          </Button>
+                        )}
                       </Card>
                     );
                   })}
@@ -4635,7 +5150,7 @@ export function CalendarMeetingsView({
         <EmptyState
           icon={<Video className="size-5" />}
           title="No video meetings yet"
-          description="Start an edge-native Cloudflare Realtime video room with waiting-room controls, guest join links, and optional passcode protection."
+          description="Start a video meeting with waiting-room controls, guest join links, and optional passcode protection."
           action={
             <Button variant="primary" size="touch" onClick={openCreateMeetingModal}>
               <Plus className="size-4" aria-hidden="true" />
@@ -4737,7 +5252,7 @@ export function CalendarMeetingsView({
                         ) : (
                           <Copy className="size-4" aria-hidden="true" />
                         )}
-                        <span>{copiedRoomId === room.id ? "Copied" : "Copy Link"}</span>
+                        <span>{copiedRoomId === room.id ? "Copied Link" : "Copy Guest Link"}</span>
                       </Button>
                       <Button
                         variant={isInGreenroom ? "secondary" : "primary"}
@@ -4759,7 +5274,7 @@ export function CalendarMeetingsView({
                               ? "In Call"
                               : isInGreenroom
                                 ? "Greenroom Open"
-                                : "Join Room"}
+                                : "Join Video Call"}
                         </span>
                       </Button>
                     </div>
@@ -4776,11 +5291,11 @@ export function CalendarMeetingsView({
       <Modal
         open={scheduleOpen}
         onClose={() => setScheduleOpen(false)}
-        title={editingEvent ? "Edit Calendar Event" : "Schedule Event (with Tower Call)"}
+        title={editingEvent ? "Edit Event" : "Schedule Event"}
         description={
           editingEvent
-            ? "Update event details with ETag concurrency protection or delete the event."
-            : "Create a calendar event with recurrence, privacy controls, and an optional Cloudflare Realtime video room."
+            ? "Update event details or delete this event."
+            : "Add an event to your calendar with optional repeat rules, attendees, and a video call."
         }
         size="md"
         footer={
@@ -4791,7 +5306,7 @@ export function CalendarMeetingsView({
                   variant="destructive"
                   size="touch"
                   disabled={deletingEventId === editingEvent.id || scheduleSubmitting}
-                  onClick={() => void handleDeleteEvent(editingEvent)}
+                  onClick={() => requestDeleteEventConfirm(editingEvent, true)}
                 >
                   <Trash2 className="size-4" aria-hidden="true" />
                   <span>{deletingEventId === editingEvent.id ? "Deleting…" : "Delete Event"}</span>
@@ -4845,119 +5360,78 @@ export function CalendarMeetingsView({
             onChange={(e) => setEventTitle(e.target.value)}
           />
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {calendars.length > 0 && (
-              <Select
-                label="Calendar"
-                value={eventCalendarId}
-                disabled={Boolean(editingEvent)}
-                onChange={(e) => setEventCalendarId(e.target.value)}
-              >
-                {calendars.map((cal) => (
-                  <option key={cal.id} value={cal.id}>
-                    {cal.name}
-                  </option>
-                ))}
-              </Select>
-            )}
-            <Input
-              label="Timezone"
-              placeholder="UTC"
-              value={eventTimezone}
-              onChange={(e) => setEventTimezone(e.target.value)}
-            />
-          </div>
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Input
+                label="Starts at"
+                type={eventAllDay ? "date" : "datetime-local"}
+                required
+                value={eventStartsAt}
+                onChange={(e) => setEventStartsAt(e.target.value)}
+              />
+              <Input
+                label="Ends at"
+                type={eventAllDay ? "date" : "datetime-local"}
+                required
+                value={eventEndsAt}
+                onChange={(e) => setEventEndsAt(e.target.value)}
+              />
+            </div>
 
-          <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <Switch
-              checked={eventAllDay}
-              onCheckedChange={(checked) => {
-                setEventAllDay(checked);
-                if (checked) {
-                  const startDatePart =
-                    eventStartsAt.slice(0, 10) || toLocalDateInputValue(new Date());
-                  const endDatePart = eventEndsAt.slice(0, 10) || startDatePart;
-                  setEventStartsAt(startDatePart);
-                  setEventEndsAt(
-                    endDatePart.localeCompare(startDatePart) >= 0 ? endDatePart : startDatePart,
-                  );
-                } else {
-                  const startDatePart = eventStartsAt.slice(0, 10);
-                  const endDatePart = eventEndsAt.slice(0, 10);
-                  if (/^\d{4}-\d{2}-\d{2}$/.test(startDatePart)) {
-                    setEventStartsAt(`${startDatePart}T09:00`);
+            <div className="rounded-lg border border-border bg-muted/30 p-3">
+              <Switch
+                checked={eventAllDay}
+                onCheckedChange={(checked) => {
+                  setEventAllDay(checked);
+                  if (checked) {
+                    const startDatePart =
+                      eventStartsAt.slice(0, 10) || toLocalDateInputValue(new Date());
+                    const endDatePart = eventEndsAt.slice(0, 10) || startDatePart;
+                    setEventStartsAt(startDatePart);
                     setEventEndsAt(
-                      `${/^\d{4}-\d{2}-\d{2}$/.test(endDatePart) && endDatePart >= startDatePart ? endDatePart : startDatePart}T10:00`,
+                      endDatePart.localeCompare(startDatePart) >= 0 ? endDatePart : startDatePart,
                     );
                   } else {
-                    const win = getDefaultScheduleWindow();
-                    setEventStartsAt(win.startsAt);
-                    setEventEndsAt(win.endsAt);
+                    const startDatePart = eventStartsAt.slice(0, 10);
+                    const endDatePart = eventEndsAt.slice(0, 10);
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(startDatePart)) {
+                      setEventStartsAt(`${startDatePart}T09:00`);
+                      setEventEndsAt(
+                        `${/^\d{4}-\d{2}-\d{2}$/.test(endDatePart) && endDatePart >= startDatePart ? endDatePart : startDatePart}T10:00`,
+                      );
+                    } else {
+                      const win = getDefaultScheduleWindow();
+                      setEventStartsAt(win.startsAt);
+                      setEventEndsAt(win.endsAt);
+                    }
                   }
-                }
-              }}
-              label="All-day event"
-              description="Span full calendar days without specific start/end hours."
-            />
+                }}
+                label="All-day event"
+                description="Span full calendar days without specific start and end times."
+              />
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Input
-              label="Starts at"
-              type={eventAllDay ? "date" : "datetime-local"}
-              required
-              value={eventStartsAt}
-              onChange={(e) => setEventStartsAt(e.target.value)}
-            />
-            <Input
-              label="Ends at"
-              type={eventAllDay ? "date" : "datetime-local"}
-              required
-              value={eventEndsAt}
-              onChange={(e) => setEventEndsAt(e.target.value)}
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {calendars.length > 1 && (
             <Select
-              label="Recurrence"
-              value={eventRrule}
-              onChange={(e) => setEventRrule(e.target.value)}
+              label="Calendar"
+              value={eventCalendarId}
+              disabled={Boolean(editingEvent)}
+              onChange={(e) => setEventCalendarId(e.target.value)}
             >
-              {RRULE_PRESETS.map((preset) => (
-                <option key={preset.value || "none"} value={preset.value}>
-                  {preset.label}
+              {calendars.map((cal) => (
+                <option key={cal.id} value={cal.id}>
+                  {cal.name}
                 </option>
               ))}
-              {eventRrule && !RRULE_PRESETS.some((p) => p.value === eventRrule) && (
-                <option value={eventRrule}>Custom ({eventRrule})</option>
-              )}
             </Select>
-
-            <Select
-              label="Privacy"
-              value={eventPrivacy}
-              onChange={(e) => setEventPrivacy(e.target.value as CalendarPrivacy)}
-            >
-              <option value="default">Default (calendar visibility)</option>
-              <option value="public">Public</option>
-              <option value="private">Private</option>
-              <option value="busy-only">Busy only</option>
-            </Select>
-          </div>
-
-          <Input
-            label="Location"
-            placeholder="Conference Room B or video link"
-            value={eventLocation}
-            onChange={(e) => setEventLocation(e.target.value)}
-          />
+          )}
 
           <div className="relative space-y-1.5">
             <Input
               label="Attendees"
               placeholder="elena@northstar-ops.io, ops@flycockpit.app"
-              hint="Comma-separated email addresses. Type to search your org directory and address books."
+              hint="Separate multiple emails with commas. Type to search your workspace directory and contacts."
               value={eventAttendees}
               onFocus={() => setAttendeeDropdownOpen(true)}
               onBlur={() => {
@@ -5003,6 +5477,14 @@ export function CalendarMeetingsView({
             )}
           </div>
 
+          <Input
+            label="Location"
+            placeholder="Conference Room B or street address"
+            hint="Optional room or address — leave blank to use the attached video call."
+            value={eventLocation}
+            onChange={(e) => setEventLocation(e.target.value)}
+          />
+
           <Textarea
             label="Notes / Agenda"
             rows={3}
@@ -5011,22 +5493,118 @@ export function CalendarMeetingsView({
             onChange={(e) => setEventDescription(e.target.value)}
           />
 
-          <div className="space-y-2.5 rounded-lg border border-border bg-muted/35 p-3">
-            <Switch
-              checked={eventHideGuestList}
-              onCheckedChange={setEventHideGuestList}
-              label="Hide guest list"
-              description="Prevent attendees from seeing other invitees in iMIP invitations."
-            />
-            {!editingEvent && (
+          {!editingEvent ? (
+            <div className="rounded-lg border border-border bg-muted/35 p-3">
               <Switch
                 checked={attachVideoMeeting}
                 onCheckedChange={setAttachVideoMeeting}
-                label="Attach Tower Video Call"
-                description="Provision a Cloudflare Realtime video room and embed its join link in the event."
+                label="Attach video call"
+                description="Create a video meeting and include its join link in this event."
               />
-            )}
-          </div>
+            </div>
+          ) : editingEvent.meetingId ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-accent/35 p-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
+                  <Video className="size-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-foreground">Video call attached</p>
+                  <p className="truncate font-mono text-[11px] text-muted-foreground">
+                    {editingEvent.meetingUrl ?? `/meet/${editingEvent.meetingId}`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() =>
+                    editingEvent.meetingId && void handleCopyGuestLink(editingEvent.meetingId)
+                  }
+                >
+                  {copiedRoomId === editingEvent.meetingId ? (
+                    <Check className="size-3.5 text-state-success" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {copiedRoomId === editingEvent.meetingId ? "Copied Link" : "Copy Guest Link"}
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() => {
+                    if (editingEvent.meetingId) {
+                      setScheduleOpen(false);
+                      onJoinCall(editingEvent.meetingId);
+                    }
+                  }}
+                >
+                  <Video className="size-3.5" aria-hidden="true" />
+                  <span>Join Video Call</span>
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          <Disclosure
+            label="Repeat, timezone & privacy"
+            summary={eventAdvancedSummary}
+            open={eventAdvancedOpen}
+            onOpenChange={setEventAdvancedOpen}
+          >
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Select
+                  label="Repeat"
+                  value={eventRrule}
+                  onChange={(e) => setEventRrule(e.target.value)}
+                >
+                  {RRULE_PRESETS.map((preset) => (
+                    <option key={preset.value || "none"} value={preset.value}>
+                      {preset.label}
+                    </option>
+                  ))}
+                  {eventRrule && !RRULE_PRESETS.some((p) => p.value === eventRrule) && (
+                    <option value={eventRrule}>Custom ({eventRrule})</option>
+                  )}
+                </Select>
+
+                <Input
+                  label="Timezone"
+                  placeholder="UTC"
+                  hint="IANA timezone, e.g. America/Chicago or UTC."
+                  value={eventTimezone}
+                  onChange={(e) => setEventTimezone(e.target.value)}
+                />
+              </div>
+
+              <Select
+                label="Privacy"
+                hint="Shared viewers see only 'Busy' when set to Busy only."
+                value={eventPrivacy}
+                onChange={(e) => setEventPrivacy(e.target.value as CalendarPrivacy)}
+              >
+                <option value="default">Default (calendar visibility)</option>
+                <option value="public">Public</option>
+                <option value="private">Private</option>
+                <option value="busy-only">Busy only</option>
+              </Select>
+
+              <Switch
+                checked={eventHideGuestList}
+                onCheckedChange={setEventHideGuestList}
+                label="Hide guest list"
+                description="Hide other attendees' names and emails on calendar invites."
+              />
+            </div>
+          </Disclosure>
         </form>
       </Modal>
 
@@ -5040,8 +5618,8 @@ export function CalendarMeetingsView({
         title={calModalMode === "edit" ? "Edit Calendar" : "Create Calendar"}
         description={
           calModalMode === "edit"
-            ? "Update calendar name, color, timezone, default privacy, or delete this calendar."
-            : "Add a secondary CalDAV calendar with custom color and default privacy."
+            ? "Update calendar name, color, timezone, or default privacy."
+            : "Create a calendar to organize events separately (synced via CalDAV)."
         }
         size="sm"
         footer={
@@ -5052,7 +5630,7 @@ export function CalendarMeetingsView({
                   variant="destructive"
                   size="touch"
                   disabled={deletingCalendarId === editingCalendar.id || newCalSaving}
-                  onClick={() => void handleDeleteCalendar(editingCalendar)}
+                  onClick={() => requestDeleteCalendarConfirm(editingCalendar, true)}
                 >
                   <Trash2 className="size-4" aria-hidden="true" />
                   <span>
@@ -5110,19 +5688,21 @@ export function CalendarMeetingsView({
           />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Input
-              label="Color (hex)"
+              label="Calendar color"
               type="color"
               value={newCalColor}
               onChange={(e) => setNewCalColor(e.target.value)}
             />
             <Input
               label="Timezone"
+              hint="IANA timezone, e.g. America/Chicago or UTC."
               value={newCalTimezone}
               onChange={(e) => setNewCalTimezone(e.target.value)}
             />
           </div>
           <Select
             label="Default privacy"
+            hint="Default visibility applied to new events on this calendar."
             value={newCalPrivacy}
             onChange={(e) => setNewCalPrivacy(e.target.value as CalendarPrivacy)}
           >
@@ -5139,7 +5719,7 @@ export function CalendarMeetingsView({
         open={createMeetingOpen}
         onClose={() => setCreateMeetingOpen(false)}
         title="New Video Meeting"
-        description="Start a Cloudflare Realtime meeting room with waiting-room, guest link, and optional passcode protection."
+        description="Start a video call with optional waiting room, guest link, and passcode."
         size="sm"
         footer={
           <>
@@ -5177,57 +5757,94 @@ export function CalendarMeetingsView({
           <Input
             label="Meeting title"
             required
-            placeholder="e.g. Incident Triage Sync"
+            placeholder="e.g. Weekly Team Sync"
             value={newMeetingTitle}
             onChange={(e) => setNewMeetingTitle(e.target.value)}
           />
 
-          <Input
-            label="Passcode"
-            type="password"
-            maxLength={64}
-            autoComplete="new-password"
-            placeholder="Optional room passcode (4–64 chars)"
-            hint="Leave blank for open entry. Non-host participants must enter this passcode to join."
-            value={newMeetingPasscode}
-            onChange={(e) => setNewMeetingPasscode(e.target.value)}
-          />
-
-          <div className="space-y-2.5 rounded-lg border border-border bg-muted/35 p-3">
-            <Switch
-              checked={newMeetingWaitingRoom}
-              onCheckedChange={setNewMeetingWaitingRoom}
-              label="Waiting room enabled"
-              description="Hold guests in the lobby until admitted by the host."
-            />
-            <Switch
-              checked={newMeetingAllowGuests}
-              onCheckedChange={setNewMeetingAllowGuests}
-              label="Allow guest links"
-              description="Permit unauthenticated attendees to join via /meet/<id>."
-            />
-            {capabilities.transcriptionGloballyEnabled ? (
+          {capabilities.transcriptionGloballyEnabled ? (
+            <div className="rounded-lg border border-border bg-muted/35 p-3">
               <Switch
                 checked={newMeetingTranscriptionEnabled}
                 onCheckedChange={setNewMeetingTranscriptionEnabled}
-                label="Enable AI Transcription (Whisper)"
-                description={`Opt in to automatic Whisper transcription (${capabilities.transcriptionModel}) when recordings finish. All participants will see a consent banner.`}
+                label="Enable AI transcription"
+                description="Automatically transcribe recordings when they finish. All participants will see a notice."
               />
-            ) : capabilitiesLoaded ? (
-              <p className="border-t border-border pt-2 text-[11px] text-muted-foreground">
-                AI transcription is disabled globally on this deployment.
-              </p>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
+
+          <Disclosure
+            label="Waiting room, guest link & passcode"
+            summary={meetingAdvancedSummary}
+            open={meetingAdvancedOpen}
+            onOpenChange={setMeetingAdvancedOpen}
+          >
+            <div className="space-y-3">
+              <Switch
+                checked={newMeetingWaitingRoom}
+                onCheckedChange={setNewMeetingWaitingRoom}
+                label="Waiting room enabled"
+                description="Hold guests in the waiting room until a host admits them."
+              />
+              <Switch
+                checked={newMeetingAllowGuests}
+                onCheckedChange={setNewMeetingAllowGuests}
+                label="Allow guest links"
+                description="Allow anyone with the guest link to join without signing in."
+              />
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="new-meeting-passcode-input"
+                  className="block text-xs font-medium text-foreground"
+                >
+                  Passcode
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    id="new-meeting-passcode-input"
+                    type={showMeetingPasscode ? "text" : "password"}
+                    maxLength={64}
+                    autoComplete="new-password"
+                    placeholder="Optional room passcode (4–64 chars)"
+                    value={newMeetingPasscode}
+                    onChange={(e) => setNewMeetingPasscode(e.target.value)}
+                    aria-describedby="new-meeting-passcode-hint"
+                    className="min-h-11 w-full rounded-lg border border-input bg-background py-2 pr-12 pl-3 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-sm"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showMeetingPasscode ? "Hide passcode" : "Show passcode"}
+                    title={showMeetingPasscode ? "Hide passcode" : "Show passcode"}
+                    onClick={() => setShowMeetingPasscode((prev) => !prev)}
+                    className="absolute right-0 inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    {showMeetingPasscode ? (
+                      <EyeOff className="size-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="size-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+                <p id="new-meeting-passcode-hint" className="text-xs text-muted-foreground">
+                  Leave blank for open entry. Guests must enter this passcode to join.
+                </p>
+              </div>
+              {!capabilities.transcriptionGloballyEnabled && capabilitiesLoaded ? (
+                <p className="border-t border-border pt-2 text-[11px] text-muted-foreground">
+                  AI transcription is disabled by your workspace administrator.
+                </p>
+              ) : null}
+            </div>
+          </Disclosure>
         </form>
       </Modal>
 
-      {/* Calendar Sharing & Free/Busy Modal */}
+      {/* Share Calendar & Availability Modal */}
       <Modal
         open={shareModalOpen}
         onClose={() => setShareModalOpen(false)}
-        title="Calendar Sharing & Free/Busy"
-        description="Delegate calendar access via grants or check busy intervals across multiple calendars."
+        title="Share Calendar & Availability"
+        description="Share a calendar with people or groups, or check when calendars are busy."
         size="md"
         footer={
           <Button variant="outline" size="touch" onClick={() => setShareModalOpen(false)}>
@@ -5236,12 +5853,12 @@ export function CalendarMeetingsView({
         }
       >
         <div className="space-y-4">
-          <Tabs label="Sharing and Free/Busy">
+          <Tabs label="Share calendar and check availability">
             <TabButton active={shareTab === "grants"} onClick={() => setShareTab("grants")}>
-              Sharing Grants
+              Shared Access
             </TabButton>
             <TabButton active={shareTab === "freebusy"} onClick={() => setShareTab("freebusy")}>
-              Free / Busy Lookup
+              Check Availability
             </TabButton>
           </Tabs>
 
@@ -5249,7 +5866,7 @@ export function CalendarMeetingsView({
             <div className="space-y-4">
               {calendars.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
-                  Create a calendar first to manage sharing grants.
+                  Create a calendar first to share access.
                 </p>
               ) : (
                 <>
@@ -5278,46 +5895,19 @@ export function CalendarMeetingsView({
                     onSubmit={handleAddGrant}
                     className="space-y-3 rounded-lg border border-border bg-muted/30 p-3"
                   >
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       <Select
-                        label="Grantee type"
+                        label="Share with"
                         value={grantType}
                         onChange={(e) => {
                           setGrantType(e.target.value as "user" | "group");
                           setGrantTarget("");
+                          setGrantError(null);
                         }}
                       >
-                        <option value="user">User</option>
+                        <option value="user">Person</option>
                         <option value="group">Group</option>
                       </Select>
-                      {grantType === "group" && workspaceGroups.length > 0 ? (
-                        <Select
-                          label="Workspace group"
-                          value={grantTarget}
-                          onChange={(e) => setGrantTarget(e.target.value)}
-                        >
-                          <option value="">Choose a group…</option>
-                          {workspaceGroups.map((group) => (
-                            <option key={group.id} value={group.id}>
-                              {group.displayName} ({group.memberCount}{" "}
-                              {group.memberCount === 1 ? "member" : "members"})
-                            </option>
-                          ))}
-                        </Select>
-                      ) : (
-                        <Input
-                          label={grantType === "group" ? "Group ID" : "User ID"}
-                          placeholder={
-                            grantType === "group"
-                              ? workspaceGroupsLoading
-                                ? "Loading groups…"
-                                : "grp_…"
-                              : "usr_…"
-                          }
-                          value={grantTarget}
-                          onChange={(e) => setGrantTarget(e.target.value)}
-                        />
-                      )}
                       <Select
                         label="Permission"
                         value={grantPermission}
@@ -5325,26 +5915,56 @@ export function CalendarMeetingsView({
                           setGrantPermission(e.target.value as "freebusy" | "read" | "write")
                         }
                       >
-                        <option value="freebusy">Free / Busy only</option>
-                        <option value="read">Read events</option>
+                        <option value="freebusy">Free / Busy</option>
+                        <option value="read">Read</option>
                         <option value="write">Read &amp; Write</option>
                       </Select>
                     </div>
+
+                    <div>
+                      <PrincipalAutocomplete
+                        label={grantType === "user" ? "Person" : "Group"}
+                        placeholder={
+                          grantType === "user"
+                            ? "Search by name or email…"
+                            : "Search workspace groups…"
+                        }
+                        options={
+                          grantType === "user" ? userPrincipalOptions : groupPrincipalOptions
+                        }
+                        value={grantTarget}
+                        onChange={setGrantTarget}
+                        loading={
+                          grantType === "user" ? directoryUsersLoading : workspaceGroupsLoading
+                        }
+                        emptyMessage={
+                          grantType === "user"
+                            ? "No matching people found."
+                            : "No matching groups found."
+                        }
+                      />
+                      <p className="mt-1.5 text-xs text-muted-foreground">
+                        {grantType === "user"
+                          ? "Search workspace members by name or email."
+                          : "Search workspace groups by name."}
+                      </p>
+                    </div>
+
                     <div className="flex justify-end">
                       <Button type="submit" variant="primary" size="touch" disabled={grantSaving}>
                         <Plus className="size-4" aria-hidden="true" />
-                        <span>{grantSaving ? "Granting…" : "Add Grant"}</span>
+                        <span>{grantSaving ? "Saving…" : "Add Access"}</span>
                       </Button>
                     </div>
                   </form>
 
                   <div className="space-y-2">
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      Active Grants
+                      Who has access
                     </h4>
                     {grantsLoading ? (
                       <div role="status" className="space-y-2">
-                        <span className="sr-only">Loading grants…</span>
+                        <span className="sr-only">Loading shared access…</span>
                         {[0, 1].map((idx) => (
                           <div
                             key={idx}
@@ -5361,43 +5981,74 @@ export function CalendarMeetingsView({
                       </div>
                     ) : grants.length === 0 ? (
                       <p className="text-xs text-muted-foreground">
-                        No active grants on this calendar.
+                        This calendar isn&apos;t shared with anyone yet.
                       </p>
                     ) : (
                       grants.map((g) => {
+                        const matchedUser =
+                          g.granteeType === "user" ? directoryUserById.get(g.granteeId) : undefined;
                         const matchedGroup =
                           g.granteeType === "group"
                             ? workspaceGroups.find((group) => group.id === g.granteeId)
                             : undefined;
+                        const displayLabel = matchedUser
+                          ? matchedUser.email
+                            ? `${matchedUser.displayName} (${matchedUser.email})`
+                            : matchedUser.displayName
+                          : matchedGroup
+                            ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
+                            : g.granteeId;
+                        const isConfirmingRevoke = confirmRevokeGrantId === g.id;
+
                         return (
                           <div
                             key={g.id}
                             className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2"
                           >
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <Badge tone="neutral">{g.granteeType}</Badge>
+                            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                              <Badge tone="neutral">{formatGrantTypeLabel(g.granteeType)}</Badge>
                               <span
-                                className={
-                                  matchedGroup
-                                    ? "font-medium text-foreground"
-                                    : "font-mono font-medium text-foreground"
-                                }
+                                className={cn(
+                                  "truncate font-medium text-foreground",
+                                  !matchedUser && !matchedGroup && "font-mono",
+                                )}
                               >
-                                {matchedGroup
-                                  ? `${matchedGroup.displayName} (${matchedGroup.memberCount} ${matchedGroup.memberCount === 1 ? "member" : "members"})`
-                                  : g.granteeId}
+                                {displayLabel}
                               </span>
-                              <Badge tone="primary">{g.permission}</Badge>
+                              <Badge tone="primary">
+                                {formatGrantPermissionLabel(g.permission)}
+                              </Badge>
                             </div>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="min-h-11 text-destructive"
-                              onClick={() => void handleRevokeGrant(g.id)}
-                            >
-                              <Trash2 className="size-3.5" aria-hidden="true" />
-                              <span>Revoke</span>
-                            </Button>
+                            {isConfirmingRevoke ? (
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  variant="destructive"
+                                  size="sm"
+                                  className="min-h-11"
+                                  onClick={() => void handleRevokeGrant(g.id)}
+                                >
+                                  Confirm
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  className="min-h-11"
+                                  onClick={() => setConfirmRevokeGrantId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="min-h-11 text-destructive"
+                                onClick={() => setConfirmRevokeGrantId(g.id)}
+                              >
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                                <span>Revoke</span>
+                              </Button>
+                            )}
                           </div>
                         );
                       })
@@ -5406,8 +6057,16 @@ export function CalendarMeetingsView({
                 </>
               )}
             </div>
+          ) : calendars.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Create a calendar first to check availability.
+            </p>
           ) : (
             <form onSubmit={handleRunFreeBusy} className="space-y-4">
+              <p className="text-xs text-muted-foreground">
+                Select calendars and a time window to check busy time blocks.
+              </p>
+
               {fbError && (
                 <div
                   role="alert"
@@ -5510,12 +6169,12 @@ export function CalendarMeetingsView({
           )}
         </div>
       </Modal>
-      {/* Decrypted Recording Transcript Modal */}
+      {/* Recording Transcript Modal */}
       <Modal
         open={transcriptModal !== null}
         onClose={() => setTranscriptModal(null)}
         title="Meeting Recording Transcript"
-        description="Decrypted on demand from encrypted archive storage."
+        description="Saved transcript for this meeting recording."
         size="md"
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -5548,7 +6207,7 @@ export function CalendarMeetingsView({
       >
         {transcriptModal?.loading ? (
           <div role="status" className="space-y-2.5 py-2">
-            <span className="sr-only">Decrypting recording transcript…</span>
+            <span className="sr-only">Loading recording transcript…</span>
             <div
               aria-hidden="true"
               className="h-4 w-3/4 animate-pulse rounded bg-muted motion-reduce:animate-none"
@@ -5572,7 +6231,9 @@ export function CalendarMeetingsView({
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              {transcriptModal?.status && <Badge tone="info">{transcriptModal.status}</Badge>}
+              {transcriptModal?.status && (
+                <Badge tone="info">{formatStatusLabel(transcriptModal.status)}</Badge>
+              )}
               {transcriptModal?.language && (
                 <Badge tone="neutral">Language: {transcriptModal.language}</Badge>
               )}
@@ -5600,6 +6261,54 @@ export function CalendarMeetingsView({
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Destructive Action Confirmation Modal */}
+      <Modal
+        open={pendingConfirm !== null}
+        onClose={() => {
+          if (confirmBusy) return;
+          const cancelCb = pendingConfirm?.onCancel;
+          setPendingConfirm(null);
+          cancelCb?.();
+        }}
+        title={pendingConfirm?.title ?? "Confirm action"}
+        description={pendingConfirm?.description}
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="touch"
+              disabled={confirmBusy}
+              onClick={() => {
+                const cancelCb = pendingConfirm?.onCancel;
+                setPendingConfirm(null);
+                cancelCb?.();
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              size="touch"
+              disabled={confirmBusy}
+              onClick={() => {
+                if (!pendingConfirm || confirmBusy) return;
+                const action = pendingConfirm.onConfirm;
+                setConfirmBusy(true);
+                void Promise.resolve(action()).finally(() => {
+                  setConfirmBusy(false);
+                  setPendingConfirm(null);
+                });
+              }}
+            >
+              <span>{confirmBusy ? "Working…" : (pendingConfirm?.confirmLabel ?? "Confirm")}</span>
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs text-muted-foreground">This action cannot be undone.</p>
       </Modal>
     </div>
   );

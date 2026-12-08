@@ -916,7 +916,7 @@ async function runScenario5(baseUrl) {
   ab(["reload"]);
   await waitForWorkspaceReady(ADMIN_DISPLAY_NAME);
   await switchWorkspaceSection("Meetings");
-  await waitForBodyText("Cloudflare Realtime Video Calls", "Meetings view heading");
+  await waitForBodyText("Video Meetings", "Meetings view heading");
   await waitForBodyText(MEETING_TITLE, `meeting card "${MEETING_TITLE}" in Meetings view`);
 
   const meetingInfo = await abEval(`(async () => {
@@ -1186,7 +1186,7 @@ async function runScenario9(baseUrl) {
   await waitForBodyText("Calendar & Scheduling", "Calendar view for Tasks scenario");
 
   ab(["find", "role", "tab", "click", "--name", "Tasks"]);
-  await waitForBodyText("Tasks & Reminders (CalDAV VTODO)", "Tasks (VTODO) tab heading");
+  await waitForBodyText("Tasks & Reminders", "Tasks tab heading");
 
   ab(["find", "label", "New task", "fill", E2E_TASK_TITLE]);
   ab(["find", "role", "button", "click", "--name", "Add Task"]);
@@ -1217,7 +1217,7 @@ async function runScenario9(baseUrl) {
 
   // 3. Navigate to /meetings -> verify automatic roster (no Refresh Roster button) + global transcription opt-out
   ab(["open", `${baseUrl}/meetings`]);
-  await waitForBodyText("Cloudflare Realtime Video Calls", "Meetings view heading");
+  await waitForBodyText("Video Meetings", "Meetings view heading");
 
   const meetingsAudit = await abEval(`(async () => {
     const body = document.body?.innerText ?? "";
