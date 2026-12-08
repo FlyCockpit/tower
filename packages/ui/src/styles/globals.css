@@ -188,6 +188,23 @@
     touch-action: manipulation;
   }
 
+  /* Keep keyboard focus rings painted above adjacent sibling hover backgrounds
+     without overriding utility positioning (absolute/fixed/sticky) in @layer utilities. */
+  :where(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    summary,
+    [role="button"],
+    [role="tab"],
+    [tabindex]
+  ):focus-visible {
+    position: relative;
+    z-index: 10;
+  }
+
   @media (width < 48rem) {
     :root:has([data-bottom-nav]) {
       --bottom-nav-height: calc(var(--bottom-nav-bar) + var(--safe-area-bottom));

@@ -1,7 +1,6 @@
 import {
   MAIL_LIMITS,
   type MailboxDelegationPermission,
-  TOWER_SCOPES,
   type TowerScope,
   type WorkspaceGroup,
 } from "@tower/contracts";
@@ -10,6 +9,7 @@ import {
   Button,
   Card,
   cn,
+  Disclosure,
   EmptyState,
   Input,
   Modal,
@@ -21,8 +21,6 @@ import {
 } from "@tower/ui";
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   BellRing,
   BookUser,
   Calendar,
@@ -222,6 +220,15 @@ const MAILBOX_DELEGATION_PERMISSION_OPTIONS: Array<{
 const MAILBOX_DELEGATION_PERMISSION_LABELS: Record<string, string> = Object.fromEntries(
   MAILBOX_DELEGATION_PERMISSION_OPTIONS.map((opt) => [opt.value, opt.label]),
 );
+
+const MAILBOX_DELEGATION_PERMISSION_HINTS: Record<MailboxDelegationPermission, string> = {
+  read: "Can view messages and folders in this mailbox.",
+  write: "Can read, organize, archive, and delete messages.",
+  send_as: "Sends mail directly from this address without showing the delegate's name.",
+  send_on_behalf: "Sends mail labeled 'on behalf of' this mailbox in the From header.",
+  full_access: "Can read, manage, and send mail from this mailbox.",
+  manage: "Full access plus permission to add or remove other delegates.",
+};
 
 interface ManageableMailboxRecord {
   id: string;
@@ -508,19 +515,43 @@ function mapServerPasskeys(rows: RawServerPasskeyRecord[]): PasskeyRecord[] {
 }
 
 const SWATCH_COLORS = [
-  "#4f46e5",
-  "#0284c7",
-  "#0d9488",
-  "#16a34a",
-  "#d97706",
-  "#dc2626",
-  "#9333ea",
-  "#475569",
+  { hex: "#4f46e5", name: "Indigo" },
+  { hex: "#0284c7", name: "Sky" },
+  { hex: "#0d9488", name: "Teal" },
+  { hex: "#16a34a", name: "Green" },
+  { hex: "#d97706", name: "Amber" },
+  { hex: "#dc2626", name: "Red" },
+  { hex: "#9333ea", name: "Purple" },
+  { hex: "#475569", name: "Slate" },
 ] as const;
 
-const SCOPE_GROUPS: Array<{ title: string; scopes: TowerScope[] }> = [
+const SCOPE_LABELS: Partial<Record<TowerScope, string>> = {
+  "mail:read": "Read mail",
+  "mail:write": "Organize & delete mail",
+  "mail:send": "Send mail",
+  "chat:read": "Read team chat",
+  "chat:write": "Send team chat",
+  "calendar:read": "Read calendars",
+  "calendar:write": "Edit events",
+  "calendar:invite": "Send invites",
+  "meetings:read": "View meetings",
+  "meetings:write": "Manage meetings",
+  "contacts:read": "Read contacts",
+  "contacts:write": "Edit contacts",
+  "mcp:access": "Remote MCP access",
+  "jmap:access": "JMAP mail sync",
+  "dav:access": "CalDAV / CardDAV sync",
+  "domains:manage": "Manage domains",
+  "agents:manage": "Manage agents",
+  "idp:admin": "Identity admin",
+};
+
+const CORE_API_KEY_SCOPE_GROUPS: Array<{ title: string; scopes: TowerScope[] }> = [
   { title: "Mail", scopes: ["mail:read", "mail:write", "mail:send"] },
-  { title: "Team Chat", scopes: ["chat:read", "chat:write"] },
+  { title: "Team Chat & MCP", scopes: ["chat:read", "chat:write", "mcp:access"] },
+];
+
+const ADVANCED_API_KEY_SCOPE_GROUPS: Array<{ title: string; scopes: TowerScope[] }> = [
   {
     title: "Calendar & Meetings",
     scopes: [
@@ -533,21 +564,32 @@ const SCOPE_GROUPS: Array<{ title: string; scopes: TowerScope[] }> = [
   },
   { title: "Contacts", scopes: ["contacts:read", "contacts:write"] },
   {
-    title: "Protocols & Admin",
-    scopes: ["mcp:access", "jmap:access", "domains:manage", "agents:manage", "idp:admin"],
+    title: "Sync & Admin",
+    scopes: ["jmap:access", "domains:manage", "agents:manage", "idp:admin"],
   },
 ];
 
-const INITIAL_RECOVERY_CODES = [
-  "TWR4-8K2M-9P1Q",
-  "V7N3-L5X8-2C6R",
-  "H9D4-W1F7-6B3Z",
-  "M2Q8-J6T9-4S5N",
-  "K5P1-Y8R3-7G2V",
-  "C3X6-N9H2-1L8W",
-  "F8B5-Q4M7-3D9K",
-  "R6Z2-T7V4-8P5J",
-];
+const ALL_API_KEY_SCOPES: TowerScope[] = [
+  ...CORE_API_KEY_SCOPE_GROUPS,
+  ...ADVANCED_API_KEY_SCOPE_GROUPS,
+].flatMap((group) => group.scopes);
+
+const RULE_FIELD_LABELS: Record<MailRuleRecord["field"], string> = {
+  sender: "Sender",
+  recipient: "Recipient",
+  email: "Any email",
+  title: "Subject",
+  content: "Message body",
+};
+
+const RULE_OPERATOR_LABELS: Record<MailRuleRecord["operator"], string> = {
+  contains: "contains",
+  exact: "matches exactly",
+  starts_with: "starts with",
+  ends_with: "ends with",
+  regex: "matches regex",
+  "*": "matches any message",
+};
 
 function generateRecoveryCodes(): string[] {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -625,22 +667,10 @@ export function SettingsConnectionsView({
   }
 
   // ==================== TAB 1: SECURITY & 2FA STATE ====================
-  const [passkeys, setPasskeys] = useState<PasskeyRecord[]>([
-    {
-      id: "pk_1",
-      name: "MacBook Pro Touch ID",
-      authenticatorType: "platform",
-      createdAt: "2026-10-12",
-      lastUsedAt: "Today, 09:14",
-    },
-    {
-      id: "pk_2",
-      name: "YubiKey 5C NFC (Backup)",
-      authenticatorType: "roaming",
-      createdAt: "2026-10-15",
-      lastUsedAt: "2026-11-19",
-    },
-  ]);
+  const [passkeys, setPasskeys] = useState<PasskeyRecord[]>([]);
+  const [passkeysLoading, setPasskeysLoading] = useState(true);
+  const [confirmRevokePasskeyId, setConfirmRevokePasskeyId] = useState<string | null>(null);
+  const [revokingPasskeyId, setRevokingPasskeyId] = useState<string | null>(null);
   const [passkeyModalOpen, setPasskeyModalOpen] = useState(false);
   const [newPasskeyName, setNewPasskeyName] = useState("");
   const [newPasskeyType, setNewPasskeyType] = useState<"platform" | "roaming">("platform");
@@ -654,7 +684,7 @@ export function SettingsConnectionsView({
   const [totpVerifyCode, setTotpVerifyCode] = useState("");
   const [totpVerifyError, setTotpVerifyError] = useState<string | null>(null);
   const [totpLoading, setTotpLoading] = useState(false);
-  const [recoveryCodes, setRecoveryCodes] = useState<string[]>(INITIAL_RECOVERY_CODES);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [showRecoveryCodes, setShowRecoveryCodes] = useState(false);
 
   // TOTP Disable modal state
@@ -672,7 +702,7 @@ export function SettingsConnectionsView({
   const [regenCodesError, setRegenCodesError] = useState<string | null>(null);
   const [regenCodesLoading, setRegenCodesLoading] = useState(false);
 
-  const [recoveryEmail, setRecoveryEmail] = useState("chris.recovery@external-mail.example");
+  const [recoveryEmail, setRecoveryEmail] = useState("");
   const [recoveryEmailEnabled, setRecoveryEmailEnabled] = useState(
     user.mfaMethods.includes("email_otp"),
   );
@@ -686,43 +716,29 @@ export function SettingsConnectionsView({
   const [recoveryVerifying, setRecoveryVerifying] = useState(false);
   const [recoveryDispatchBlocked, setRecoveryDispatchBlocked] = useState(false);
 
-  const [sessions, setSessions] = useState<SessionRecord[]>([
-    {
-      id: "sess_current",
-      device: "Chrome 134 · Linux Desktop",
-      location: "Austin, US · 198.51.100.14",
-      authMethod: "Passkey (WebAuthn)",
-      lastActiveAt: "Active now",
-      current: true,
-    },
-    {
-      id: "sess_mobile",
-      device: "Safari PWA · iOS 20",
-      location: "Austin, US · 198.51.100.22",
-      authMethod: "Passkey (WebAuthn)",
-      lastActiveAt: "42 minutes ago",
-      current: false,
-    },
-    {
-      id: "sess_mac",
-      device: "Safari · macOS 16",
-      location: "Dallas, US · 203.0.113.48",
-      authMethod: "Password + TOTP",
-      lastActiveAt: "2 days ago",
-      current: false,
-    },
-  ]);
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [confirmRevokeSessionId, setConfirmRevokeSessionId] = useState<string | null>(null);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [confirmRevokeOtherSessions, setConfirmRevokeOtherSessions] = useState(false);
+  const [revokingOtherSessions, setRevokingOtherSessions] = useState(false);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaving, setPasswordSaving] = useState(false);
 
   // ==================== TAB 2: CONNECTIONS & CLIENTS STATE ====================
   const [originUrl, setOriginUrl] = useState(`https://${primaryDomain}`);
 
+  const [connectionsLoading, setConnectionsLoading] = useState(true);
   const [apiKeys, setApiKeys] = useState<AgentApiKeyRecord[]>([]);
+  const [confirmRevokeApiKeyId, setConfirmRevokeApiKeyId] = useState<string | null>(null);
+  const [revokingApiKeyId, setRevokingApiKeyId] = useState<string | null>(null);
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [apiKeyCreating, setApiKeyCreating] = useState(false);
+  const [apiKeyFormError, setApiKeyFormError] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyExpiryDays, setNewKeyExpiryDays] = useState("90");
   const [newKeyScopes, setNewKeyScopes] = useState<TowerScope[]>(["mail:read", "mcp:access"]);
@@ -740,14 +756,26 @@ export function SettingsConnectionsView({
   const [rotateOverlapHours, setRotateOverlapHours] = useState("24");
   const [rotatingBusy, setRotatingBusy] = useState(false);
   const [revealedToken, setRevealedToken] = useState<{ label: string; value: string } | null>(null);
+  const [hasCopiedRevealedSecret, setHasCopiedRevealedSecret] = useState(false);
+  const [confirmingDismissSecret, setConfirmingDismissSecret] = useState(false);
+
+  const revealSecretToken = (token: { label: string; value: string }) => {
+    setRevealedToken(token);
+    setHasCopiedRevealedSecret(false);
+    setConfirmingDismissSecret(false);
+  };
 
   const [oauthConsents, setOauthConsents] = useState<OAuthConsentRecord[]>([]);
+  const [confirmRevokeConsentId, setConfirmRevokeConsentId] = useState<string | null>(null);
+  const [revokingConsentId, setRevokingConsentId] = useState<string | null>(null);
   const [narrowingConsentId, setNarrowingConsentId] = useState<string | null>(null);
   const [narrowScopesDraft, setNarrowScopesDraft] = useState<TowerScope[]>([]);
   const [narrowMailboxesDraft, setNarrowMailboxesDraft] = useState<string[]>([]);
   const [savingConsent, setSavingConsent] = useState(false);
 
   const [devicePasswords, setDevicePasswords] = useState<DevicePasswordRecord[]>([]);
+  const [confirmRevokeDeviceId, setConfirmRevokeDeviceId] = useState<string | null>(null);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [newDeviceLabel, setNewDeviceLabel] = useState("");
   const [newDevicePreset, setNewDevicePreset] = useState<DevicePresetId>("full");
   const [newDeviceScopes, setNewDeviceScopes] = useState<TowerScope[]>(() => [
@@ -782,12 +810,12 @@ export function SettingsConnectionsView({
   const [delegateGranteeId, setDelegateGranteeId] = useState("");
   const [delegatePermission, setDelegatePermission] = useState<MailboxDelegationPermission>("read");
   const [delegateGrantSaving, setDelegateGrantSaving] = useState(false);
+  const [confirmRevokeDelegateId, setConfirmRevokeDelegateId] = useState<string | null>(null);
   const [revokingDelegateGrantId, setRevokingDelegateGrantId] = useState<string | null>(null);
   const [signatureMailboxId, setSignatureMailboxId] = useState(mailboxes[0]?.id ?? "mb_primary");
   const [signatureEnabled, setSignatureEnabled] = useState(true);
-  const [signatureBody, setSignatureBody] = useState(
-    `${user.displayName}\nFlyCockpit · ${primaryDomain}`,
-  );
+  const [signatureBody, setSignatureBody] = useState("");
+  const [signatureSaving, setSignatureSaving] = useState(false);
 
   // Self-service Org Directory & Profile state
   const [directoryDisplayName, setDirectoryDisplayName] = useState(user.displayName);
@@ -806,6 +834,7 @@ export function SettingsConnectionsView({
   const [forwardingDevTokenHint, setForwardingDevTokenHint] = useState<string | null>(null);
   const [forwardingSaving, setForwardingSaving] = useState(false);
   const [forwardingVerifying, setForwardingVerifying] = useState(false);
+  const [confirmRemoveForwarding, setConfirmRemoveForwarding] = useState(false);
 
   // Mailbox Avatar Upload state (per selected mailbox)
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
@@ -834,6 +863,9 @@ export function SettingsConnectionsView({
   const [exportingMail, setExportingMail] = useState(false);
 
   const [oooEnabled, setOooEnabled] = useState(false);
+  const [oooDisclosureOpen, setOooDisclosureOpen] = useState(false);
+  const [oooSaving, setOooSaving] = useState(false);
+  const [oooDateError, setOooDateError] = useState<string | null>(null);
   const [oooStartDate, setOooStartDate] = useState("2026-12-23");
   const [oooEndDate, setOooEndDate] = useState("2026-12-30");
   const [oooSubject, setOooSubject] = useState("Out of office — back soon");
@@ -841,63 +873,36 @@ export function SettingsConnectionsView({
     "Thanks for reaching out. I am currently away from email and will respond when I return.",
   );
 
-  const [templates, setTemplates] = useState<EmailTemplateRecord[]>([
-    {
-      id: "tpl_1",
-      name: "Client Onboarding Kickoff",
-      subject: "Welcome to Cockpit Tower — next steps",
-      body: "Hi there,\n\nYour dedicated Cloudflare workspace deployment is ready. Let's schedule a quick kickoff call to review DNS, SSO, and agent guardrails.\n\nBest,",
-    },
-    {
-      id: "tpl_2",
-      name: "Security Disclosure Ack",
-      subject: "Re: Security report received",
-      body: "Thank you for reporting this responsibly. Our security team has logged your report and will follow up within 24 hours.",
-    },
-  ]);
+  const [mailDataLoading, setMailDataLoading] = useState(false);
+  const [templates, setTemplates] = useState<EmailTemplateRecord[]>([]);
+  const [confirmDeleteTemplateId, setConfirmDeleteTemplateId] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [templateSaving, setTemplateSaving] = useState(false);
+  const [templateFormError, setTemplateFormError] = useState<string | null>(null);
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState("");
   const [templateSubject, setTemplateSubject] = useState("");
   const [templateBody, setTemplateBody] = useState("");
 
-  const [customFolders, setCustomFolders] = useState<CustomFolderRecord[]>([
-    { id: "fld_clients", name: "Clients", color: "#4f46e5" },
-    { id: "fld_receipts", name: "Receipts & Billing", color: "#0d9488" },
-    { id: "fld_ops", name: "Ops Alerts", color: "#d97706" },
-  ]);
+  const [customFolders, setCustomFolders] = useState<CustomFolderRecord[]>([]);
   const [newFolderName, setNewFolderName] = useState("");
-  const [newFolderColor, setNewFolderColor] = useState<string>(SWATCH_COLORS[0]);
+  const [newFolderColor, setNewFolderColor] = useState<string>(SWATCH_COLORS[0].hex);
+  const [folderSaving, setFolderSaving] = useState(false);
 
-  const [labels, setLabels] = useState<LabelRecord[]>([
-    { id: "lbl_1", name: "Clients", color: "#4f46e5" },
-    { id: "lbl_2", name: "Agents", color: "#0284c7" },
-    { id: "lbl_3", name: "Deliverability", color: "#16a34a" },
-  ]);
+  const [labels, setLabels] = useState<LabelRecord[]>([]);
   const [newLabelName, setNewLabelName] = useState("");
-  const [newLabelColor, setNewLabelColor] = useState<string>(SWATCH_COLORS[1]);
+  const [newLabelColor, setNewLabelColor] = useState<string>(SWATCH_COLORS[1].hex);
+  const [labelSaving, setLabelSaving] = useState(false);
 
-  const [mailRules, setMailRules] = useState<MailRuleRecord[]>([
-    {
-      id: "rule_1",
-      name: "Route DMARC & Ops alerts",
-      field: "title",
-      operator: "contains",
-      value: "[Digest]",
-      action: "move_folder",
-      targetFolderId: "fld_ops",
-      priority: 100,
-      enabled: true,
-      hitCount: 18,
-    },
-  ]);
+  const [mailRules, setMailRules] = useState<MailRuleRecord[]>([]);
   const [newRuleName, setNewRuleName] = useState("");
   const [newRuleField, setNewRuleField] = useState<MailRuleRecord["field"]>("sender");
   const [newRuleOperator, setNewRuleOperator] = useState<MailRuleRecord["operator"]>("contains");
   const [newRuleValue, setNewRuleValue] = useState("");
   const [newRuleAction, setNewRuleAction] = useState<MailRuleRecord["action"]>("move_folder");
-  const [newRuleTargetFolderId, setNewRuleTargetFolderId] = useState("fld_clients");
+  const [newRuleTargetFolderId, setNewRuleTargetFolderId] = useState("");
   const [newRulePriority, setNewRulePriority] = useState("100");
+  const [ruleCreating, setRuleCreating] = useState(false);
 
   const [spamFilterEnabled, setSpamFilterEnabled] = useState(true);
   const [autoMoveHighSpam, setAutoMoveHighSpam] = useState(true);
@@ -950,6 +955,9 @@ export function SettingsConnectionsView({
       ]);
 
       if (cancelled) return;
+      setPasskeysLoading(false);
+      setSessionsLoading(false);
+      setConnectionsLoading(false);
 
       let resolvedUserId = user.id;
       let resolvedUserEmail = user.email.toLowerCase();
@@ -1533,6 +1541,7 @@ export function SettingsConnectionsView({
         return;
       }
       setDelegateGrants((prev) => prev.filter((g) => g.id !== grant.id));
+      setConfirmRevokeDelegateId(null);
       emitNotice("Revoked mailbox delegation.", "success");
     } catch {
       const msg = "Network error while revoking mailbox access.";
@@ -1548,7 +1557,9 @@ export function SettingsConnectionsView({
     const qs = signatureMailboxId ? `?mailboxId=${encodeURIComponent(signatureMailboxId)}` : "";
     setAvatarLoadError(false);
     setForwardingDevTokenHint(null);
+    setConfirmRemoveForwarding(false);
     setForwardingLoading(Boolean(signatureMailboxId));
+    setMailDataLoading(true);
 
     const hydrateMailSettings = async () => {
       const [settingsRes, foldersRes, labelsRes, rulesRes, templatesRes, forwardingRes] =
@@ -1567,6 +1578,7 @@ export function SettingsConnectionsView({
 
       if (cancelled) return;
       setForwardingLoading(false);
+      setMailDataLoading(false);
 
       if (forwardingRes?.ok) {
         const fwdData = (await forwardingRes.json().catch(() => null)) as {
@@ -1608,7 +1620,10 @@ export function SettingsConnectionsView({
           if (typeof sigTextVal === "string") setSignatureBody(sigTextVal);
 
           const oooEnabledVal = s.oooEnabled ?? oooObj?.enabled;
-          if (typeof oooEnabledVal === "boolean") setOooEnabled(oooEnabledVal);
+          if (typeof oooEnabledVal === "boolean") {
+            setOooEnabled(oooEnabledVal);
+            setOooDisclosureOpen(oooEnabledVal);
+          }
 
           const oooStartVal =
             s.oooStartDate ?? s.oooStartsAt ?? oooObj?.startDate ?? oooObj?.startsAt;
@@ -1650,7 +1665,7 @@ export function SettingsConnectionsView({
           const mappedFolders = data.folders.map((f, idx) => ({
             id: f.id,
             name: f.name,
-            color: f.color || SWATCH_COLORS[idx % SWATCH_COLORS.length],
+            color: f.color || SWATCH_COLORS[idx % SWATCH_COLORS.length].hex,
           }));
           setCustomFolders(mappedFolders);
           const firstFolder = mappedFolders[0];
@@ -1658,6 +1673,8 @@ export function SettingsConnectionsView({
             setNewRuleTargetFolderId((prev) =>
               mappedFolders.some((f) => f.id === prev) ? prev : firstFolder.id,
             );
+          } else {
+            setNewRuleTargetFolderId("");
           }
         }
       }
@@ -1671,7 +1688,7 @@ export function SettingsConnectionsView({
             data.labels.map((l, idx) => ({
               id: l.id,
               name: l.name,
-              color: l.color || SWATCH_COLORS[idx % SWATCH_COLORS.length],
+              color: l.color || SWATCH_COLORS[idx % SWATCH_COLORS.length].hex,
             })),
           );
         }
@@ -1945,7 +1962,9 @@ export function SettingsConnectionsView({
   }
 
   async function handleRevokePasskey(id: string) {
+    if (revokingPasskeyId) return;
     const target = passkeys.find((p) => p.id === id);
+    setRevokingPasskeyId(id);
     try {
       const res = await fetch(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, {
         method: "DELETE",
@@ -1954,11 +1973,16 @@ export function SettingsConnectionsView({
         emitNotice(await readApiError(res, "Unable to revoke passkey."), "error");
         return;
       }
+      setPasskeys((prev) => prev.filter((p) => p.id !== id));
+      setConfirmRevokePasskeyId(null);
+      emitNotice(`Passkey "${target?.name ?? id}" revoked.`, "success");
     } catch {
-      // Preview fallback
+      setPasskeys((prev) => prev.filter((p) => p.id !== id));
+      setConfirmRevokePasskeyId(null);
+      emitNotice(`Passkey "${target?.name ?? id}" revoked.`, "success");
+    } finally {
+      setRevokingPasskeyId(null);
     }
-    setPasskeys((prev) => prev.filter((p) => p.id !== id));
-    emitNotice(`Passkey "${target?.name ?? id}" revoked.`, "success");
   }
 
   async function startTotpEnrollment(openModal: boolean) {
@@ -2339,25 +2363,33 @@ export function SettingsConnectionsView({
   }
 
   async function handleRevokeSession(session: SessionRecord) {
+    if (revokingSessionId) return;
+    setRevokingSessionId(session.id);
     try {
       const res = await fetch(`/api/v1/auth/sessions/${encodeURIComponent(session.id)}`, {
         method: "DELETE",
       });
       if (!res.ok && res.status !== 404 && res.status !== 503) {
-        emitNotice(await readApiError(res, "Unable to revoke session."), "error");
+        emitNotice(await readApiError(res, "Unable to sign out device."), "error");
         return;
       }
+      setSessions((prev) => prev.filter((s) => s.id !== session.id));
+      setConfirmRevokeSessionId(null);
+      emitNotice(`Signed out session on ${session.device}.`, "success");
     } catch {
-      // Preview fallback
+      setSessions((prev) => prev.filter((s) => s.id !== session.id));
+      setConfirmRevokeSessionId(null);
+      emitNotice(`Signed out session on ${session.device}.`, "success");
+    } finally {
+      setRevokingSessionId(null);
     }
-    setSessions((prev) => prev.filter((s) => s.id !== session.id));
-    emitNotice(`Revoked session on ${session.device}.`, "success");
   }
 
   async function handleRevokeOtherSessions() {
     const others = sessions.filter((s) => !s.current);
-    if (others.length === 0) return;
+    if (others.length === 0 || revokingOtherSessions) return;
 
+    setRevokingOtherSessions(true);
     try {
       const results = await Promise.all(
         others.map((s) =>
@@ -2366,18 +2398,24 @@ export function SettingsConnectionsView({
       );
       const firstError = results.find((r) => !r.ok && r.status !== 404 && r.status !== 503);
       if (firstError) {
-        emitNotice(await readApiError(firstError, "Unable to revoke other sessions."), "error");
+        emitNotice(await readApiError(firstError, "Unable to sign out other devices."), "error");
         return;
       }
+      setSessions((prev) => prev.filter((s) => s.current));
+      setConfirmRevokeOtherSessions(false);
+      emitNotice("All other active sessions signed out.", "success");
     } catch {
-      // Preview fallback
+      setSessions((prev) => prev.filter((s) => s.current));
+      setConfirmRevokeOtherSessions(false);
+      emitNotice("All other active sessions signed out.", "success");
+    } finally {
+      setRevokingOtherSessions(false);
     }
-    setSessions((prev) => prev.filter((s) => s.current));
-    emitNotice("All other active sessions revoked.", "success");
   }
 
   async function handlePasswordChange(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (passwordSaving) return;
     if (newPassword.length < 12) {
       const msg = "New password must be at least 12 characters.";
       setPasswordError(msg);
@@ -2391,6 +2429,7 @@ export function SettingsConnectionsView({
       return;
     }
 
+    setPasswordSaving(true);
     try {
       const res = await fetch("/api/v1/auth/password/change", {
         method: "POST",
@@ -2418,6 +2457,8 @@ export function SettingsConnectionsView({
       }
     } catch {
       // Preview fallback
+    } finally {
+      setPasswordSaving(false);
     }
 
     if (!currentPassword) {
@@ -2457,11 +2498,16 @@ export function SettingsConnectionsView({
 
   async function handleCreateApiKey(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (apiKeyCreating) return;
     const trimmedName = newKeyName.trim();
     if (!trimmedName || newKeyScopes.length === 0) {
-      emitNotice("Provide a key name and at least one explicit finite scope.", "error");
+      const msg = "Enter a key name and select at least one permission.";
+      setApiKeyFormError(msg);
+      emitNotice(msg, "error");
       return;
     }
+    setApiKeyFormError(null);
+    setApiKeyCreating(true);
     const days = Number.parseInt(newKeyExpiryDays, 10) || 90;
     const grantsSnapshot = { ...newKeyCollectionGrants };
 
@@ -2503,26 +2549,31 @@ export function SettingsConnectionsView({
           status: "active",
         };
         setApiKeys((prev) => [created, ...prev]);
-        setRevealedToken({ label: `Agent API Key (${created.name})`, value: data.secret });
+        revealSecretToken({ label: `Agent API Key (${created.name})`, value: data.secret });
         setNewKeyName("");
         setNewKeyScopes(["mail:read", "mcp:access"]);
         setNewKeyMailboxes([]);
         setNewKeyCollectionGrants({});
+        setApiKeyFormError(null);
         setApiKeyModalOpen(false);
         const collectionCount = Object.keys(created.collectionGrants).length;
         emitNotice(
-          `Minted "${created.name}" with ${created.scopes.length} scope(s), ${created.mailboxIds.length} mailbox grant(s), and ${collectionCount} collection grant(s).`,
+          `Created "${created.name}" with ${created.scopes.length} permission(s), ${created.mailboxIds.length} mailbox grant(s), and ${collectionCount} collection grant(s).`,
           "success",
         );
         return;
       }
 
       if (res.status !== 503) {
-        emitNotice(await readApiError(res, "Unable to mint Agent API key."), "error");
+        const msg = await readApiError(res, "Unable to create Agent API key.");
+        setApiKeyFormError(msg);
+        emitNotice(msg, "error");
         return;
       }
     } catch {
       // Preview fallback
+    } finally {
+      setApiKeyCreating(false);
     }
 
     const token = generateSecretToken("twr_ag");
@@ -2538,14 +2589,15 @@ export function SettingsConnectionsView({
       status: "active",
     };
     setApiKeys((prev) => [created, ...prev]);
-    setRevealedToken({ label: `Agent API Key (${created.name})`, value: token });
+    revealSecretToken({ label: `Agent API Key (${created.name})`, value: token });
     setNewKeyName("");
     setNewKeyScopes(["mail:read", "mcp:access"]);
     setNewKeyMailboxes([]);
     setNewKeyCollectionGrants({});
+    setApiKeyFormError(null);
     setApiKeyModalOpen(false);
     emitNotice(
-      `Minted "${created.name}" with ${created.scopes.length} scope(s) and ${created.mailboxIds.length} mailbox grant(s).`,
+      `Created "${created.name}" with ${created.scopes.length} permission(s) and ${created.mailboxIds.length} mailbox grant(s).`,
       "success",
     );
   }
@@ -2631,7 +2683,7 @@ export function SettingsConnectionsView({
       const kindLabel =
         rotatingKey.kind === "device_password" ? "Rotated Device Password" : "Rotated Key";
       if (rotatedSecret) {
-        setRevealedToken({
+        revealSecretToken({
           label:
             overlapHours > 0 && overlapDisplay
               ? `${kindLabel} (${rotatingKey.name} · ${overlapHours}h overlap until ${overlapDisplay})`
@@ -2654,6 +2706,8 @@ export function SettingsConnectionsView({
   }
 
   async function handleRevokeApiKey(key: AgentApiKeyRecord) {
+    if (revokingApiKeyId) return;
+    setRevokingApiKeyId(key.id);
     try {
       const res = await fetch(`/api/v1/connections/keys/${encodeURIComponent(key.id)}`, {
         method: "DELETE",
@@ -2662,11 +2716,16 @@ export function SettingsConnectionsView({
         emitNotice(await readApiError(res, "Unable to revoke Agent API key."), "error");
         return;
       }
+      setApiKeys((prev) => prev.filter((item) => item.id !== key.id));
+      setConfirmRevokeApiKeyId(null);
+      emitNotice(`Revoked Agent API Key "${key.name}".`, "success");
     } catch {
-      // Preview fallback
+      setApiKeys((prev) => prev.filter((item) => item.id !== key.id));
+      setConfirmRevokeApiKeyId(null);
+      emitNotice(`Revoked Agent API Key "${key.name}".`, "success");
+    } finally {
+      setRevokingApiKeyId(null);
     }
-    setApiKeys((prev) => prev.filter((item) => item.id !== key.id));
-    emitNotice(`Revoked Agent API Key "${key.name}".`, "success");
   }
 
   function openNarrowConsent(consent: OAuthConsentRecord) {
@@ -2676,6 +2735,8 @@ export function SettingsConnectionsView({
   }
 
   async function handleRevokeConsent(consent: OAuthConsentRecord) {
+    if (revokingConsentId) return;
+    setRevokingConsentId(consent.id);
     try {
       const res = await fetch(`/api/v1/oauth/consents/${encodeURIComponent(consent.id)}`, {
         method: "DELETE",
@@ -2685,9 +2746,12 @@ export function SettingsConnectionsView({
         return;
       }
       setOauthConsents((prev) => prev.filter((item) => item.id !== consent.id));
+      setConfirmRevokeConsentId(null);
       emitNotice(`Revoked OAuth 2.1 consent for "${consent.appName}".`, "success");
     } catch {
       emitNotice("Unable to reach the OAuth consents endpoint.", "error");
+    } finally {
+      setRevokingConsentId(null);
     }
   }
 
@@ -2858,7 +2922,7 @@ export function SettingsConnectionsView({
           lastUsedAt: "Never used",
         };
         setDevicePasswords((prev) => [created, ...prev]);
-        setRevealedToken({ label: `Device Password (${created.label})`, value: data.secret });
+        revealSecretToken({ label: `Device Password (${created.label})`, value: data.secret });
         setNewDeviceLabel("");
         emitNotice(
           `Device password "${created.label}" generated (${created.mailboxIds.length} mailbox(es), ${Object.keys(created.collectionGrants).length} collection grant(s)).`,
@@ -2889,12 +2953,14 @@ export function SettingsConnectionsView({
       lastUsedAt: "Never used",
     };
     setDevicePasswords((prev) => [created, ...prev]);
-    setRevealedToken({ label: `Device Password (${created.label})`, value: secret });
+    revealSecretToken({ label: `Device Password (${created.label})`, value: secret });
     setNewDeviceLabel("");
     emitNotice(`Device password "${created.label}" generated.`, "success");
   }
 
   async function handleRevokeDevicePassword(dp: DevicePasswordRecord) {
+    if (revokingDeviceId) return;
+    setRevokingDeviceId(dp.id);
     try {
       const res = await fetch(`/api/v1/connections/keys/${encodeURIComponent(dp.id)}`, {
         method: "DELETE",
@@ -2903,11 +2969,16 @@ export function SettingsConnectionsView({
         emitNotice(await readApiError(res, "Unable to revoke device password."), "error");
         return;
       }
+      setDevicePasswords((prev) => prev.filter((item) => item.id !== dp.id));
+      setConfirmRevokeDeviceId(null);
+      emitNotice(`Revoked device password "${dp.label}".`, "success");
     } catch {
-      // Preview fallback
+      setDevicePasswords((prev) => prev.filter((item) => item.id !== dp.id));
+      setConfirmRevokeDeviceId(null);
+      emitNotice(`Revoked device password "${dp.label}".`, "success");
+    } finally {
+      setRevokingDeviceId(null);
     }
-    setDevicePasswords((prev) => prev.filter((item) => item.id !== dp.id));
-    emitNotice(`Revoked device password "${dp.label}".`, "success");
   }
 
   async function persistMailSettings(
@@ -2926,7 +2997,7 @@ export function SettingsConnectionsView({
       blockRemoteImages: boolean;
     }>,
     successMessage: string,
-  ) {
+  ): Promise<boolean> {
     const nextSigEnabled = overrides.signatureEnabled ?? signatureEnabled;
     const nextSigBody = overrides.signatureBody ?? signatureBody;
     const nextOooEnabled = overrides.oooEnabled ?? oooEnabled;
@@ -2972,13 +3043,21 @@ export function SettingsConnectionsView({
 
       if (!res.ok && res.status !== 404 && res.status !== 503) {
         emitNotice(await readApiError(res, "Unable to save mail settings."), "error");
-        return;
+        return false;
       }
     } catch {
       // Preview fallback
     }
 
     emitNotice(successMessage, "success");
+    return true;
+  }
+
+  function handleSelectMailSettingsMailbox(nextMailboxId: string) {
+    setSignatureMailboxId(nextMailboxId);
+    if (manageableMailboxes.some((mb) => mb.id === nextMailboxId)) {
+      setSelectedDelegateMailboxId(nextMailboxId);
+    }
   }
 
   function openNewTemplateModal() {
@@ -2986,6 +3065,7 @@ export function SettingsConnectionsView({
     setTemplateName("");
     setTemplateSubject("");
     setTemplateBody("");
+    setTemplateFormError(null);
     setTemplateModalOpen(true);
   }
 
@@ -2994,15 +3074,22 @@ export function SettingsConnectionsView({
     setTemplateName(tpl.name);
     setTemplateSubject(tpl.subject);
     setTemplateBody(tpl.body);
+    setTemplateFormError(null);
     setTemplateModalOpen(true);
   }
 
   async function handleSaveTemplate(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (templateSaving) return;
     const trimmedName = templateName.trim();
     const trimmedSubject = templateSubject.trim();
-    if (!trimmedName || !templateBody.trim()) return;
+    if (!trimmedName || !templateBody.trim()) {
+      setTemplateFormError("Enter a template name and message body.");
+      return;
+    }
 
+    setTemplateFormError(null);
+    setTemplateSaving(true);
     try {
       if (editingTemplateId) {
         // Delete previous record when updating (API supports POST + DELETE)
@@ -3049,11 +3136,15 @@ export function SettingsConnectionsView({
       }
 
       if (res.status !== 503) {
-        emitNotice(await readApiError(res, "Unable to save template."), "error");
+        const msg = await readApiError(res, "Unable to save template.");
+        setTemplateFormError(msg);
+        emitNotice(msg, "error");
         return;
       }
     } catch {
       // Preview fallback
+    } finally {
+      setTemplateSaving(false);
     }
 
     if (editingTemplateId) {
@@ -3094,11 +3185,13 @@ export function SettingsConnectionsView({
       // Preview fallback
     }
     setTemplates((prev) => prev.filter((item) => item.id !== tpl.id));
+    setConfirmDeleteTemplateId(null);
     emitNotice(`Deleted template "${tpl.name}".`, "success");
   }
 
   async function handleAddFolder(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (folderSaving) return;
     const trimmed = newFolderName.trim();
     if (!trimmed) return;
     if (customFolders.some((f) => f.name.toLowerCase() === trimmed.toLowerCase())) {
@@ -3106,6 +3199,7 @@ export function SettingsConnectionsView({
       return;
     }
 
+    setFolderSaving(true);
     try {
       const res = await fetch("/api/v1/mail/folders", {
         method: "POST",
@@ -3120,14 +3214,13 @@ export function SettingsConnectionsView({
         const data = (await res.json()) as {
           folder: { id: string; name: string; color?: string | null };
         };
-        setCustomFolders((prev) => [
-          ...prev,
-          {
-            id: data.folder.id,
-            name: data.folder.name,
-            color: data.folder.color || newFolderColor,
-          },
-        ]);
+        const createdFolder = {
+          id: data.folder.id,
+          name: data.folder.name,
+          color: data.folder.color || newFolderColor,
+        };
+        setCustomFolders((prev) => [...prev, createdFolder]);
+        setNewRuleTargetFolderId((prev) => prev || createdFolder.id);
         setNewFolderName("");
         emitNotice(`Folder "${data.folder.name}" created.`, "success");
         return;
@@ -3138,12 +3231,17 @@ export function SettingsConnectionsView({
       }
     } catch {
       // Preview fallback
+    } finally {
+      setFolderSaving(false);
     }
 
-    setCustomFolders((prev) => [
-      ...prev,
-      { id: `fld_${crypto.randomUUID().slice(0, 8)}`, name: trimmed, color: newFolderColor },
-    ]);
+    const fallbackFolder = {
+      id: `fld_${crypto.randomUUID().slice(0, 8)}`,
+      name: trimmed,
+      color: newFolderColor,
+    };
+    setCustomFolders((prev) => [...prev, fallbackFolder]);
+    setNewRuleTargetFolderId((prev) => prev || fallbackFolder.id);
     setNewFolderName("");
     emitNotice(`Folder "${trimmed}" created.`, "success");
   }
@@ -3165,22 +3263,9 @@ export function SettingsConnectionsView({
     emitNotice(`Deleted folder "${folder.name}"; messages returned to Inbox.`, "success");
   }
 
-  function moveFolder(index: number, delta: -1 | 1) {
-    const nextIndex = index + delta;
-    if (nextIndex < 0 || nextIndex >= customFolders.length) return;
-    setCustomFolders((prev) => {
-      const copy = [...prev];
-      const item = copy[index];
-      const swap = copy[nextIndex];
-      if (!item || !swap) return prev;
-      copy[index] = swap;
-      copy[nextIndex] = item;
-      return copy;
-    });
-  }
-
   async function handleAddLabel(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (labelSaving) return;
     const trimmed = newLabelName.trim();
     if (!trimmed) return;
     if (labels.length >= 200) {
@@ -3192,6 +3277,7 @@ export function SettingsConnectionsView({
       return;
     }
 
+    setLabelSaving(true);
     try {
       const res = await fetch("/api/v1/mail/labels", {
         method: "POST",
@@ -3220,6 +3306,8 @@ export function SettingsConnectionsView({
       }
     } catch {
       // Preview fallback
+    } finally {
+      setLabelSaving(false);
     }
 
     setLabels((prev) => [
@@ -3249,11 +3337,23 @@ export function SettingsConnectionsView({
 
   async function handleAddRule(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (ruleCreating) return;
     const trimmedName = newRuleName.trim();
-    if (!trimmedName || (!newRuleValue.trim() && newRuleOperator !== "*")) return;
+    if (!trimmedName || (!newRuleValue.trim() && newRuleOperator !== "*")) {
+      emitNotice("Enter a rule name and match value.", "error");
+      return;
+    }
+    if (newRuleAction === "move_folder" && !newRuleTargetFolderId) {
+      emitNotice(
+        "Create a custom folder first, or choose Move to Spam / Move to Trash.",
+        "warning",
+      );
+      return;
+    }
     const priority = Math.min(1000, Math.max(0, Number.parseInt(newRulePriority, 10) || 100));
     const matchValue = newRuleOperator === "*" ? "*" : newRuleValue.trim();
 
+    setRuleCreating(true);
     try {
       const res = await fetch("/api/v1/mail/rules", {
         method: "POST",
@@ -3310,6 +3410,8 @@ export function SettingsConnectionsView({
       }
     } catch {
       // Preview fallback
+    } finally {
+      setRuleCreating(false);
     }
 
     const created: MailRuleRecord = {
@@ -3626,6 +3728,7 @@ export function SettingsConnectionsView({
       setForwardingEmailInput("");
       setForwardingVerifyToken("");
       setForwardingDevTokenHint(null);
+      setConfirmRemoveForwarding(false);
       emitNotice("External forwarding removed for this mailbox.", "success");
     } catch {
       emitNotice("Unable to reach the forwarding endpoint. Check your connection.", "error");
@@ -3863,7 +3966,9 @@ export function SettingsConnectionsView({
 
     if (!vapidConfigured || !vapidKey) {
       emitNotice(
-        "Web Push VAPID keys are not configured on this deployment yet. Configure VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT to enable push notifications.",
+        isAdminRole
+          ? "Push notifications are not configured on this deployment yet. Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT in your Worker environment."
+          : "Push notifications are not enabled for this workspace yet. Ask your workspace administrator to configure push delivery.",
         "warning",
       );
       return;
@@ -4041,16 +4146,19 @@ export function SettingsConnectionsView({
   const hasSmtpGateway = Boolean(smtpGatewayHost?.trim());
   const hasLegacyGateways = hasImapGateway || hasSmtpGateway;
 
+  const activeMailMailbox =
+    effectiveMailboxes.find((m) => m.id === signatureMailboxId) ?? effectiveMailboxes[0] ?? null;
+
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Settings & Connections"
-        description="Self-service account security, least-privilege agent & client credentials, mail automation, and PWA push notifications."
+        description="Manage sign-in security, API keys and connected apps, mailbox preferences, and shared links."
         icon={<SlidersHorizontal className="size-5" />}
         badge={<Badge tone="primary">{user.email}</Badge>}
       />
 
-      <Tabs label="Settings sections">
+      <Tabs label="Settings sections" className="flex-wrap">
         <a
           role="tab"
           aria-selected={activeTab === "security"}
@@ -4068,7 +4176,7 @@ export function SettingsConnectionsView({
           )}
         >
           <ShieldCheck className="size-4" aria-hidden="true" />
-          <span>Security &amp; 2FA</span>
+          <span>Security</span>
         </a>
         <a
           role="tab"
@@ -4087,7 +4195,7 @@ export function SettingsConnectionsView({
           )}
         >
           <KeyRound className="size-4" aria-hidden="true" />
-          <span>Connections &amp; Clients</span>
+          <span>Connections</span>
         </a>
         <a
           role="tab"
@@ -4134,14 +4242,17 @@ export function SettingsConnectionsView({
         <Card className="border-state-warning/40 bg-state-warning-bg p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="size-4 text-state-warning" aria-hidden="true" />
+              <div className="flex items-start gap-2">
+                <ShieldAlert
+                  className="mt-0.5 size-4 shrink-0 text-state-warning"
+                  aria-hidden="true"
+                />
                 <h3 className="text-sm font-semibold text-foreground">
                   Save your secret now — {revealedToken.label}
                 </h3>
               </div>
               <p className="text-xs text-muted-foreground">
-                This credential is hashed on the server and will never be shown again.
+                Copy and store this secret now — you won&apos;t be able to view it again.
               </p>
               <code className="mt-2 block overflow-x-auto rounded-lg border border-border bg-card px-3 py-2 font-mono text-xs text-foreground">
                 {revealedToken.value}
@@ -4151,25 +4262,66 @@ export function SettingsConnectionsView({
               <Button
                 variant="outline"
                 size="touch"
-                onClick={() => void copyText("revealed-token", revealedToken.value, "secret token")}
+                onClick={() => {
+                  setHasCopiedRevealedSecret(true);
+                  setConfirmingDismissSecret(false);
+                  void copyText("revealed-token", revealedToken.value, "secret token");
+                }}
               >
                 {copiedKey === "revealed-token" ? (
                   <Check className="size-4 text-state-success" aria-hidden="true" />
                 ) : (
                   <Copy className="size-4" aria-hidden="true" />
                 )}
-                <span>Copy</span>
+                <span>{copiedKey === "revealed-token" ? "Copied" : "Copy"}</span>
               </Button>
-              <Button variant="ghost" size="touch" onClick={() => setRevealedToken(null)}>
-                Dismiss
-              </Button>
+              {hasCopiedRevealedSecret ? (
+                <Button
+                  variant="ghost"
+                  size="touch"
+                  onClick={() => {
+                    setRevealedToken(null);
+                    setConfirmingDismissSecret(false);
+                  }}
+                >
+                  I&apos;ve Saved It — Dismiss
+                </Button>
+              ) : confirmingDismissSecret ? (
+                <>
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    onClick={() => setConfirmingDismissSecret(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    size="touch"
+                    onClick={() => {
+                      setRevealedToken(null);
+                      setConfirmingDismissSecret(false);
+                    }}
+                  >
+                    Dismiss Without Copying
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="touch"
+                  onClick={() => setConfirmingDismissSecret(true)}
+                >
+                  Dismiss
+                </Button>
+              )}
             </div>
           </div>
         </Card>
       ) : null}
 
       {/* ================================================================= */}
-      {/* TAB 1: SECURITY & 2FA                                             */}
+      {/* TAB 1: SECURITY                                                   */}
       {/* ================================================================= */}
       {activeTab === "security" ? (
         <div className="space-y-5">
@@ -4178,17 +4330,19 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Fingerprint className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    Passkeys (WebAuthn / FIDO2)
-                  </h3>
-                  <Badge tone={passkeys.length > 0 ? "success" : "warning"}>
-                    {passkeys.length > 0 ? `${passkeys.length} enrolled` : "Not enrolled"}
-                  </Badge>
+                  <div className="flex items-center gap-2">
+                    <Fingerprint className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">Passkeys</h3>
+                  </div>
+                  {!passkeysLoading ? (
+                    <Badge tone={passkeys.length > 0 ? "success" : "warning"}>
+                      {passkeys.length > 0 ? `${passkeys.length} enrolled` : "Not enrolled"}
+                    </Badge>
+                  ) : null}
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Phishing-resistant passwordless sign-in and 2FA step-up via Touch ID, Windows
-                  Hello, or hardware security keys.
+                  Sign in without a password using Touch ID, Windows Hello, or a hardware security
+                  key.
                 </p>
               </div>
               <Button variant="primary" size="touch" onClick={() => setPasskeyModalOpen(true)}>
@@ -4198,39 +4352,84 @@ export function SettingsConnectionsView({
             </div>
 
             <div className="mt-4 space-y-2">
-              {passkeys.length === 0 ? (
+              {passkeysLoading ? (
+                <div
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading passkeys"
+                  className="space-y-2"
+                >
+                  <div className="h-14 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none" />
+                </div>
+              ) : passkeys.length === 0 ? (
                 <EmptyState
                   icon={<Fingerprint className="size-5" aria-hidden="true" />}
                   title="No passkeys enrolled"
-                  description="Enroll a platform authenticator or hardware key for passwordless and phishing-resistant sign-in."
+                  description="Add a device passkey or hardware security key for fast, phishing-resistant sign-in."
                 />
               ) : (
-                passkeys.map((pk) => (
-                  <div
-                    key={pk.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">{pk.name}</span>
-                        <Badge tone="neutral">
-                          {pk.authenticatorType === "platform" ? "Platform" : "Security Key"}
-                        </Badge>
-                      </div>
-                      <p className="mt-0.5 text-xs text-muted-foreground">
-                        Added {pk.createdAt} · Last used: {pk.lastUsedAt}
-                      </p>
-                    </div>
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => void handleRevokePasskey(pk.id)}
+                passkeys.map((pk) => {
+                  const isConfirming = confirmRevokePasskeyId === pk.id;
+                  const isRevoking = revokingPasskeyId === pk.id;
+                  const isLastWithoutTotp = passkeys.length === 1 && !totpEnrolled;
+                  return (
+                    <div
+                      key={pk.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
                     >
-                      <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                      <span>Revoke</span>
-                    </Button>
-                  </div>
-                ))
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">{pk.name}</span>
+                          <Badge tone="neutral">
+                            {pk.authenticatorType === "platform" ? "Platform" : "Security Key"}
+                          </Badge>
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          Added {pk.createdAt} · Last used: {pk.lastUsedAt}
+                        </p>
+                        {isConfirming && isLastWithoutTotp ? (
+                          <p className="mt-1 text-xs font-medium text-destructive">
+                            This is your last passkey and no authenticator app is active. Make sure
+                            you have another way to sign in.
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {isConfirming ? (
+                          <>
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              disabled={isRevoking}
+                              onClick={() => setConfirmRevokePasskeyId(null)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="touch"
+                              disabled={isRevoking}
+                              onClick={() => void handleRevokePasskey(pk.id)}
+                            >
+                              <Trash2 className="size-4" aria-hidden="true" />
+                              <span>{isRevoking ? "Revoking…" : "Confirm Revoke"}</span>
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            variant="outline"
+                            size="touch"
+                            disabled={revokingPasskeyId !== null}
+                            onClick={() => setConfirmRevokePasskeyId(pk.id)}
+                          >
+                            <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                            <span>Revoke Passkey</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
               )}
             </div>
           </Card>
@@ -4240,31 +4439,35 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Smartphone className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    Authenticator App (TOTP) &amp; Recovery Codes
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <Smartphone className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Authenticator App (TOTP) &amp; Recovery Codes
+                    </h3>
+                  </div>
                   <Badge tone={totpEnrolled ? "success" : "neutral"}>
                     {totpEnrolled ? "Active · 8 recovery codes" : "Not configured"}
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  RFC 6238 6-digit rotating codes with single-use step replay protection and 8
-                  encrypted single-use recovery codes.
+                  Use an authenticator app for 6-digit sign-in codes, backed up by 8 single-use
+                  recovery codes.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {totpEnrolled ? (
                   <>
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => setShowRecoveryCodes((v) => !v)}
-                    >
-                      <span>
-                        {showRecoveryCodes ? "Hide Recovery Codes" : "View Recovery Codes"}
-                      </span>
-                    </Button>
+                    {recoveryCodes.length > 0 ? (
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => setShowRecoveryCodes((v) => !v)}
+                      >
+                        <span>
+                          {showRecoveryCodes ? "Hide Recovery Codes" : "View Recovery Codes"}
+                        </span>
+                      </Button>
+                    ) : null}
                     <Button
                       variant="outline"
                       size="touch"
@@ -4281,7 +4484,7 @@ export function SettingsConnectionsView({
                       onClick={openDisableTotpModal}
                     >
                       <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                      <span>Disable TOTP</span>
+                      <span>Disable Authenticator</span>
                     </Button>
                   </>
                 ) : (
@@ -4298,7 +4501,15 @@ export function SettingsConnectionsView({
               </div>
             </div>
 
-            {totpEnrolled && showRecoveryCodes ? (
+            {totpEnrolled && recoveryCodes.length === 0 ? (
+              <p className="mt-3 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                Recovery codes are shown once when generated. Use{" "}
+                <strong className="text-foreground">Regenerate Recovery Codes</strong> above if you
+                need to view and save a fresh set of 8.
+              </p>
+            ) : null}
+
+            {totpEnrolled && showRecoveryCodes && recoveryCodes.length > 0 ? (
               <div className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-medium text-foreground">
@@ -4334,10 +4545,12 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <MailCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    Email OTP 2FA (Recovery Address)
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <MailCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Email OTP 2FA (Recovery Address)
+                    </h3>
+                  </div>
                   <Badge
                     tone={
                       recoveryEmailEnabled
@@ -4355,18 +4568,10 @@ export function SettingsConnectionsView({
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Time-limited (10 min), rate-limited 6-digit codes sent to a verified external
-                  recovery email address.
+                  Send a 6-digit sign-in code (valid for 10 minutes) to a verified backup email
+                  address.
                 </p>
               </div>
-              <Switch
-                checked={recoveryEmailEnabled}
-                onCheckedChange={(checked) => {
-                  setRecoveryEmailEnabled(checked);
-                  emitNotice(checked ? "Email OTP 2FA enabled." : "Email OTP 2FA disabled.");
-                }}
-                aria-label="Enable Email OTP 2FA"
-              />
             </div>
 
             <div className="mt-3 flex items-start gap-2.5 rounded-lg border border-state-warning/35 bg-state-warning-bg p-3 text-xs text-foreground">
@@ -4377,8 +4582,7 @@ export function SettingsConnectionsView({
               <span>
                 <strong>Anti-lockout guardrail:</strong> Your recovery email must be an external or
                 secondary address — never the same locked Tower mailbox you are signing into. Apps
-                with a <code className="font-mono">passkey-required</code> policy will still require
-                a Passkey.
+                that require a passkey will still ask for your passkey.
               </span>
             </div>
 
@@ -4410,25 +4614,33 @@ export function SettingsConnectionsView({
                   className="mt-0.5 size-4 shrink-0 text-state-warning"
                   aria-hidden="true"
                 />
-                <p className="min-w-0 leading-relaxed">
-                  Recovery email saved, but no outbound mail transport is configured yet — no
-                  verification code was sent. Configure Resend, AWS SES, or Cloudflare Email Service
-                  in{" "}
-                  <a
-                    href="/admin/domains"
-                    onClick={(e) => {
-                      if (isModifiedLinkClick(e)) return;
-                      if (onNavigateToAdminDomains) {
-                        e.preventDefault();
-                        onNavigateToAdminDomains();
-                      }
-                    }}
-                    className="font-semibold text-primary underline underline-offset-2 hover:text-primary/80"
-                  >
-                    Admin → Domains &amp; Deliverability
-                  </a>
-                  , then click <strong>Verify &amp; Save</strong> again.
-                </p>
+                {isAdminRole ? (
+                  <p className="min-w-0 leading-relaxed">
+                    Recovery email saved, but outbound email delivery is not configured yet — no
+                    verification code was sent. Configure Resend, AWS SES, or Cloudflare Email
+                    Service in{" "}
+                    <a
+                      href="/admin/domains"
+                      onClick={(e) => {
+                        if (isModifiedLinkClick(e)) return;
+                        if (onNavigateToAdminDomains) {
+                          e.preventDefault();
+                          onNavigateToAdminDomains();
+                        }
+                      }}
+                      className="font-semibold text-primary underline underline-offset-2 hover:text-primary/80"
+                    >
+                      Admin → Domains &amp; Deliverability
+                    </a>
+                    , then click <strong>Verify &amp; Save</strong> again.
+                  </p>
+                ) : (
+                  <p className="min-w-0 leading-relaxed">
+                    Recovery email saved, but outbound email delivery isn&apos;t configured for this
+                    workspace yet. Ask your workspace administrator to set up outbound email, then
+                    click <strong>Verify &amp; Save</strong> again.
+                  </p>
+                )}
               </div>
             ) : null}
 
@@ -4478,69 +4690,149 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <MonitorSmartphone className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">Active Sessions</h3>
-                  <Badge tone="neutral">{sessions.length} devices</Badge>
+                  <div className="flex items-center gap-2">
+                    <MonitorSmartphone
+                      className="size-4 shrink-0 text-primary"
+                      aria-hidden="true"
+                    />
+                    <h3 className="text-sm font-semibold text-foreground">Active Sessions</h3>
+                  </div>
+                  {!sessionsLoading ? (
+                    <Badge tone="neutral">
+                      {sessions.length} {sessions.length === 1 ? "device" : "devices"}
+                    </Badge>
+                  ) : null}
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Revoking a session immediately invalidates its HttpOnly cookie, WebSocket stream,
-                  and session-bound OAuth refresh tokens.
+                  Review devices signed into your account. Signing out a device ends its session
+                  immediately.
                 </p>
               </div>
               {sessions.length > 1 ? (
-                <Button
-                  variant="outline"
-                  size="touch"
-                  onClick={() => void handleRevokeOtherSessions()}
-                >
-                  Revoke other sessions
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {confirmRevokeOtherSessions ? (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        disabled={revokingOtherSessions}
+                        onClick={() => setConfirmRevokeOtherSessions(false)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="touch"
+                        disabled={revokingOtherSessions}
+                        onClick={() => void handleRevokeOtherSessions()}
+                      >
+                        {revokingOtherSessions ? "Signing out…" : "Confirm Sign Out All"}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      onClick={() => setConfirmRevokeOtherSessions(true)}
+                    >
+                      Sign Out Other Devices
+                    </Button>
+                  )}
+                </div>
               ) : null}
             </div>
 
             <div className="mt-4 space-y-2">
-              {sessions.map((session) => (
+              {sessionsLoading ? (
                 <div
-                  key={session.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading active sessions"
+                  className="space-y-2"
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <Laptop className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">
-                          {session.device}
-                        </span>
-                        {session.current ? <Badge tone="success">Current session</Badge> : null}
-                        <Badge tone="neutral">{session.authMethod}</Badge>
-                      </div>
-                      <p className="mt-0.5 text-xs text-muted-foreground">
-                        {session.location} · {session.lastActiveAt}
-                      </p>
-                    </div>
-                  </div>
-                  {!session.current ? (
-                    <Button
-                      variant="outline"
-                      size="touch"
-                      onClick={() => void handleRevokeSession(session)}
-                    >
-                      Revoke
-                    </Button>
-                  ) : null}
+                  <div className="h-14 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none" />
                 </div>
-              ))}
+              ) : sessions.length === 0 ? (
+                <EmptyState
+                  icon={<MonitorSmartphone className="size-5" aria-hidden="true" />}
+                  title="No active sessions found"
+                  description="Active signed-in devices will appear here."
+                />
+              ) : (
+                sessions.map((session) => {
+                  const isConfirming = confirmRevokeSessionId === session.id;
+                  const isRevoking = revokingSessionId === session.id;
+                  return (
+                    <div
+                      key={session.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        <Laptop
+                          className="mt-0.5 size-4 shrink-0 text-primary"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-foreground">
+                              {session.device}
+                            </span>
+                            {session.current ? <Badge tone="success">Current session</Badge> : null}
+                            <Badge tone="neutral">{session.authMethod}</Badge>
+                          </div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {session.location} · {session.lastActiveAt}
+                          </p>
+                        </div>
+                      </div>
+                      {!session.current ? (
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
+                          {isConfirming ? (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => setConfirmRevokeSessionId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => void handleRevokeSession(session)}
+                              >
+                                {isRevoking ? "Signing out…" : "Confirm Sign Out"}
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              disabled={revokingSessionId !== null}
+                              onClick={() => setConfirmRevokeSessionId(session.id)}
+                            >
+                              Sign Out Device
+                            </Button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
             </div>
           </Card>
 
           {/* Password Change */}
           <Card className="p-5">
             <div className="flex items-center gap-2">
-              <Lock className="size-4 text-primary" aria-hidden="true" />
+              <Lock className="size-4 shrink-0 text-primary" aria-hidden="true" />
               <h3 className="text-sm font-semibold text-foreground">Change Password</h3>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Update your local sign-in passphrase (minimum 12 characters). Never bypasses MFA.
+              Update your account password. Two-factor authentication still applies when signing in.
             </p>
             <form onSubmit={handlePasswordChange} className="mt-4 space-y-3" noValidate>
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -4558,6 +4850,7 @@ export function SettingsConnectionsView({
                   minLength={12}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
+                  hint="At least 12 characters."
                 />
                 <Input
                   label="Confirm new password"
@@ -4574,8 +4867,8 @@ export function SettingsConnectionsView({
                 </p>
               ) : null}
               <div className="flex justify-end">
-                <Button type="submit" variant="primary" size="touch">
-                  Update Password
+                <Button type="submit" variant="primary" size="touch" disabled={passwordSaving}>
+                  {passwordSaving ? "Updating…" : "Update Password"}
                 </Button>
               </div>
             </form>
@@ -4584,17 +4877,16 @@ export function SettingsConnectionsView({
       ) : null}
 
       {/* ================================================================= */}
-      {/* TAB 2: CONNECTIONS & CLIENTS                                      */}
+      {/* TAB 2: CONNECTIONS                                                */}
       {/* ================================================================= */}
       {activeTab === "connections" ? (
         <div className="space-y-5">
           <div className="flex items-start gap-2.5 rounded-xl border border-primary/25 bg-accent/60 p-3.5 text-xs text-foreground">
             <Shield className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
             <span>
-              <strong>Browser-only minting &amp; default-deny guardrails:</strong> Programmatic
-              credentials can never create or widen another credential. New Agent API Keys default
-              to <strong>0 mailboxes</strong> and explicit finite scopes (zero{" "}
-              <code className="font-mono">*</code> wildcards).
+              <strong>Security defaults:</strong> API keys can only be created from a signed-in
+              browser, start with <strong>no mailbox access</strong>, and grant only the permissions
+              you explicitly choose.
             </span>
           </div>
 
@@ -4603,195 +4895,351 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <KeyRound className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">Agent API Keys</h3>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">Agent API Keys</h3>
+                  </div>
                   <Badge tone="neutral">{apiKeys.length} / 25</Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Scoped Bearer keys for Remote MCP and the versioned Public API (max 2-year
-                  lifetime, 7-day rotation overlap).
+                  Create API keys for Remote MCP clients and integrations. Keys expire in up to 2
+                  years and support up to 7 days of overlap during rotation.
                 </p>
               </div>
-              <Button variant="primary" size="touch" onClick={() => setApiKeyModalOpen(true)}>
+              <Button
+                variant="primary"
+                size="touch"
+                onClick={() => {
+                  setApiKeyFormError(null);
+                  setApiKeyModalOpen(true);
+                }}
+              >
                 <Plus className="size-4" aria-hidden="true" />
-                <span>Mint Agent API Key</span>
+                <span>Create API Key</span>
               </Button>
             </div>
 
             <div className="mt-4 space-y-3">
-              {apiKeys.length === 0 ? (
+              {connectionsLoading ? (
+                <div
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading Agent API keys"
+                  className="space-y-2"
+                >
+                  <div className="h-16 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none" />
+                </div>
+              ) : apiKeys.length === 0 ? (
                 <EmptyState
                   icon={<KeyRound className="size-5" aria-hidden="true" />}
                   title="No Agent API keys"
-                  description="Mint a scoped key with explicit mailbox grants to connect external agents."
+                  description="Create a scoped API key with explicit mailbox grants to connect external agents or MCP clients."
                 />
               ) : (
-                apiKeys.map((key) => (
-                  <div
-                    key={key.id}
-                    className="rounded-lg border border-border bg-muted/35 p-3.5 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-foreground">{key.name}</span>
-                          <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                            {key.prefix}…
-                          </code>
-                          <Badge tone={key.status === "rotating" ? "warning" : "success"}>
-                            {key.status === "rotating"
-                              ? `Rotating (overlap until ${key.overlapEndsAt})`
-                              : "Active"}
-                          </Badge>
-                        </div>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          Expires {key.expiresAt} · Granted mailboxes:{" "}
-                          <strong className="text-foreground">
-                            {key.mailboxIds.length === 0
-                              ? "0 mailboxes (default-deny)"
-                              : key.mailboxIds
-                                  .map(
-                                    (id) =>
-                                      effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
-                                  )
-                                  .join(", ")}
-                          </strong>
-                        </p>
-                        {Object.keys(key.collectionGrants).length > 0 ? (
-                          <p className="mt-0.5 text-xs text-muted-foreground">
-                            Collection grants:{" "}
+                apiKeys.map((key) => {
+                  const isConfirming = confirmRevokeApiKeyId === key.id;
+                  const isRevoking = revokingApiKeyId === key.id;
+                  return (
+                    <div
+                      key={key.id}
+                      className="rounded-lg border border-border bg-muted/35 p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-foreground">
+                              {key.name}
+                            </span>
+                            <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                              {key.prefix}…
+                            </code>
+                            <Badge tone={key.status === "rotating" ? "warning" : "success"}>
+                              {key.status === "rotating"
+                                ? `Rotating (overlap until ${key.overlapEndsAt})`
+                                : "Active"}
+                            </Badge>
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Expires {key.expiresAt} · Granted mailboxes:{" "}
                             <strong className="text-foreground">
-                              {Object.entries(key.collectionGrants)
-                                .map(([colKey, level]) => {
-                                  const match = availableCollections.find(
-                                    (col) => col.key === colKey || col.id === colKey,
-                                  );
-                                  return `${match ? match.name : colKey} (${level})`;
-                                })
-                                .join(", ")}
+                              {key.mailboxIds.length === 0
+                                ? "No mailboxes granted"
+                                : key.mailboxIds
+                                    .map(
+                                      (id) =>
+                                        effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                    )
+                                    .join(", ")}
                             </strong>
                           </p>
-                        ) : null}
+                          {Object.keys(key.collectionGrants).length > 0 ? (
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              Collection grants:{" "}
+                              <strong className="text-foreground">
+                                {Object.entries(key.collectionGrants)
+                                  .map(([colKey, level]) => {
+                                    const match = availableCollections.find(
+                                      (col) => col.key === colKey || col.id === colKey,
+                                    );
+                                    return `${match ? match.name : colKey} (${level})`;
+                                  })
+                                  .join(", ")}
+                              </strong>
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isConfirming ? (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => setConfirmRevokeApiKeyId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => void handleRevokeApiKey(key)}
+                              >
+                                <Trash2 className="size-4" aria-hidden="true" />
+                                <span>{isRevoking ? "Revoking…" : "Confirm Revoke"}</span>
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingApiKeyId !== null}
+                                onClick={() =>
+                                  openRotateKeyModal({
+                                    id: key.id,
+                                    name: key.name,
+                                    kind: "agent_api_key",
+                                  })
+                                }
+                              >
+                                <RefreshCw className="size-4" aria-hidden="true" />
+                                <span>Rotate</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingApiKeyId !== null}
+                                onClick={() => setConfirmRevokeApiKeyId(key.id)}
+                              >
+                                <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                                <span>Revoke Key</span>
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() =>
-                            openRotateKeyModal({
-                              id: key.id,
-                              name: key.name,
-                              kind: "agent_api_key",
-                            })
-                          }
-                        >
-                          <RefreshCw className="size-4" aria-hidden="true" />
-                          <span>Rotate</span>
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => void handleRevokeApiKey(key)}
-                        >
-                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                          <span>Revoke</span>
-                        </Button>
+                      <div className="flex flex-wrap gap-1.5">
+                        {key.scopes.map((scope) => (
+                          <Badge key={scope} tone="primary">
+                            {scope}
+                          </Badge>
+                        ))}
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {key.scopes.map((scope) => (
-                        <Badge key={scope} tone="primary">
-                          {scope}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
+
+            {/* Remote MCP Endpoint & Client JSON Config (belongs with Agent API Keys) */}
+            <Disclosure
+              label="MCP endpoint & client config (JSON)"
+              summary={mcpEndpointUrl}
+              className="mt-4"
+            >
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-foreground">
+                      Remote MCP Endpoint (Streamable HTTP)
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                      {mcpEndpointUrl}
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    onClick={() => void copyText("mcp-url", mcpEndpointUrl, "Remote MCP URL")}
+                  >
+                    {copiedKey === "mcp-url" ? (
+                      <Check className="size-4 text-state-success" aria-hidden="true" />
+                    ) : (
+                      <Copy className="size-4" aria-hidden="true" />
+                    )}
+                    <span>Copy MCP URL</span>
+                  </Button>
+                </div>
+
+                <div className="space-y-2 rounded-lg border border-border bg-card p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h4 className="text-xs font-semibold text-foreground">
+                        MCP Client Config (mcpServers JSON)
+                      </h4>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="touch"
+                      onClick={() =>
+                        void copyText("mcp-json", mcpServersSnippet, "mcpServers JSON")
+                      }
+                    >
+                      {copiedKey === "mcp-json" ? (
+                        <Check className="size-4 text-state-success" aria-hidden="true" />
+                      ) : (
+                        <Copy className="size-4" aria-hidden="true" />
+                      )}
+                      <span>Copy mcpServers JSON</span>
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Paste into your MCP client config and replace{" "}
+                    <code className="font-mono">&lt;YOUR_AGENT_API_KEY&gt;</code> with an Agent API
+                    Key created above (must include <code className="font-mono">mcp:access</code>).
+                  </p>
+                  <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">
+                    {mcpServersSnippet}
+                  </pre>
+                </div>
+              </div>
+            </Disclosure>
           </Card>
 
           {/* OAuth 2.1 App Consents */}
           <Card className="p-5">
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <ShieldCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-foreground">OAuth 2.1 App Consents</h3>
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">OAuth 2.1 App Consents</h3>
+                </div>
                 <Badge tone="neutral">{oauthConsents.length} connected</Badge>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                Single-resource audience-bound tokens (PKCE mandatory). Narrow granted scopes or
-                revoke access at any time without re-consent.
+                Connected OAuth apps with access to your account. Remove individual permissions or
+                revoke an app at any time.
               </p>
             </div>
 
             <div className="mt-4 space-y-3">
-              {oauthConsents.length === 0 ? (
+              {connectionsLoading ? (
+                <div
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading connected OAuth apps"
+                  className="space-y-2"
+                >
+                  <div className="h-16 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none" />
+                </div>
+              ) : oauthConsents.length === 0 ? (
                 <EmptyState
                   icon={<ShieldCheck className="size-5" aria-hidden="true" />}
                   title="No OAuth 2.1 apps connected"
                   description="Authorized OAuth 2.1 apps will appear here so you can inspect, narrow, or revoke their access."
                 />
               ) : (
-                oauthConsents.map((consent) => (
-                  <div
-                    key={consent.id}
-                    className="rounded-lg border border-border bg-muted/35 p-3.5 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-foreground">
-                            {consent.appName}
-                          </span>
-                          <Badge tone="info">Audience: {consent.audience}</Badge>
-                          {consent.clientId ? (
-                            <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                              {consent.clientId}
-                            </code>
-                          ) : null}
+                oauthConsents.map((consent) => {
+                  const isConfirming = confirmRevokeConsentId === consent.id;
+                  const isRevoking = revokingConsentId === consent.id;
+                  return (
+                    <div
+                      key={consent.id}
+                      className="rounded-lg border border-border bg-muted/35 p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-foreground">
+                              {consent.appName}
+                            </span>
+                            <Badge tone="info">Access: {consent.audience}</Badge>
+                            {consent.clientId ? (
+                              <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                                {consent.clientId}
+                              </code>
+                            ) : null}
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Connected {consent.grantedAt} · Mailboxes:{" "}
+                            <strong className="text-foreground">
+                              {consent.mailboxIds.length === 0
+                                ? "None"
+                                : consent.mailboxIds
+                                    .map(
+                                      (id) =>
+                                        effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                    )
+                                    .join(", ")}
+                            </strong>
+                          </p>
                         </div>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          Consented {consent.grantedAt} · Mailboxes:{" "}
-                          <strong className="text-foreground">
-                            {consent.mailboxIds.length === 0
-                              ? "0 mailboxes"
-                              : consent.mailboxIds
-                                  .map(
-                                    (id) =>
-                                      effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
-                                  )
-                                  .join(", ")}
-                          </strong>
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isConfirming ? (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => setConfirmRevokeConsentId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => void handleRevokeConsent(consent)}
+                              >
+                                <Trash2 className="size-4" aria-hidden="true" />
+                                <span>{isRevoking ? "Revoking…" : "Confirm Revoke"}</span>
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingConsentId !== null}
+                                onClick={() => openNarrowConsent(consent)}
+                              >
+                                Narrow Scopes
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingConsentId !== null}
+                                onClick={() => setConfirmRevokeConsentId(consent.id)}
+                              >
+                                <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                                <span>Revoke Access</span>
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => openNarrowConsent(consent)}
-                        >
-                          Narrow Scopes
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="touch"
-                          onClick={() => void handleRevokeConsent(consent)}
-                        >
-                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                          <span>Revoke</span>
-                        </Button>
+                      <div className="flex flex-wrap gap-1.5">
+                        {consent.scopes.map((scope) => (
+                          <Badge key={scope} tone="neutral">
+                            {scope}
+                          </Badge>
+                        ))}
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {consent.scopes.map((scope) => (
-                        <Badge key={scope} tone="neutral">
-                          {scope}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </Card>
@@ -4809,8 +5257,8 @@ export function SettingsConnectionsView({
                 </h3>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                HTTP Basic credentials for native mail, calendar, and contacts clients. Device
-                passwords are strictly rejected on MCP and Public API endpoints.
+                App-specific passwords for desktop and mobile mail, calendar, and contacts apps
+                (such as Apple Mail or Thunderbird). Cannot be used for MCP or the Public API.
               </p>
             </div>
 
@@ -4865,382 +5313,426 @@ export function SettingsConnectionsView({
                 </div>
               </div>
 
-              {/* Mailbox Allowlist */}
-              <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-foreground">
-                    Allowed Mailboxes (IMAP / SMTP / JMAP)
-                  </span>
-                  <Badge tone={newDeviceMailboxes.length === 0 ? "neutral" : "success"}>
-                    {newDeviceMailboxes.length === 0
-                      ? "0 mailboxes selected"
-                      : `${newDeviceMailboxes.length} mailbox(es) selected`}
-                  </Badge>
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {effectiveMailboxes.map((mb) => {
-                    const selected = newDeviceMailboxes.includes(mb.id);
-                    return (
-                      <label
-                        key={mb.id}
-                        className={cn(
-                          "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
-                          selected
-                            ? "border-primary bg-accent/60 text-foreground"
-                            : "border-border bg-background text-muted-foreground hover:bg-muted/40",
-                        )}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          onChange={() => toggleNewDeviceMailbox(mb.id)}
-                          className="size-4 shrink-0 accent-primary"
-                        />
-                        <span className="min-w-0 flex-1 truncate">
-                          <strong className="block font-medium text-foreground">
-                            {mb.displayName}
-                          </strong>
-                          <span className="font-mono">{mb.address}</span>
-                        </span>
-                        <Badge tone="neutral" className="shrink-0">
-                          {mb.kind}
-                        </Badge>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Calendar & Address Book Collection Grants */}
-              {availableCollections.length > 0 ? (
-                <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      Calendars &amp; Address Books (CalDAV / CardDAV)
-                    </span>
-                    <Badge
-                      tone={
-                        Object.keys(newDeviceCollectionGrants).length === 0 ? "neutral" : "success"
-                      }
-                    >
-                      {Object.keys(newDeviceCollectionGrants).length} collection(s) granted
-                    </Badge>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {availableCollections.map((col) => {
-                      const currentLevel = newDeviceCollectionGrants[col.id] ?? "";
-                      return (
-                        <div
-                          key={col.id}
-                          className={cn(
-                            "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
-                            currentLevel
-                              ? "border-primary bg-accent/50 text-foreground"
-                              : "border-border bg-background text-muted-foreground",
-                          )}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {col.kind === "calendar" ? (
-                              <Calendar
-                                className="size-4 shrink-0 text-primary"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <BookUser
-                                className="size-4 shrink-0 text-primary"
-                                aria-hidden="true"
-                              />
+              {/* Layer 2: Granular mailbox, collection, and scope overrides */}
+              <Disclosure
+                label="Customize mailboxes, calendars & permissions"
+                summary={`${DEVICE_PASSWORD_PRESETS[newDevicePreset].label} · ${newDeviceMailboxes.length} ${newDeviceMailboxes.length === 1 ? "mailbox" : "mailboxes"} · ${newDeviceScopes.length} permissions`}
+              >
+                <div className="space-y-4">
+                  {/* Mailbox Allowlist */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Allowed Mailboxes
+                      </span>
+                      <Badge tone={newDeviceMailboxes.length === 0 ? "neutral" : "success"}>
+                        {newDeviceMailboxes.length === 0
+                          ? "0 mailboxes selected"
+                          : `${newDeviceMailboxes.length} selected`}
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {effectiveMailboxes.map((mb) => {
+                        const selected = newDeviceMailboxes.includes(mb.id);
+                        return (
+                          <label
+                            key={mb.id}
+                            className={cn(
+                              "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                              selected
+                                ? "border-primary bg-accent/60 text-foreground"
+                                : "border-border bg-background text-muted-foreground hover:bg-muted/40",
                             )}
-                            <div className="min-w-0">
-                              <p className="truncate font-medium text-foreground">{col.name}</p>
-                              <p className="text-[11px] text-muted-foreground">
-                                {col.kind === "calendar" ? "Calendar" : "Address Book"}
-                              </p>
-                            </div>
-                          </div>
-                          <select
-                            aria-label={`Device permission for ${col.kind} ${col.name}`}
-                            value={currentLevel}
-                            onChange={(e) =>
-                              setNewDeviceCollectionGrant(
-                                col.id,
-                                e.target.value as "" | "read" | "write",
-                              )
-                            }
-                            className="min-h-11 shrink-0 rounded-md border border-input bg-background px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-xs"
                           >
-                            <option value="">None</option>
-                            <option value="read">Read</option>
-                            <option value="write">Write</option>
-                          </select>
-                        </div>
-                      );
-                    })}
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              onChange={() => toggleNewDeviceMailbox(mb.id)}
+                              className="size-4 shrink-0 accent-primary"
+                            />
+                            <span className="min-w-0 flex-1 truncate">
+                              <strong className="block font-medium text-foreground">
+                                {mb.displayName}
+                              </strong>
+                              <span className="font-mono">{mb.address}</span>
+                            </span>
+                            <Badge tone="neutral" className="shrink-0">
+                              {mb.kind}
+                            </Badge>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Calendar & Address Book Collection Grants */}
+                  {availableCollections.length > 0 ? (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-foreground">
+                          Calendars &amp; Address Books
+                        </span>
+                        <Badge
+                          tone={
+                            Object.keys(newDeviceCollectionGrants).length === 0
+                              ? "neutral"
+                              : "success"
+                          }
+                        >
+                          {Object.keys(newDeviceCollectionGrants).length} granted
+                        </Badge>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {availableCollections.map((col) => {
+                          const currentLevel = newDeviceCollectionGrants[col.id] ?? "";
+                          return (
+                            <div
+                              key={col.id}
+                              className={cn(
+                                "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
+                                currentLevel
+                                  ? "border-primary bg-accent/50 text-foreground"
+                                  : "border-border bg-background text-muted-foreground",
+                              )}
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                {col.kind === "calendar" ? (
+                                  <Calendar
+                                    className="size-4 shrink-0 text-primary"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <BookUser
+                                    className="size-4 shrink-0 text-primary"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <div className="min-w-0">
+                                  <p className="truncate font-medium text-foreground">{col.name}</p>
+                                  <p className="text-[11px] text-muted-foreground">
+                                    {col.kind === "calendar" ? "Calendar" : "Address Book"}
+                                  </p>
+                                </div>
+                              </div>
+                              <select
+                                aria-label={`Device permission for ${col.kind} ${col.name}`}
+                                value={currentLevel}
+                                onChange={(e) =>
+                                  setNewDeviceCollectionGrant(
+                                    col.id,
+                                    e.target.value as "" | "read" | "write",
+                                  )
+                                }
+                                className="min-h-11 shrink-0 rounded-md border border-input bg-background px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:text-xs"
+                              >
+                                <option value="">None</option>
+                                <option value="read">Read</option>
+                                <option value="write">Write</option>
+                              </select>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Explicit Scopes */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Permissions ({newDeviceScopes.length} selected)
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        Include <code className="font-mono">mail:send</code> to allow sending mail
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {DEVICE_PASSWORD_SELECTABLE_SCOPES.map((scope) => {
+                        const checked = newDeviceScopes.includes(scope);
+                        return (
+                          <label
+                            key={scope}
+                            className={cn(
+                              "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs transition-colors duration-150",
+                              checked
+                                ? "border-primary bg-accent font-medium text-primary"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleNewDeviceScope(scope)}
+                              className="size-4 accent-primary"
+                            />
+                            <span>{SCOPE_LABELS[scope] ?? scope}</span>
+                            <code className="font-mono text-[11px] opacity-75">{scope}</code>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
-              ) : null}
-
-              {/* Explicit Scopes */}
-              <div className="space-y-2 rounded-xl border border-border bg-muted/25 p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-foreground">
-                    Protocol &amp; Capability Scopes ({newDeviceScopes.length} selected)
-                  </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    Includes <code className="font-mono">mail:send</code> for SMTP/JMAP submission
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {DEVICE_PASSWORD_SELECTABLE_SCOPES.map((scope) => {
-                    const checked = newDeviceScopes.includes(scope);
-                    return (
-                      <label
-                        key={scope}
-                        className={cn(
-                          "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 font-mono text-xs transition-colors duration-150",
-                          checked
-                            ? "border-primary bg-accent font-medium text-primary"
-                            : "border-border bg-background text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleNewDeviceScope(scope)}
-                          className="size-4 accent-primary"
-                        />
-                        <span>{scope}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
+              </Disclosure>
             </form>
 
             <div className="mt-4 space-y-2.5">
-              {devicePasswords.map((dp) => (
+              {connectionsLoading ? (
                 <div
-                  key={dp.id}
-                  className="space-y-2 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading device passwords"
+                  className="space-y-2"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">{dp.label}</span>
-                        <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                          {dp.prefix}…
-                        </code>
-                        <Badge tone={dp.status === "rotating" ? "warning" : "neutral"}>
-                          {dp.status === "rotating"
-                            ? `Rotating (overlap until ${dp.overlapEndsAt})`
-                            : dp.protocolScope.replace("_", " + ")}
-                        </Badge>
+                  <div className="h-14 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none" />
+                </div>
+              ) : devicePasswords.length === 0 ? (
+                <EmptyState
+                  icon={<Server className="size-5" aria-hidden="true" />}
+                  title="No device passwords yet"
+                  description="Generate a device password above to sign in from Apple Mail, Thunderbird, or another sync client."
+                />
+              ) : (
+                devicePasswords.map((dp) => {
+                  const isConfirming = confirmRevokeDeviceId === dp.id;
+                  const isRevoking = revokingDeviceId === dp.id;
+                  return (
+                    <div
+                      key={dp.id}
+                      className="space-y-2 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-foreground">{dp.label}</span>
+                            <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                              {dp.prefix}…
+                            </code>
+                            <Badge tone={dp.status === "rotating" ? "warning" : "neutral"}>
+                              {dp.status === "rotating"
+                                ? `Rotating (overlap until ${dp.overlapEndsAt})`
+                                : dp.protocolScope.replace("_", " + ")}
+                            </Badge>
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Last used: {dp.lastUsedAt} · Mailboxes:{" "}
+                            <strong className="text-foreground">
+                              {dp.mailboxIds.length === 0
+                                ? "None"
+                                : dp.mailboxIds
+                                    .map(
+                                      (id) =>
+                                        effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
+                                    )
+                                    .join(", ")}
+                            </strong>
+                          </p>
+                          {Object.keys(dp.collectionGrants).length > 0 ? (
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              Collections:{" "}
+                              <strong className="text-foreground">
+                                {Object.entries(dp.collectionGrants)
+                                  .map(([colKey, level]) => {
+                                    const match = availableCollections.find(
+                                      (col) => col.id === colKey || col.key === colKey,
+                                    );
+                                    return `${match ? match.name : colKey} (${level})`;
+                                  })
+                                  .join(", ")}
+                              </strong>
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isConfirming ? (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => setConfirmRevokeDeviceId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                size="touch"
+                                disabled={isRevoking}
+                                onClick={() => void handleRevokeDevicePassword(dp)}
+                              >
+                                <Trash2 className="size-4" aria-hidden="true" />
+                                <span>{isRevoking ? "Revoking…" : "Confirm Revoke"}</span>
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingDeviceId !== null}
+                                onClick={() =>
+                                  openRotateKeyModal({
+                                    id: dp.id,
+                                    name: dp.label,
+                                    kind: "device_password",
+                                  })
+                                }
+                              >
+                                <RefreshCw className="size-4" aria-hidden="true" />
+                                <span>Rotate</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="touch"
+                                disabled={revokingDeviceId !== null}
+                                onClick={() => setConfirmRevokeDeviceId(dp.id)}
+                              >
+                                <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                                <span>Revoke Password</span>
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Last used: {dp.lastUsedAt} · Mailboxes:{" "}
-                        <strong className="text-foreground">
-                          {dp.mailboxIds.length === 0
-                            ? "0 mailboxes"
-                            : dp.mailboxIds
-                                .map(
-                                  (id) =>
-                                    effectiveMailboxes.find((m) => m.id === id)?.address ?? id,
-                                )
-                                .join(", ")}
-                        </strong>
-                      </p>
-                      {Object.keys(dp.collectionGrants).length > 0 ? (
-                        <p className="mt-0.5 text-xs text-muted-foreground">
-                          Collections:{" "}
-                          <strong className="text-foreground">
-                            {Object.entries(dp.collectionGrants)
-                              .map(([colKey, level]) => {
-                                const match = availableCollections.find(
-                                  (col) => col.id === colKey || col.key === colKey,
-                                );
-                                return `${match ? match.name : colKey} (${level})`;
-                              })
-                              .join(", ")}
-                          </strong>
-                        </p>
+                      {dp.scopes.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {dp.scopes.map((scope) => (
+                            <Badge key={scope} tone="neutral">
+                              {scope}
+                            </Badge>
+                          ))}
+                        </div>
                       ) : null}
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() =>
-                          openRotateKeyModal({
-                            id: dp.id,
-                            name: dp.label,
-                            kind: "device_password",
-                          })
-                        }
-                      >
-                        <RefreshCw className="size-4" aria-hidden="true" />
-                        <span>Rotate</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void handleRevokeDevicePassword(dp)}
-                      >
-                        <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                        <span>Revoke</span>
-                      </Button>
-                    </div>
-                  </div>
-                  {dp.scopes.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {dp.scopes.map((scope) => (
-                        <Badge key={scope} tone="neutral">
-                          {scope}
-                        </Badge>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              ))}
+                  );
+                })
+              )}
             </div>
 
-            {/* Native Cloudflare Endpoints */}
-            <div className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
-              {[
-                {
-                  id: "mcp-url",
-                  title: "Remote MCP (Streamable HTTP)",
-                  url: mcpEndpointUrl,
-                },
-                {
-                  id: "jmap-url",
-                  title: "JMAP Session (RFC 8620)",
-                  url: `${originUrl}/jmap/session`,
-                },
-                {
-                  id: "caldav-url",
-                  title: "CalDAV (RFC 4791)",
-                  url: `${originUrl}/.well-known/caldav`,
-                },
-                {
-                  id: "carddav-url",
-                  title: "CardDAV (RFC 6352)",
-                  url: `${originUrl}/.well-known/carddav`,
-                },
-              ].map((ep) => (
-                <div
-                  key={ep.id}
-                  className="flex flex-col justify-between gap-2 rounded-lg border border-border bg-muted/30 p-3"
-                >
-                  <div>
-                    <p className="text-xs font-semibold text-foreground">{ep.title}</p>
-                    <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-                      {ep.url}
+            {/* Layer 2: Native Sync Server URLs + Optional IMAP/SMTP Gateway */}
+            <Disclosure
+              label={
+                hasLegacyGateways
+                  ? "Sync server URLs (JMAP, CalDAV, CardDAV & IMAP/SMTP)"
+                  : "Sync server URLs (JMAP, CalDAV & CardDAV)"
+              }
+              summary={originUrl}
+              className="mt-4"
+            >
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {[
+                    {
+                      id: "jmap-url",
+                      title: "JMAP Mail Sync",
+                      buttonLabel: "Copy JMAP URL",
+                      url: `${originUrl}/jmap/session`,
+                    },
+                    {
+                      id: "caldav-url",
+                      title: "CalDAV Calendar Sync",
+                      buttonLabel: "Copy CalDAV URL",
+                      url: `${originUrl}/.well-known/caldav`,
+                    },
+                    {
+                      id: "carddav-url",
+                      title: "CardDAV Contacts Sync",
+                      buttonLabel: "Copy CardDAV URL",
+                      url: `${originUrl}/.well-known/carddav`,
+                    },
+                  ].map((ep) => (
+                    <div
+                      key={ep.id}
+                      className="flex flex-col justify-between gap-2 rounded-lg border border-border bg-card p-3"
+                    >
+                      <div>
+                        <p className="text-xs font-semibold text-foreground">{ep.title}</p>
+                        <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                          {ep.url}
+                        </p>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        className="w-full"
+                        onClick={() => void copyText(ep.id, ep.url, ep.title)}
+                      >
+                        {copiedKey === ep.id ? (
+                          <Check className="size-4 text-state-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="size-4" aria-hidden="true" />
+                        )}
+                        <span>{ep.buttonLabel}</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* STRICTLY GATED Optional IMAP / SMTP Sidecar Gateway Instructions */}
+                {hasLegacyGateways ? (
+                  <div className="rounded-xl border border-primary/25 bg-accent/40 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-semibold text-foreground">
+                        Optional IMAP / SMTP Gateway
+                      </h4>
+                      <Badge tone="info">Enabled</Badge>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Connect desktop mail apps using your email address as username and a Device
+                      Password generated above.
                     </p>
+                    <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {hasImapGateway ? (
+                        <div className="rounded-lg border border-border bg-card p-3 text-xs">
+                          <p className="font-semibold text-foreground">Inbound IMAP</p>
+                          <dl className="mt-2 space-y-1 text-muted-foreground">
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Host:</dt>
+                              <dd className="break-all font-mono text-foreground">
+                                {imapGatewayHost}
+                              </dd>
+                            </div>
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Ports:</dt>
+                              <dd className="font-mono text-foreground">
+                                993 (TLS) / 143 (STARTTLS)
+                              </dd>
+                            </div>
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Username:</dt>
+                              <dd className="break-all font-mono text-foreground">{user.email}</dd>
+                            </div>
+                          </dl>
+                        </div>
+                      ) : null}
+                      {hasSmtpGateway ? (
+                        <div className="rounded-lg border border-border bg-card p-3 text-xs">
+                          <p className="font-semibold text-foreground">Outbound SMTP</p>
+                          <dl className="mt-2 space-y-1 text-muted-foreground">
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Host:</dt>
+                              <dd className="break-all font-mono text-foreground">
+                                {smtpGatewayHost}
+                              </dd>
+                            </div>
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Ports:</dt>
+                              <dd className="font-mono text-foreground">
+                                465 (TLS) / 587 (STARTTLS)
+                              </dd>
+                            </div>
+                            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+                              <dt className="shrink-0">Username:</dt>
+                              <dd className="break-all font-mono text-foreground">{user.email}</dd>
+                            </div>
+                          </dl>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="touch"
-                    className="w-full"
-                    onClick={() => void copyText(ep.id, ep.url, ep.title)}
-                  >
-                    {copiedKey === ep.id ? (
-                      <Check className="size-4 text-state-success" aria-hidden="true" />
-                    ) : (
-                      <Copy className="size-4" aria-hidden="true" />
-                    )}
-                    <span>Copy endpoint</span>
-                  </Button>
-                </div>
-              ))}
-            </div>
-
-            {/* MCP Client Configuration Snippet */}
-            <div className="mt-4 rounded-xl border border-border bg-muted/25 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Terminal className="size-4 text-primary" aria-hidden="true" />
-                  <h4 className="text-xs font-semibold text-foreground">
-                    MCP Client Configuration (mcpServers JSON)
-                  </h4>
-                </div>
-                <Button
-                  variant="outline"
-                  size="touch"
-                  onClick={() => void copyText("mcp-json", mcpServersSnippet, "mcpServers JSON")}
-                >
-                  {copiedKey === "mcp-json" ? (
-                    <Check className="size-4 text-state-success" aria-hidden="true" />
-                  ) : (
-                    <Copy className="size-4" aria-hidden="true" />
-                  )}
-                  <span>Copy mcpServers JSON</span>
-                </Button>
+                ) : null}
               </div>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Paste into your MCP client config and replace{" "}
-                <code className="font-mono">&lt;YOUR_AGENT_API_KEY&gt;</code> with a scoped Agent
-                API Key minted above (must include <code className="font-mono">mcp:access</code>).
-              </p>
-              <pre className="mt-2.5 overflow-x-auto rounded-lg border border-border bg-card p-3 font-mono text-xs text-foreground">
-                {mcpServersSnippet}
-              </pre>
-            </div>
-
-            {/* STRICTLY GATED Optional IMAP / SMTP Sidecar Gateway Instructions */}
-            {hasLegacyGateways ? (
-              <div className="mt-5 rounded-xl border border-primary/25 bg-accent/40 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold text-foreground">
-                    Optional IMAP / SMTP Sidecar Gateway
-                  </h4>
-                  <Badge tone="info">Operator sidecar enabled</Badge>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Connect legacy desktop mail clients using your email address as username and a
-                  Device Password generated above.
-                </p>
-                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {hasImapGateway ? (
-                    <div className="rounded-lg border border-border bg-card p-3 text-xs">
-                      <p className="font-semibold text-foreground">Inbound IMAP4rev1</p>
-                      <dl className="mt-2 space-y-1 text-muted-foreground">
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Host:</dt>
-                          <dd className="break-all font-mono text-foreground">{imapGatewayHost}</dd>
-                        </div>
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Ports:</dt>
-                          <dd className="font-mono text-foreground">993 (TLS) / 143 (STARTTLS)</dd>
-                        </div>
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Username:</dt>
-                          <dd className="break-all font-mono text-foreground">{user.email}</dd>
-                        </div>
-                      </dl>
-                    </div>
-                  ) : null}
-                  {hasSmtpGateway ? (
-                    <div className="rounded-lg border border-border bg-card p-3 text-xs">
-                      <p className="font-semibold text-foreground">Outbound SMTP Submission</p>
-                      <dl className="mt-2 space-y-1 text-muted-foreground">
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Host:</dt>
-                          <dd className="break-all font-mono text-foreground">{smtpGatewayHost}</dd>
-                        </div>
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Ports:</dt>
-                          <dd className="font-mono text-foreground">465 (TLS) / 587 (STARTTLS)</dd>
-                        </div>
-                        <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-                          <dt className="shrink-0">Username:</dt>
-                          <dd className="break-all font-mono text-foreground">{user.email}</dd>
-                        </div>
-                      </dl>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
+            </Disclosure>
           </Card>
         </div>
       ) : null}
@@ -5250,13 +5742,53 @@ export function SettingsConnectionsView({
       {/* ================================================================= */}
       {activeTab === "mail" ? (
         <div className="space-y-5">
+          {/* Top-Level Mailbox Context Bar */}
+          {effectiveMailboxes.length > 0 ? (
+            <Card className="p-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Mail className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="text-sm font-semibold text-foreground">
+                      Active Mailbox for Settings
+                    </span>
+                    {effectiveMailboxes.length === 1 && activeMailMailbox ? (
+                      <Badge tone="neutral" className="font-mono">
+                        {activeMailMailbox.address}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Applies to signature, forwarding, avatar, out-of-office, templates, folders,
+                    labels, rules, preferences, and import/export below.
+                  </p>
+                </div>
+                {effectiveMailboxes.length > 1 ? (
+                  <div className="w-full sm:w-72">
+                    <Select
+                      label="Mailbox for mail settings"
+                      value={signatureMailboxId}
+                      onChange={(e) => handleSelectMailSettingsMailbox(e.target.value)}
+                    >
+                      {effectiveMailboxes.map((mb) => (
+                        <option key={mb.id} value={mb.id}>
+                          {mb.displayName} ({mb.address})
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                ) : null}
+              </div>
+            </Card>
+          ) : null}
+
           {/* Mailbox Storage Quota & Org Directory Opt-In */}
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
             {/* Storage Quota Meter */}
             <Card className="p-5">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <HardDrive className="size-4 text-primary" aria-hidden="true" />
+                  <HardDrive className="size-4 shrink-0 text-primary" aria-hidden="true" />
                   <h3 className="text-sm font-semibold text-foreground">Mailbox Storage Quota</h3>
                 </div>
                 {activeMailboxQuota ? (
@@ -5288,7 +5820,7 @@ export function SettingsConnectionsView({
                 ) : null}
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                Live R2 encrypted object &amp; attachment storage across your authorized mailboxes.
+                Encrypted message and attachment storage across your mailboxes.
               </p>
 
               {mailboxQuotas.length > 0 ? (
@@ -5343,10 +5875,12 @@ export function SettingsConnectionsView({
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                    <h3 className="text-sm font-semibold text-foreground">
-                      Org Directory Visibility
-                    </h3>
+                    <div className="flex items-center gap-2">
+                      <Users className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h3 className="text-sm font-semibold text-foreground">
+                        Org Directory Visibility
+                      </h3>
+                    </div>
                     <Badge tone={directoryOptIn ? "success" : "neutral"}>
                       {directoryOptIn ? "Listed" : "Private"}
                     </Badge>
@@ -5410,10 +5944,12 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Share2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    Mailbox Sharing &amp; Delegates
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <Share2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Mailbox Sharing &amp; Delegates
+                    </h3>
+                  </div>
                   {selectedDelegateMailbox ? (
                     <Badge tone="neutral" className="max-w-full truncate font-mono">
                       {selectedDelegateMailbox.address}
@@ -5421,8 +5957,7 @@ export function SettingsConnectionsView({
                   ) : null}
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Grant teammates, workspace groups, or agents scoped access to mailboxes you own
-                  without needing Admin Console access.
+                  Grant teammates, workspace groups, or agents scoped access to mailboxes you own.
                 </p>
               </div>
               {selectedDelegateMailbox ? (
@@ -5474,10 +6009,10 @@ export function SettingsConnectionsView({
                   onSubmit={handleCreateDelegateGrant}
                   className="space-y-3 rounded-xl border border-border bg-muted/25 p-4"
                 >
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-start">
                     <div className="min-w-0 lg:col-span-3">
                       <Select
-                        label="Grantee type"
+                        label="Share with"
                         value={delegateGranteeType}
                         onChange={(e) => {
                           setDelegateGranteeType(e.target.value as "user" | "group" | "agent");
@@ -5526,6 +6061,7 @@ export function SettingsConnectionsView({
                         onChange={(e) =>
                           setDelegatePermission(e.target.value as MailboxDelegationPermission)
                         }
+                        hint={MAILBOX_DELEGATION_PERMISSION_HINTS[delegatePermission]}
                       >
                         {MAILBOX_DELEGATION_PERMISSION_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>
@@ -5568,6 +6104,8 @@ export function SettingsConnectionsView({
                         const permLabel =
                           MAILBOX_DELEGATION_PERMISSION_LABELS[grant.permission] ??
                           grant.permission;
+                        const isConfirming = confirmRevokeDelegateId === grant.id;
+                        const isRevoking = revokingDelegateGrantId === grant.id;
                         return (
                           <div
                             key={grant.id}
@@ -5585,19 +6123,43 @@ export function SettingsConnectionsView({
                               </span>
                               <Badge tone="primary">{permLabel}</Badge>
                             </div>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="touch"
-                              disabled={revokingDelegateGrantId === grant.id}
-                              onClick={() => void handleRevokeDelegateGrant(grant)}
-                              className="shrink-0 text-destructive"
-                            >
-                              <Trash2 className="size-3.5" aria-hidden="true" />
-                              <span>
-                                {revokingDelegateGrantId === grant.id ? "Revoking…" : "Revoke"}
-                              </span>
-                            </Button>
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              {isConfirming ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="touch"
+                                    disabled={isRevoking}
+                                    onClick={() => setConfirmRevokeDelegateId(null)}
+                                  >
+                                    Cancel
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="destructive"
+                                    size="touch"
+                                    disabled={isRevoking}
+                                    onClick={() => void handleRevokeDelegateGrant(grant)}
+                                  >
+                                    <Trash2 className="size-3.5" aria-hidden="true" />
+                                    <span>{isRevoking ? "Revoking…" : "Confirm Revoke"}</span>
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="touch"
+                                  disabled={revokingDelegateGrantId !== null}
+                                  onClick={() => setConfirmRevokeDelegateId(grant.id)}
+                                  className="shrink-0 text-destructive"
+                                >
+                                  <Trash2 className="size-3.5" aria-hidden="true" />
+                                  <span>Revoke Access</span>
+                                </Button>
+                              )}
+                            </div>
                           </div>
                         );
                       })}
@@ -5611,36 +6173,36 @@ export function SettingsConnectionsView({
           {/* Signature Editor */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-foreground">Email Signature</h3>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-foreground">Email Signature</h3>
+                  {activeMailMailbox ? (
+                    <Badge tone="neutral" className="font-mono">
+                      {activeMailMailbox.address}
+                    </Badge>
+                  ) : null}
+                </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Per-mailbox encrypted signature appended in the composer (max 10,000 characters).
+                  Appended automatically when composing mail from this mailbox (max 10,000
+                  characters).
                 </p>
               </div>
               <Switch
                 checked={signatureEnabled}
                 onCheckedChange={(checked) => {
+                  const prev = signatureEnabled;
                   setSignatureEnabled(checked);
                   void persistMailSettings(
                     { signatureEnabled: checked },
                     checked ? "Email signature enabled." : "Email signature disabled.",
-                  );
+                  ).then((ok) => {
+                    if (!ok) setSignatureEnabled(prev);
+                  });
                 }}
                 aria-label="Enable email signature"
               />
             </div>
             <div className="mt-4 space-y-3">
-              <Select
-                label="Mailbox"
-                value={signatureMailboxId}
-                onChange={(e) => setSignatureMailboxId(e.target.value)}
-              >
-                {effectiveMailboxes.map((mb) => (
-                  <option key={mb.id} value={mb.id}>
-                    {mb.displayName} ({mb.address})
-                  </option>
-                ))}
-              </Select>
               <Textarea
                 label="Signature content"
                 rows={4}
@@ -5653,11 +6215,15 @@ export function SettingsConnectionsView({
                 <Button
                   variant="primary"
                   size="touch"
-                  onClick={() =>
-                    void persistMailSettings({}, "Signature saved for selected mailbox.")
-                  }
+                  disabled={signatureSaving}
+                  onClick={() => {
+                    setSignatureSaving(true);
+                    void persistMailSettings({}, "Signature saved for selected mailbox.").finally(
+                      () => setSignatureSaving(false),
+                    );
+                  }}
                 >
-                  Save Signature
+                  {signatureSaving ? "Saving…" : "Save Signature"}
                 </Button>
               </div>
             </div>
@@ -5670,8 +6236,10 @@ export function SettingsConnectionsView({
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Forward className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                    <h3 className="text-sm font-semibold text-foreground">External Forwarding</h3>
+                    <div className="flex items-center gap-2">
+                      <Forward className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h3 className="text-sm font-semibold text-foreground">External Forwarding</h3>
+                    </div>
                     {forwarding ? (
                       <Badge
                         tone={forwarding.verifiedAt && forwarding.enabled ? "success" : "warning"}
@@ -5685,8 +6253,8 @@ export function SettingsConnectionsView({
                     )}
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Automatically forward inbound mail for the selected mailbox after verifying
-                    ownership of the destination address.
+                    Automatically forward incoming mail for this mailbox after verifying ownership
+                    of the destination address.
                   </p>
                 </div>
               </div>
@@ -5695,7 +6263,7 @@ export function SettingsConnectionsView({
                 <p className="mt-4 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
                   Loading forwarding settings…
                 </p>
-              ) : (
+              ) : forwarding ? (
                 <div className="mt-4 space-y-4">
                   <form onSubmit={handleSaveForwarding} className="space-y-3">
                     <Input
@@ -5713,34 +6281,52 @@ export function SettingsConnectionsView({
                       description="Retain forwarded messages in your Tower inbox."
                     />
                     <div className="flex flex-wrap items-center justify-end gap-2">
-                      {forwarding ? (
+                      {confirmRemoveForwarding ? (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="touch"
+                            disabled={forwardingSaving}
+                            onClick={() => setConfirmRemoveForwarding(false)}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="touch"
+                            disabled={forwardingSaving}
+                            onClick={() => void handleDeleteForwarding()}
+                          >
+                            <Trash2 className="size-4" aria-hidden="true" />
+                            <span>{forwardingSaving ? "Removing…" : "Confirm Remove"}</span>
+                          </Button>
+                        </>
+                      ) : (
                         <Button
                           type="button"
                           variant="outline"
                           size="touch"
                           disabled={forwardingSaving}
-                          onClick={() => void handleDeleteForwarding()}
+                          onClick={() => setConfirmRemoveForwarding(true)}
                         >
                           <Trash2 className="size-4 text-destructive" aria-hidden="true" />
                           <span>Remove Forwarding</span>
                         </Button>
-                      ) : null}
+                      )}
                       <Button
                         type="submit"
                         variant="primary"
                         size="touch"
                         disabled={forwardingSaving}
                       >
-                        {forwardingSaving
-                          ? "Saving…"
-                          : forwarding
-                            ? "Update Destination"
-                            : "Set Up Forwarding"}
+                        {forwardingSaving ? "Saving…" : "Update Destination"}
                       </Button>
                     </div>
                   </form>
 
-                  {forwarding && !forwarding.verifiedAt ? (
+                  {!forwarding.verifiedAt ? (
                     <form
                       onSubmit={handleVerifyForwarding}
                       className="space-y-3 rounded-xl border border-state-warning/35 bg-state-warning-bg p-3.5"
@@ -5781,50 +6367,79 @@ export function SettingsConnectionsView({
                     </form>
                   ) : null}
                 </div>
+              ) : (
+                <Disclosure label="Set up email forwarding" className="mt-4">
+                  <form onSubmit={handleSaveForwarding} className="space-y-3">
+                    <Input
+                      label="Forward to email address"
+                      type="email"
+                      required
+                      value={forwardingEmailInput}
+                      onChange={(e) => setForwardingEmailInput(e.target.value)}
+                      placeholder="destination@external-domain.com"
+                    />
+                    <Switch
+                      checked={forwardingKeepCopy}
+                      onCheckedChange={setForwardingKeepCopy}
+                      label="Keep a copy in this mailbox"
+                      description="Retain forwarded messages in your Tower inbox."
+                    />
+                    <div className="flex justify-end">
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="touch"
+                        disabled={forwardingSaving}
+                      >
+                        {forwardingSaving ? "Saving…" : "Set Up Forwarding"}
+                      </Button>
+                    </div>
+                  </form>
+                </Disclosure>
               )}
             </Card>
 
             {/* Mailbox Avatar Upload Card */}
             <Card className="p-5">
-              <div className="flex flex-wrap items-center gap-2">
-                <ImagePlus className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-foreground">Mailbox Avatar</h3>
-                <Badge tone="neutral">PNG / JPEG / WebP · ≤ 512 KB</Badge>
-              </div>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Upload an encrypted avatar image for the selected mailbox (
-                <span className="font-mono">
-                  {effectiveMailboxes.find((m) => m.id === signatureMailboxId)?.address ??
-                    signatureMailboxId}
-                </span>
-                ).
-              </p>
-
-              <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center">
-                <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-muted/40 text-sm font-semibold text-foreground">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-2">
+                      <ImagePlus className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h3 className="text-sm font-semibold text-foreground">Mailbox Avatar</h3>
+                    </div>
+                    <Badge tone="neutral">PNG / JPEG / WebP · ≤ 512 KB</Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Profile photo for{" "}
+                    <span className="font-mono">
+                      {activeMailMailbox?.address ?? signatureMailboxId}
+                    </span>
+                    .
+                  </p>
+                </div>
+                <div className="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-muted/40 text-xs font-semibold text-foreground">
                   {signatureMailboxId && !avatarLoadError ? (
                     <img
                       src={`/api/v1/mail/mailboxes/${encodeURIComponent(signatureMailboxId)}/avatar?v=${avatarVersion}`}
                       alt="Mailbox avatar preview"
-                      width={64}
-                      height={64}
+                      width={48}
+                      height={48}
                       onError={() => setAvatarLoadError(true)}
-                      className="size-16 object-cover"
+                      className="size-12 object-cover"
                     />
                   ) : (
                     <span>
-                      {(
-                        effectiveMailboxes.find((m) => m.id === signatureMailboxId)?.displayName ||
-                        user.displayName ||
-                        "M"
-                      )
+                      {(activeMailMailbox?.displayName || user.displayName || "M")
                         .slice(0, 2)
                         .toUpperCase()}
                     </span>
                   )}
                 </div>
+              </div>
 
-                <form onSubmit={handleUploadMailboxAvatar} className="min-w-0 flex-1 space-y-3">
+              <Disclosure label="Upload a new mailbox avatar" className="mt-4">
+                <form onSubmit={handleUploadMailboxAvatar} className="space-y-3">
                   <div className="space-y-1.5">
                     <label
                       htmlFor="mailbox-avatar-input"
@@ -5858,78 +6473,115 @@ export function SettingsConnectionsView({
                     </Button>
                   </div>
                 </form>
-              </div>
+              </Disclosure>
             </Card>
           </div>
 
           {/* Out-of-Office Auto-Reply */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-foreground">Out-of-Office Auto-Reply</h3>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-foreground">
+                    Out-of-Office Auto-Reply
+                  </h3>
+                  <Badge tone={oooEnabled ? "success" : "neutral"}>
+                    {oooEnabled ? `Active (${oooStartDate} – ${oooEndDate})` : "Paused"}
+                  </Badge>
+                </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Rolling 24-hour per-sender deduplication with automatic list, noreply, spam, and
-                  calendar loop suppression. Never quotes incoming bodies.
+                  Automatically replies once per sender every 24 hours, skipping mailing lists,
+                  automated senders, and spam.
                 </p>
               </div>
               <Switch
                 checked={oooEnabled}
                 onCheckedChange={(checked) => {
+                  const prev = oooEnabled;
                   setOooEnabled(checked);
+                  if (checked) setOooDisclosureOpen(true);
                   void persistMailSettings(
                     { oooEnabled: checked },
                     checked
                       ? "Out-of-office auto-reply enabled."
                       : "Out-of-office auto-reply paused.",
-                  );
+                  ).then((ok) => {
+                    if (!ok) setOooEnabled(prev);
+                  });
                 }}
                 aria-label="Enable out-of-office auto-reply"
               />
             </div>
 
-            <div className="mt-4 space-y-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Disclosure
+              label="Schedule dates & auto-reply message"
+              summary={oooEnabled ? `${oooStartDate} – ${oooEndDate}` : "Paused"}
+              open={oooDisclosureOpen}
+              onOpenChange={setOooDisclosureOpen}
+              className="mt-4"
+            >
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Start date"
+                    type="date"
+                    value={oooStartDate}
+                    onChange={(e) => {
+                      setOooStartDate(e.target.value);
+                      if (oooDateError) setOooDateError(null);
+                    }}
+                  />
+                  <Input
+                    label="End date"
+                    type="date"
+                    value={oooEndDate}
+                    onChange={(e) => {
+                      setOooEndDate(e.target.value);
+                      if (oooDateError) setOooDateError(null);
+                    }}
+                  />
+                </div>
+                {oooDateError ? (
+                  <p role="alert" className="text-xs font-medium text-destructive">
+                    {oooDateError}
+                  </p>
+                ) : null}
                 <Input
-                  label="Start date"
-                  type="date"
-                  value={oooStartDate}
-                  onChange={(e) => setOooStartDate(e.target.value)}
+                  label="Auto-reply subject"
+                  value={oooSubject}
+                  onChange={(e) => setOooSubject(e.target.value)}
                 />
-                <Input
-                  label="End date"
-                  type="date"
-                  value={oooEndDate}
-                  onChange={(e) => setOooEndDate(e.target.value)}
+                <Textarea
+                  label="Auto-reply message"
+                  rows={3}
+                  value={oooBody}
+                  onChange={(e) => setOooBody(e.target.value)}
                 />
+                <div className="flex justify-end">
+                  <Button
+                    variant="primary"
+                    size="touch"
+                    disabled={oooSaving}
+                    onClick={() => {
+                      if (oooStartDate && oooEndDate && oooEndDate < oooStartDate) {
+                        setOooDateError("End date must be on or after the start date.");
+                        return;
+                      }
+                      setOooDateError(null);
+                      setOooSaving(true);
+                      void persistMailSettings(
+                        {},
+                        oooEnabled
+                          ? `Out-of-office auto-reply scheduled (${oooStartDate} to ${oooEndDate}).`
+                          : "Out-of-office settings saved (currently paused).",
+                      ).finally(() => setOooSaving(false));
+                    }}
+                  >
+                    {oooSaving ? "Saving…" : "Save Auto-Reply"}
+                  </Button>
+                </div>
               </div>
-              <Input
-                label="Auto-reply subject"
-                value={oooSubject}
-                onChange={(e) => setOooSubject(e.target.value)}
-              />
-              <Textarea
-                label="Auto-reply message"
-                rows={3}
-                value={oooBody}
-                onChange={(e) => setOooBody(e.target.value)}
-              />
-              <div className="flex justify-end">
-                <Button
-                  variant="primary"
-                  size="touch"
-                  onClick={() =>
-                    void persistMailSettings(
-                      {},
-                      oooEnabled
-                        ? `Out-of-office auto-reply scheduled (${oooStartDate} to ${oooEndDate}).`
-                        : "Out-of-office settings saved (currently paused).",
-                    )
-                  }
-                >
-                  Save Auto-Reply
-                </Button>
-              </div>
-            </div>
+            </Disclosure>
           </Card>
 
           {/* Email Templates CRUD */}
@@ -5937,12 +6589,14 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">Email Templates</h3>
+                  <div className="flex items-center gap-2">
+                    <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">Email Templates</h3>
+                  </div>
                   <Badge tone="neutral">{templates.length}</Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Reusable snippets inserted directly from the full-page or docked composer.
+                  Reusable snippets inserted directly from the mail composer.
                 </p>
               </div>
               <Button variant="primary" size="touch" onClick={openNewTemplateModal}>
@@ -5952,44 +6606,78 @@ export function SettingsConnectionsView({
             </div>
 
             <div className="mt-4 space-y-2.5">
-              {templates.length === 0 ? (
+              {mailDataLoading && templates.length === 0 ? (
+                <div
+                  role="status"
+                  aria-busy="true"
+                  aria-label="Loading email templates"
+                  className="h-14 rounded-lg border border-border bg-muted/40 animate-pulse motion-reduce:animate-none"
+                />
+              ) : templates.length === 0 ? (
                 <EmptyState
                   icon={<FileText className="size-5" aria-hidden="true" />}
                   title="No email templates yet"
                   description="Create reusable replies for client onboarding, support triage, or follow-ups."
                 />
               ) : (
-                templates.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/35 p-3.5"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-foreground">{tpl.name}</p>
-                      <p className="text-xs font-medium text-muted-foreground">
-                        Subject: {tpl.subject || "(no subject)"}
-                      </p>
-                      <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{tpl.body}</p>
+                templates.map((tpl) => {
+                  const isConfirming = confirmDeleteTemplateId === tpl.id;
+                  return (
+                    <div
+                      key={tpl.id}
+                      className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/35 p-3.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-foreground">{tpl.name}</p>
+                        <p className="text-xs font-medium text-muted-foreground">
+                          Subject: {tpl.subject || "(no subject)"}
+                        </p>
+                        <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+                          {tpl.body}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isConfirming ? (
+                          <>
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              onClick={() => setConfirmDeleteTemplateId(null)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="touch"
+                              onClick={() => void handleDeleteTemplate(tpl)}
+                            >
+                              <Trash2 className="size-4" aria-hidden="true" />
+                              <span>Confirm Delete</span>
+                            </Button>
+                          </>
+                        ) : (
+                          <>
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              onClick={() => openEditTemplateModal(tpl)}
+                            >
+                              Edit
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="touch"
+                              onClick={() => setConfirmDeleteTemplateId(tpl.id)}
+                            >
+                              <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                              <span>Delete</span>
+                            </Button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => openEditTemplateModal(tpl)}
-                      >
-                        Edit
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="touch"
-                        onClick={() => void handleDeleteTemplate(tpl)}
-                      >
-                        <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                        <span>Delete</span>
-                      </Button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </Card>
@@ -5999,50 +6687,53 @@ export function SettingsConnectionsView({
             {/* Custom Folders */}
             <Card className="p-5">
               <div className="flex flex-wrap items-center gap-2">
-                <Folder className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-foreground">Custom Folders</h3>
+                <div className="flex items-center gap-2">
+                  <Folder className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">Custom Folders</h3>
+                </div>
                 <Badge tone="neutral">{customFolders.length}</Badge>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                Flat per-mailbox folders shown in the sidebar tree. Deleting a folder moves messages
-                back to Inbox.
+                Organize this mailbox in the sidebar. Deleting a folder moves its messages back to
+                Inbox.
               </p>
 
               <form onSubmit={handleAddFolder} className="mt-4 space-y-3">
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-end gap-2">
                   <Input
-                    aria-label="New folder name"
+                    label="Folder name"
                     value={newFolderName}
                     onChange={(e) => setNewFolderName(e.target.value)}
-                    placeholder="Folder name (e.g. Vendors)"
+                    placeholder="e.g. Vendors"
                     containerClassName="min-w-0 flex-1"
                   />
-                  <Button type="submit" variant="primary" size="touch">
+                  <Button type="submit" variant="primary" size="touch" disabled={folderSaving}>
                     <Plus className="size-4" aria-hidden="true" />
-                    <span>Add</span>
+                    <span>{folderSaving ? "Adding…" : "Add Folder"}</span>
                   </Button>
                 </div>
                 <fieldset
                   className="flex flex-wrap items-center gap-1.5 border-0 p-0"
                   aria-label="Folder color"
                 >
-                  {SWATCH_COLORS.map((hex) => (
+                  {SWATCH_COLORS.map((swatch) => (
                     <button
-                      key={hex}
+                      key={swatch.hex}
                       type="button"
-                      aria-label={`Select folder color ${hex}`}
-                      aria-pressed={newFolderColor === hex}
-                      onClick={() => setNewFolderColor(hex)}
+                      title={swatch.name}
+                      aria-label={`Select ${swatch.name} folder color`}
+                      aria-pressed={newFolderColor === swatch.hex}
+                      onClick={() => setNewFolderColor(swatch.hex)}
                       className={cn(
                         "inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-                        newFolderColor === hex
+                        newFolderColor === swatch.hex
                           ? "border-foreground bg-accent"
                           : "border-transparent",
                       )}
                     >
                       <span
                         className="block size-5 rounded-full"
-                        style={{ backgroundColor: hex }}
+                        style={{ backgroundColor: swatch.hex }}
                       />
                     </button>
                   ))}
@@ -6050,101 +6741,91 @@ export function SettingsConnectionsView({
               </form>
 
               <div className="mt-4 space-y-2">
-                {customFolders.map((folder, index) => (
-                  <div
-                    key={folder.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                      <span
-                        className="size-3 shrink-0 rounded-full"
-                        style={{ backgroundColor: folder.color }}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate text-sm font-medium text-foreground">
-                        {folder.name}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
+                {customFolders.length === 0 ? (
+                  <p className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    No custom folders yet. Create one above to organize incoming mail.
+                  </p>
+                ) : (
+                  customFolders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-3 py-2"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <span
+                          className="size-3 shrink-0 rounded-full"
+                          style={{ backgroundColor: folder.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {folder.name}
+                        </span>
+                      </div>
                       <Button
                         variant="ghost"
                         size="icon-touch"
-                        aria-label={`Move ${folder.name} up`}
-                        disabled={index === 0}
-                        onClick={() => moveFolder(index, -1)}
-                      >
-                        <ArrowUp className="size-4" aria-hidden="true" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-touch"
-                        aria-label={`Move ${folder.name} down`}
-                        disabled={index === customFolders.length - 1}
-                        onClick={() => moveFolder(index, 1)}
-                      >
-                        <ArrowDown className="size-4" aria-hidden="true" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-touch"
+                        title={`Delete folder ${folder.name}`}
                         aria-label={`Delete folder ${folder.name}`}
                         onClick={() => void handleDeleteFolder(folder)}
                       >
                         <Trash2 className="size-4 text-destructive" aria-hidden="true" />
                       </Button>
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </Card>
 
             {/* Labels */}
             <Card className="p-5">
               <div className="flex flex-wrap items-center gap-2">
-                <Tag className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-foreground">Labels</h3>
+                <div className="flex items-center gap-2">
+                  <Tag className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">Labels</h3>
+                </div>
                 <Badge tone="neutral">{labels.length} / 200</Badge>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                Many-to-many tags searchable via <code className="font-mono">label:</code> in mail
-                search.
+                Apply multiple tags to any message. Search them with{" "}
+                <code className="font-mono">label:</code> in mail search.
               </p>
 
               <form onSubmit={handleAddLabel} className="mt-4 space-y-3">
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-end gap-2">
                   <Input
-                    aria-label="New label name"
+                    label="Label name"
                     value={newLabelName}
                     onChange={(e) => setNewLabelName(e.target.value)}
-                    placeholder="Label name (e.g. Priority)"
+                    placeholder="e.g. Priority"
                     containerClassName="min-w-0 flex-1"
                   />
-                  <Button type="submit" variant="primary" size="touch">
+                  <Button type="submit" variant="primary" size="touch" disabled={labelSaving}>
                     <Plus className="size-4" aria-hidden="true" />
-                    <span>Add</span>
+                    <span>{labelSaving ? "Adding…" : "Add Label"}</span>
                   </Button>
                 </div>
                 <fieldset
                   className="flex flex-wrap items-center gap-1.5 border-0 p-0"
                   aria-label="Label color"
                 >
-                  {SWATCH_COLORS.map((hex) => (
+                  {SWATCH_COLORS.map((swatch) => (
                     <button
-                      key={hex}
+                      key={swatch.hex}
                       type="button"
-                      aria-label={`Select label color ${hex}`}
-                      aria-pressed={newLabelColor === hex}
-                      onClick={() => setNewLabelColor(hex)}
+                      title={swatch.name}
+                      aria-label={`Select ${swatch.name} label color`}
+                      aria-pressed={newLabelColor === swatch.hex}
+                      onClick={() => setNewLabelColor(swatch.hex)}
                       className={cn(
                         "inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-                        newLabelColor === hex
+                        newLabelColor === swatch.hex
                           ? "border-foreground bg-accent"
                           : "border-transparent",
                       )}
                     >
                       <span
                         className="block size-5 rounded-full"
-                        style={{ backgroundColor: hex }}
+                        style={{ backgroundColor: swatch.hex }}
                       />
                     </button>
                   ))}
@@ -6152,27 +6833,34 @@ export function SettingsConnectionsView({
               </form>
 
               <div className="mt-4 flex flex-wrap gap-2">
-                {labels.map((label) => (
-                  <div
-                    key={label.id}
-                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/35 ps-3 pe-1"
-                  >
-                    <span
-                      className="size-2.5 rounded-full"
-                      style={{ backgroundColor: label.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="text-xs font-medium text-foreground">{label.name}</span>
-                    <Button
-                      variant="ghost"
-                      size="icon-touch"
-                      aria-label={`Delete label ${label.name}`}
-                      onClick={() => void handleDeleteLabel(label)}
+                {labels.length === 0 ? (
+                  <p className="w-full rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    No labels yet. Add a label above to tag messages across folders.
+                  </p>
+                ) : (
+                  labels.map((label) => (
+                    <div
+                      key={label.id}
+                      className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/35 ps-3 pe-1"
                     >
-                      <Trash2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                    </Button>
-                  </div>
-                ))}
+                      <span
+                        className="size-2.5 rounded-full"
+                        style={{ backgroundColor: label.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="text-xs font-medium text-foreground">{label.name}</span>
+                      <Button
+                        variant="ghost"
+                        size="icon-touch"
+                        title={`Delete label ${label.name}`}
+                        aria-label={`Delete label ${label.name}`}
+                        onClick={() => void handleDeleteLabel(label)}
+                      >
+                        <Trash2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ))
+                )}
               </div>
             </Card>
           </div>
@@ -6180,249 +6868,284 @@ export function SettingsConnectionsView({
           {/* Mail Rules Builder */}
           <Card className="p-5">
             <div className="flex flex-wrap items-center gap-2">
-              <Filter className="size-4 shrink-0 text-primary" aria-hidden="true" />
-              <h3 className="text-sm font-semibold text-foreground">Mailbox Automation Rules</h3>
-              <Badge tone="neutral">{mailRules.length} rules</Badge>
+              <div className="flex items-center gap-2">
+                <Filter className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-foreground">Mailbox Automation Rules</h3>
+              </div>
+              <Badge tone="neutral">
+                {mailRules.length} {mailRules.length === 1 ? "rule" : "rules"}
+              </Badge>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Post-ingest rules evaluated in descending priority (0–1000). Regex matching uses a
-              bounded linear-time NFA engine (ReDoS-safe).
+              Automatically sort incoming mail into folders, Spam, or Trash. Higher priority numbers
+              (0–1000) run first.
             </p>
 
-            <form
-              onSubmit={handleAddRule}
-              className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-border bg-muted/30 p-4 md:grid-cols-2 lg:grid-cols-6"
-            >
-              <Input
-                label="Rule name"
-                value={newRuleName}
-                onChange={(e) => setNewRuleName(e.target.value)}
-                placeholder="Auto-file invoices"
-                containerClassName="lg:col-span-2"
-              />
-              <Select
-                label="Match field"
-                value={newRuleField}
-                onChange={(e) => setNewRuleField(e.target.value as MailRuleRecord["field"])}
+            <Disclosure label="Create automation rule" className="mt-4">
+              <form
+                onSubmit={handleAddRule}
+                className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-6"
               >
-                <option value="sender">Sender</option>
-                <option value="recipient">Recipient</option>
-                <option value="email">Any Email</option>
-                <option value="title">Subject / Title</option>
-                <option value="content">Body Content</option>
-              </Select>
-              <Select
-                label="Operator"
-                value={newRuleOperator}
-                onChange={(e) => setNewRuleOperator(e.target.value as MailRuleRecord["operator"])}
-              >
-                <option value="contains">contains</option>
-                <option value="exact">exact</option>
-                <option value="starts_with">starts_with</option>
-                <option value="ends_with">ends_with</option>
-                <option value="regex">regex (linear NFA)</option>
-                <option value="*">* (any)</option>
-              </Select>
-              <Input
-                label="Match value"
-                value={newRuleValue}
-                disabled={newRuleOperator === "*"}
-                onChange={(e) => setNewRuleValue(e.target.value)}
-                placeholder="billing@"
-                containerClassName="lg:col-span-2"
-              />
-              <Select
-                label="Action"
-                value={newRuleAction}
-                onChange={(e) => setNewRuleAction(e.target.value as MailRuleRecord["action"])}
-                containerClassName="lg:col-span-2"
-              >
-                <option value="move_folder">Move to custom folder</option>
-                <option value="spam">Move to Spam</option>
-                <option value="trash">Move to Trash</option>
-              </Select>
-              {newRuleAction === "move_folder" ? (
+                <Input
+                  label="Rule name"
+                  value={newRuleName}
+                  onChange={(e) => setNewRuleName(e.target.value)}
+                  placeholder="Auto-file invoices"
+                  containerClassName="lg:col-span-2"
+                />
                 <Select
-                  label="Target folder"
-                  value={newRuleTargetFolderId}
-                  onChange={(e) => setNewRuleTargetFolderId(e.target.value)}
+                  label="Match field"
+                  value={newRuleField}
+                  onChange={(e) => setNewRuleField(e.target.value as MailRuleRecord["field"])}
+                >
+                  <option value="sender">Sender</option>
+                  <option value="recipient">Recipient</option>
+                  <option value="email">Any email</option>
+                  <option value="title">Subject</option>
+                  <option value="content">Message body</option>
+                </Select>
+                <Select
+                  label="Operator"
+                  value={newRuleOperator}
+                  onChange={(e) => setNewRuleOperator(e.target.value as MailRuleRecord["operator"])}
+                >
+                  <option value="contains">Contains</option>
+                  <option value="exact">Matches exactly</option>
+                  <option value="starts_with">Starts with</option>
+                  <option value="ends_with">Ends with</option>
+                  <option value="regex">Regular expression (regex)</option>
+                  <option value="*">Matches any message</option>
+                </Select>
+                <Input
+                  label="Match value"
+                  value={newRuleValue}
+                  disabled={newRuleOperator === "*"}
+                  onChange={(e) => setNewRuleValue(e.target.value)}
+                  placeholder="billing@"
+                  containerClassName="lg:col-span-2"
+                />
+                <Select
+                  label="Action"
+                  value={newRuleAction}
+                  onChange={(e) => setNewRuleAction(e.target.value as MailRuleRecord["action"])}
                   containerClassName="lg:col-span-2"
                 >
-                  {customFolders.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
+                  <option value="move_folder">Move to custom folder</option>
+                  <option value="spam">Move to Spam</option>
+                  <option value="trash">Move to Trash</option>
                 </Select>
-              ) : (
-                <div className="hidden lg:col-span-2 lg:block" />
-              )}
-              <Input
-                label="Priority (0–1000)"
-                type="number"
-                min={0}
-                max={1000}
-                value={newRulePriority}
-                onChange={(e) => setNewRulePriority(e.target.value)}
-              />
-              <div className="flex items-end">
-                <Button type="submit" variant="primary" size="touch" className="w-full">
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Add Rule</span>
-                </Button>
-              </div>
-            </form>
+                {newRuleAction === "move_folder" ? (
+                  <Select
+                    label="Target folder"
+                    value={newRuleTargetFolderId}
+                    disabled={customFolders.length === 0}
+                    onChange={(e) => setNewRuleTargetFolderId(e.target.value)}
+                    containerClassName="lg:col-span-2"
+                  >
+                    {customFolders.length === 0 ? (
+                      <option value="">Create a custom folder first</option>
+                    ) : (
+                      customFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))
+                    )}
+                  </Select>
+                ) : (
+                  <div className="hidden lg:col-span-2 lg:block" />
+                )}
+                <Input
+                  label="Priority (0–1000)"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={newRulePriority}
+                  onChange={(e) => setNewRulePriority(e.target.value)}
+                />
+                <div className="flex items-end">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    disabled={ruleCreating}
+                    className="w-full"
+                  >
+                    <Plus className="size-4" aria-hidden="true" />
+                    <span>{ruleCreating ? "Adding…" : "Add Rule"}</span>
+                  </Button>
+                </div>
+              </form>
+            </Disclosure>
 
             <div className="mt-4 space-y-2">
-              {mailRules.map((rule) =>
-                editingRuleId === rule.id ? (
-                  <form
-                    key={rule.id}
-                    onSubmit={(e) => void handleSaveEditRule(e, rule)}
-                    className="grid grid-cols-1 gap-3 rounded-lg border border-primary/40 bg-accent/25 p-3.5 md:grid-cols-2 lg:grid-cols-6"
-                  >
-                    <Input
-                      label="Rule name"
-                      value={editRuleName}
-                      onChange={(e) => setEditRuleName(e.target.value)}
-                      containerClassName="lg:col-span-2"
-                    />
-                    <Select
-                      label="Match field"
-                      value={editRuleField}
-                      onChange={(e) => setEditRuleField(e.target.value as MailRuleRecord["field"])}
+              {mailRules.length === 0 ? (
+                <p className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                  No automation rules configured for this mailbox yet.
+                </p>
+              ) : (
+                mailRules.map((rule) =>
+                  editingRuleId === rule.id ? (
+                    <form
+                      key={rule.id}
+                      onSubmit={(e) => void handleSaveEditRule(e, rule)}
+                      className="grid grid-cols-1 gap-3 rounded-lg border border-primary/40 bg-accent/25 p-3.5 md:grid-cols-2 lg:grid-cols-6"
                     >
-                      <option value="sender">Sender</option>
-                      <option value="recipient">Recipient</option>
-                      <option value="email">Any Email</option>
-                      <option value="title">Subject / Title</option>
-                      <option value="content">Body Content</option>
-                    </Select>
-                    <Select
-                      label="Operator"
-                      value={editRuleOperator}
-                      onChange={(e) =>
-                        setEditRuleOperator(e.target.value as MailRuleRecord["operator"])
-                      }
-                    >
-                      <option value="contains">contains</option>
-                      <option value="exact">exact</option>
-                      <option value="starts_with">starts_with</option>
-                      <option value="ends_with">ends_with</option>
-                      <option value="regex">regex (linear NFA)</option>
-                      <option value="*">* (any)</option>
-                    </Select>
-                    <Input
-                      label="Match value"
-                      value={editRuleValue}
-                      disabled={editRuleOperator === "*"}
-                      onChange={(e) => setEditRuleValue(e.target.value)}
-                      containerClassName="lg:col-span-2"
-                    />
-                    <Select
-                      label="Action"
-                      value={editRuleAction}
-                      onChange={(e) =>
-                        setEditRuleAction(e.target.value as MailRuleRecord["action"])
-                      }
-                      containerClassName="lg:col-span-2"
-                    >
-                      <option value="move_folder">Move to custom folder</option>
-                      <option value="spam">Move to Spam</option>
-                      <option value="trash">Move to Trash</option>
-                    </Select>
-                    {editRuleAction === "move_folder" ? (
+                      <Input
+                        label="Rule name"
+                        value={editRuleName}
+                        onChange={(e) => setEditRuleName(e.target.value)}
+                        containerClassName="lg:col-span-2"
+                      />
                       <Select
-                        label="Target folder"
-                        value={editRuleTargetFolderId}
-                        onChange={(e) => setEditRuleTargetFolderId(e.target.value)}
+                        label="Match field"
+                        value={editRuleField}
+                        onChange={(e) =>
+                          setEditRuleField(e.target.value as MailRuleRecord["field"])
+                        }
+                      >
+                        <option value="sender">Sender</option>
+                        <option value="recipient">Recipient</option>
+                        <option value="email">Any email</option>
+                        <option value="title">Subject</option>
+                        <option value="content">Message body</option>
+                      </Select>
+                      <Select
+                        label="Operator"
+                        value={editRuleOperator}
+                        onChange={(e) =>
+                          setEditRuleOperator(e.target.value as MailRuleRecord["operator"])
+                        }
+                      >
+                        <option value="contains">Contains</option>
+                        <option value="exact">Matches exactly</option>
+                        <option value="starts_with">Starts with</option>
+                        <option value="ends_with">Ends with</option>
+                        <option value="regex">Regular expression (regex)</option>
+                        <option value="*">Matches any message</option>
+                      </Select>
+                      <Input
+                        label="Match value"
+                        value={editRuleValue}
+                        disabled={editRuleOperator === "*"}
+                        onChange={(e) => setEditRuleValue(e.target.value)}
+                        containerClassName="lg:col-span-2"
+                      />
+                      <Select
+                        label="Action"
+                        value={editRuleAction}
+                        onChange={(e) =>
+                          setEditRuleAction(e.target.value as MailRuleRecord["action"])
+                        }
                         containerClassName="lg:col-span-2"
                       >
-                        {customFolders.map((f) => (
-                          <option key={f.id} value={f.id}>
-                            {f.name}
-                          </option>
-                        ))}
+                        <option value="move_folder">Move to custom folder</option>
+                        <option value="spam">Move to Spam</option>
+                        <option value="trash">Move to Trash</option>
                       </Select>
-                    ) : (
-                      <div className="hidden lg:col-span-2 lg:block" />
-                    )}
-                    <Input
-                      label="Priority (0–1000)"
-                      type="number"
-                      min={0}
-                      max={1000}
-                      value={editRulePriority}
-                      onChange={(e) => setEditRulePriority(e.target.value)}
-                    />
-                    <div className="flex items-end gap-2">
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        size="touch"
-                        disabled={savingRuleId === rule.id}
-                        className="flex-1"
-                      >
-                        {savingRuleId === rule.id ? "Saving…" : "Save"}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="touch"
-                        disabled={savingRuleId === rule.id}
-                        onClick={cancelEditRule}
-                      >
-                        Cancel
-                      </Button>
-                    </div>
-                  </form>
-                ) : (
-                  <div
-                    key={rule.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-foreground">{rule.name}</span>
-                        <Badge tone="neutral">Priority {rule.priority}</Badge>
-                        <Badge tone="info">{rule.hitCount} hits</Badge>
-                        {!rule.enabled ? <Badge tone="warning">Paused</Badge> : null}
-                      </div>
-                      <p className="mt-0.5 font-mono text-xs text-muted-foreground">
-                        IF {rule.field} {rule.operator} &quot;{rule.value}&quot; →{" "}
-                        {rule.action === "move_folder"
-                          ? `folder:${customFolders.find((f) => f.id === rule.targetFolderId)?.name ?? rule.targetFolderId}`
-                          : rule.action}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        checked={rule.enabled}
-                        disabled={savingRuleId === rule.id}
-                        onCheckedChange={(checked) => void handleToggleRuleEnabled(rule, checked)}
-                        aria-label={`Toggle rule ${rule.name}`}
+                      {editRuleAction === "move_folder" ? (
+                        <Select
+                          label="Target folder"
+                          value={editRuleTargetFolderId}
+                          disabled={customFolders.length === 0}
+                          onChange={(e) => setEditRuleTargetFolderId(e.target.value)}
+                          containerClassName="lg:col-span-2"
+                        >
+                          {customFolders.length === 0 ? (
+                            <option value="">Create a custom folder first</option>
+                          ) : (
+                            customFolders.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name}
+                              </option>
+                            ))
+                          )}
+                        </Select>
+                      ) : (
+                        <div className="hidden lg:col-span-2 lg:block" />
+                      )}
+                      <Input
+                        label="Priority (0–1000)"
+                        type="number"
+                        min={0}
+                        max={1000}
+                        value={editRulePriority}
+                        onChange={(e) => setEditRulePriority(e.target.value)}
                       />
-                      <Button
-                        variant="ghost"
-                        size="icon-touch"
-                        aria-label={`Edit rule ${rule.name}`}
-                        disabled={savingRuleId === rule.id}
-                        onClick={() => startEditRule(rule)}
-                      >
-                        <Pencil className="size-4 text-muted-foreground" aria-hidden="true" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-touch"
-                        aria-label={`Delete rule ${rule.name}`}
-                        disabled={savingRuleId === rule.id}
-                        onClick={() => void handleDeleteRule(rule)}
-                      >
-                        <Trash2 className="size-4 text-destructive" aria-hidden="true" />
-                      </Button>
+                      <div className="flex items-end gap-2">
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="touch"
+                          disabled={savingRuleId === rule.id}
+                          className="flex-1"
+                        >
+                          {savingRuleId === rule.id ? "Saving…" : "Save"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="touch"
+                          disabled={savingRuleId === rule.id}
+                          onClick={cancelEditRule}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div
+                      key={rule.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">{rule.name}</span>
+                          <Badge tone="neutral">Priority {rule.priority}</Badge>
+                          <Badge tone="info">{rule.hitCount} hits</Badge>
+                          {!rule.enabled ? <Badge tone="warning">Paused</Badge> : null}
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          When {RULE_FIELD_LABELS[rule.field]} {RULE_OPERATOR_LABELS[rule.operator]}
+                          {rule.operator !== "*" ? ` "${rule.value}"` : ""} →{" "}
+                          {rule.action === "move_folder"
+                            ? `Move to ${customFolders.find((f) => f.id === rule.targetFolderId)?.name ?? rule.targetFolderId ?? "Folder"}`
+                            : rule.action === "spam"
+                              ? "Move to Spam"
+                              : "Move to Trash"}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Switch
+                          checked={rule.enabled}
+                          disabled={savingRuleId === rule.id}
+                          onCheckedChange={(checked) => void handleToggleRuleEnabled(rule, checked)}
+                          aria-label={`Toggle rule ${rule.name}`}
+                        />
+                        <Button
+                          variant="ghost"
+                          size="icon-touch"
+                          title={`Edit rule ${rule.name}`}
+                          aria-label={`Edit rule ${rule.name}`}
+                          disabled={savingRuleId === rule.id}
+                          onClick={() => startEditRule(rule)}
+                        >
+                          <Pencil className="size-4 text-muted-foreground" aria-hidden="true" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-touch"
+                          title={`Delete rule ${rule.name}`}
+                          aria-label={`Delete rule ${rule.name}`}
+                          disabled={savingRuleId === rule.id}
+                          onClick={() => void handleDeleteRule(rule)}
+                        >
+                          <Trash2 className="size-4 text-destructive" aria-hidden="true" />
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                ),
+                  ),
+                )
               )}
             </div>
           </Card>
@@ -6437,70 +7160,90 @@ export function SettingsConnectionsView({
                 <Switch
                   checked={spamFilterEnabled}
                   onCheckedChange={(checked) => {
+                    const prev = spamFilterEnabled;
                     setSpamFilterEnabled(checked);
                     void persistMailSettings(
                       { spamFilterEnabled: checked },
                       "Spam filtering preference saved.",
-                    );
+                    ).then((ok) => {
+                      if (!ok) setSpamFilterEnabled(prev);
+                    });
                   }}
-                  label="Multi-signal spam scoring & per-mailbox Naive Bayes"
-                  description="Evaluates trusted edge SPF/DKIM/DMARC, phishing heuristics, and your Spam/Not-Spam training."
+                  label="Automatic spam filtering"
+                  description="Checks sender authentication, phishing signals, and learns from messages you mark as Spam or Not Spam."
                 />
               </div>
               <div className="py-3">
                 <Switch
                   checked={autoMoveHighSpam}
+                  disabled={!spamFilterEnabled}
                   onCheckedChange={(checked) => {
+                    const prev = autoMoveHighSpam;
                     setAutoMoveHighSpam(checked);
                     void persistMailSettings(
                       { autoMoveHighSpam: checked },
                       "High-score spam routing preference saved.",
-                    );
+                    ).then((ok) => {
+                      if (!ok) setAutoMoveHighSpam(prev);
+                    });
                   }}
-                  label="Auto-move high-score spam (≥ 70) to Spam folder"
-                  description="Uncheck to keep flagged messages in Inbox with a warning banner."
+                  label="Auto-move high-score spam to Spam folder"
+                  description={
+                    spamFilterEnabled
+                      ? "Turn off to keep flagged messages in your Inbox with a warning banner."
+                      : "Turn on automatic spam filtering above to auto-move suspected spam."
+                  }
                 />
               </div>
               <div className="py-3">
                 <Switch
                   checked={conversationViewEnabled}
                   onCheckedChange={(checked) => {
+                    const prev = conversationViewEnabled;
                     setConversationViewEnabled(checked);
                     void persistMailSettings(
                       { conversationViewEnabled: checked },
                       "Conversation grouping preference saved.",
-                    );
+                    ).then((ok) => {
+                      if (!ok) setConversationViewEnabled(prev);
+                    });
                   }}
-                  label="Conversation thread grouping"
-                  description="Groups replies within the same mailbox via In-Reply-To and References headers."
+                  label="Group replies into conversations"
+                  description="Shows related email replies together as a single thread."
                 />
               </div>
               <div className="py-3">
                 <Switch
                   checked={keyboardShortcutsEnabled}
                   onCheckedChange={(checked) => {
+                    const prev = keyboardShortcutsEnabled;
                     setKeyboardShortcutsEnabled(checked);
                     void persistMailSettings(
                       { keyboardShortcutsEnabled: checked },
                       "Keyboard shortcuts preference saved.",
-                    );
+                    ).then((ok) => {
+                      if (!ok) setKeyboardShortcutsEnabled(prev);
+                    });
                   }}
                   label="Workspace keyboard shortcuts"
-                  description="Enable Cmd/Ctrl+K command palette, C to compose, J/K navigation, and / search."
+                  description="Use Cmd/Ctrl+K for commands, C to compose, J/K to navigate, and / to search."
                 />
               </div>
               <div className="py-3 last:pb-0">
                 <Switch
                   checked={blockRemoteImages}
                   onCheckedChange={(checked) => {
+                    const prev = blockRemoteImages;
                     setBlockRemoteImages(checked);
                     void persistMailSettings(
                       { blockRemoteImages: checked },
                       "Remote image privacy preference saved.",
-                    );
+                    ).then((ok) => {
+                      if (!ok) setBlockRemoteImages(prev);
+                    });
                   }}
                   label="Block remote images by default"
-                  description="Prevents pixel tracking; opt-in per message loads images through the SSRF-safe proxy."
+                  description="Hides tracking pixels until you choose to load images in a message."
                 />
               </div>
             </div>
@@ -6511,193 +7254,190 @@ export function SettingsConnectionsView({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Upload className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    Data Import &amp; Export
-                  </h3>
-                  <Badge tone="neutral">RFC mboxrd / .eml</Badge>
+                  <div className="flex items-center gap-2">
+                    <Upload className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">
+                      Data Import &amp; Export
+                    </h3>
+                  </div>
+                  <Badge tone="neutral">.mbox / .eml</Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
                   Import archived <code className="font-mono">.mbox</code> or{" "}
-                  <code className="font-mono">.eml</code> messages with automatic SHA-256
-                  deduplication, or export your selected mailbox as a portable{" "}
-                  <code className="font-mono">.mbox</code> archive.
+                  <code className="font-mono">.eml</code> messages (duplicates are skipped
+                  automatically) or download a portable <code className="font-mono">.mbox</code>{" "}
+                  backup.
                 </p>
               </div>
             </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {/* Import Form */}
-              <form
-                onSubmit={handleImportMail}
-                className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-4"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Upload className="size-4 text-primary" aria-hidden="true" />
-                    <h4 className="text-xs font-semibold text-foreground">
-                      Import .mbox or .eml Archive
-                    </h4>
-                  </div>
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="mail-import-file"
-                      className="block text-xs font-medium text-foreground"
+            <Disclosure
+              label="Import or export mailbox data"
+              summary={
+                importSummary ? `Last import: ${importSummary.imported} messages` : undefined
+              }
+              className="mt-4"
+            >
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {/* Import Form */}
+                <form
+                  onSubmit={handleImportMail}
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Upload className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h4 className="text-xs font-semibold text-foreground">
+                        Import .mbox or .eml Archive
+                      </h4>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mail-import-file"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        Select archive file (.mbox or .eml)
+                      </label>
+                      <input
+                        id="mail-import-file"
+                        type="file"
+                        accept=".mbox,.eml,application/mbox,message/rfc822,text/plain"
+                        onChange={handleImportFileChange}
+                        className="block min-h-11 w-full cursor-pointer rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground file:me-3 file:rounded-md file:border-0 file:bg-accent file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground"
+                      />
+                      {importFile ? (
+                        <p className="text-xs text-muted-foreground">
+                          Selected:{" "}
+                          <strong className="font-mono text-foreground">{importFile.name}</strong> (
+                          {formatBytes(importFile.size)})
+                        </p>
+                      ) : null}
+                    </div>
+                    <Select
+                      label="Destination folder"
+                      value={importFolderId}
+                      onChange={(e) => setImportFolderId(e.target.value)}
                     >
-                      Select archive file (.mbox or .eml)
-                    </label>
-                    <input
-                      id="mail-import-file"
-                      type="file"
-                      accept=".mbox,.eml,application/mbox,message/rfc822,text/plain"
-                      onChange={handleImportFileChange}
-                      className="block min-h-11 w-full cursor-pointer rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground file:me-3 file:rounded-md file:border-0 file:bg-accent file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground"
-                    />
-                    {importFile ? (
-                      <p className="text-xs text-muted-foreground">
-                        Selected:{" "}
-                        <strong className="font-mono text-foreground">{importFile.name}</strong> (
-                        {formatBytes(importFile.size)})
-                      </p>
+                      <option value="">Inbox (default)</option>
+                      {customFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </Select>
+                    {importSummary ? (
+                      <div
+                        role="status"
+                        className="rounded-lg border border-state-success/30 bg-state-success-bg p-3 text-xs text-foreground"
+                      >
+                        <p className="font-medium text-state-success">
+                          Imported {importSummary.imported} of {importSummary.totalRecords}{" "}
+                          record(s)
+                        </p>
+                        <p className="mt-0.5 text-muted-foreground">
+                          {importSummary.duplicates} duplicate(s) skipped ·{" "}
+                          {importSummary.quarantinedErrors.length} quarantined error(s)
+                        </p>
+                      </div>
                     ) : null}
                   </div>
-                  <Select
-                    label="Destination folder"
-                    value={importFolderId}
-                    onChange={(e) => setImportFolderId(e.target.value)}
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="touch"
+                    disabled={!importFile || importingMail}
+                    className="w-full"
                   >
-                    <option value="">Inbox (default)</option>
-                    {customFolders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </Select>
-                  {importSummary ? (
-                    <div
-                      role="status"
-                      className="rounded-lg border border-state-success/30 bg-state-success-bg p-3 text-xs text-foreground"
-                    >
-                      <p className="font-medium text-state-success">
-                        Imported {importSummary.imported} of {importSummary.totalRecords} record(s)
-                      </p>
-                      <p className="mt-0.5 text-muted-foreground">
-                        {importSummary.duplicates} duplicate(s) skipped ·{" "}
-                        {importSummary.quarantinedErrors.length} quarantined error(s)
-                      </p>
-                    </div>
-                  ) : null}
-                </div>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="touch"
-                  disabled={!importFile || importingMail}
-                  className="w-full"
-                >
-                  <Upload className="size-4" aria-hidden="true" />
-                  <span>{importingMail ? "Importing archive…" : "Import Messages"}</span>
-                </Button>
-              </form>
+                    <Upload className="size-4" aria-hidden="true" />
+                    <span>{importingMail ? "Importing archive…" : "Import Messages"}</span>
+                  </Button>
+                </form>
 
-              {/* Export Controls */}
-              <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-4">
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Download className="size-4 text-primary" aria-hidden="true" />
-                    <h4 className="text-xs font-semibold text-foreground">
-                      Export Mailbox (.mbox)
-                    </h4>
+                {/* Export Controls */}
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4">
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Download className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                      <h4 className="text-xs font-semibold text-foreground">
+                        Export Mailbox (.mbox)
+                      </h4>
+                    </div>
+                    <Select
+                      label="Folder to export"
+                      value={exportFolder}
+                      onChange={(e) => setExportFolder(e.target.value)}
+                    >
+                      <option value="all">All folders</option>
+                      <option value="inbox">Inbox</option>
+                      <option value="sent">Sent</option>
+                      <option value="drafts">Drafts</option>
+                      <option value="archived">Archive</option>
+                      <option value="spam">Spam</option>
+                      <option value="trash">Trash</option>
+                      {customFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          Folder: {f.name}
+                        </option>
+                      ))}
+                    </Select>
+                    <Switch
+                      checked={exportRedactBcc}
+                      onCheckedChange={setExportRedactBcc}
+                      label="Redact private Bcc headers"
+                      description="Remove private Bcc recipients before downloading."
+                    />
                   </div>
-                  <Select
-                    label="Folder to export"
-                    value={exportFolder}
-                    onChange={(e) => setExportFolder(e.target.value)}
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    disabled={exportingMail}
+                    className="w-full"
+                    onClick={() => void handleExportMail()}
                   >
-                    <option value="all">All folders</option>
-                    <option value="inbox">Inbox</option>
-                    <option value="sent">Sent</option>
-                    <option value="drafts">Drafts</option>
-                    <option value="archived">Archive</option>
-                    <option value="spam">Spam</option>
-                    <option value="trash">Trash</option>
-                    {customFolders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        Folder: {f.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Switch
-                    checked={exportRedactBcc}
-                    onCheckedChange={setExportRedactBcc}
-                    label="Redact private Bcc headers"
-                    description="Strip Bcc recipients from exported mboxrd headers before download."
-                  />
+                    <Download className="size-4" aria-hidden="true" />
+                    <span>{exportingMail ? "Generating .mbox…" : "Download .mbox Export"}</span>
+                  </Button>
                 </div>
-                <Button
-                  variant="outline"
-                  size="touch"
-                  disabled={exportingMail}
-                  className="w-full"
-                  onClick={() => void handleExportMail()}
-                >
-                  <Download className="size-4" aria-hidden="true" />
-                  <span>{exportingMail ? "Generating .mbox…" : "Download .mbox Export"}</span>
-                </Button>
               </div>
-            </div>
+            </Disclosure>
           </Card>
 
-          {/* PWA Push Notifications */}
+          {/* Push Notifications */}
           <Card className="p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <BellRing className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h3 className="text-sm font-semibold text-foreground">PWA Push Notifications</h3>
+                  <div className="flex items-center gap-2">
+                    <BellRing className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                    <h3 className="text-sm font-semibold text-foreground">Push Notifications</h3>
+                  </div>
                   <Badge tone={livePushConfig.configured ? "success" : "warning"}>
-                    {livePushConfig.configured ? "VAPID ready" : "VAPID unconfigured"}
+                    {livePushConfig.configured ? "Ready" : "Not configured"}
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Cloudflare Workers-native Web Crypto VAPID delivery with active-tab suppression
-                  and automatic stale-endpoint pruning (max{" "}
-                  {MAIL_LIMITS.maxPushSubscriptionsPerUser} devices per user).
+                  Receive browser and mobile alerts for new mail, messages, and calls (up to{" "}
+                  {MAIL_LIMITS.maxPushSubscriptionsPerUser} devices). Alerts stay quiet while Tower
+                  is open in your active tab.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <Switch
-                  checked={browserPushEnabled}
-                  disabled={pushBusy}
-                  onCheckedChange={(checked) => {
-                    if (checked) {
-                      void handleEnableDevicePush();
-                    } else {
-                      void handleUnsubscribePush();
-                    }
-                  }}
-                  aria-label="Enable Web Push Notifications on this device"
-                />
-                <Button
-                  variant={browserPushEnabled ? "outline" : "primary"}
-                  size="touch"
-                  disabled={pushBusy}
-                  onClick={() =>
-                    browserPushEnabled
-                      ? void handleUnsubscribePush()
-                      : void handleEnableDevicePush()
-                  }
-                >
-                  <BellRing className="size-4" aria-hidden="true" />
-                  <span>
-                    {pushBusy
-                      ? "Updating…"
-                      : browserPushEnabled
-                        ? "Disable Push on This Device"
-                        : "Enable Push on This Device"}
-                  </span>
-                </Button>
-              </div>
+              <Button
+                variant={browserPushEnabled ? "outline" : "primary"}
+                size="touch"
+                disabled={pushBusy || (!livePushConfig.configured && !browserPushEnabled)}
+                onClick={() =>
+                  browserPushEnabled ? void handleUnsubscribePush() : void handleEnableDevicePush()
+                }
+              >
+                <BellRing className="size-4" aria-hidden="true" />
+                <span>
+                  {pushBusy
+                    ? "Updating…"
+                    : browserPushEnabled
+                      ? "Disable Push on This Device"
+                      : "Enable Push on This Device"}
+                </span>
+              </Button>
             </div>
 
             {!livePushConfig.configured ? (
@@ -6709,13 +7449,20 @@ export function SettingsConnectionsView({
                   className="mt-0.5 size-4 shrink-0 text-state-warning"
                   aria-hidden="true"
                 />
-                <span>
-                  VAPID push keys are not configured on this deployment yet. Set{" "}
-                  <code className="font-mono">VAPID_PUBLIC_KEY</code>,{" "}
-                  <code className="font-mono">VAPID_PRIVATE_KEY</code>, and{" "}
-                  <code className="font-mono">VAPID_SUBJECT</code> in your Worker environment to
-                  deliver live browser push alerts.
-                </span>
+                {isAdminRole ? (
+                  <span>
+                    Push notifications are not configured on this deployment yet. Set{" "}
+                    <code className="font-mono">VAPID_PUBLIC_KEY</code>,{" "}
+                    <code className="font-mono">VAPID_PRIVATE_KEY</code>, and{" "}
+                    <code className="font-mono">VAPID_SUBJECT</code> in your Worker environment to
+                    enable live browser alerts.
+                  </span>
+                ) : (
+                  <span>
+                    Push notifications aren&apos;t enabled for this workspace yet. Ask your
+                    workspace administrator to configure push delivery.
+                  </span>
+                )}
               </div>
             ) : null}
 
@@ -6726,8 +7473,10 @@ export function SettingsConnectionsView({
                   title="No push-subscribed devices"
                   description={
                     livePushConfig.configured
-                      ? "Toggle Push Notifications on to subscribe this browser for mail, chat, and call alerts."
-                      : "Configure VAPID keys on your Worker deployment to register browser push subscriptions."
+                      ? "Enable push notifications on this device for mail, chat, and call alerts."
+                      : isAdminRole
+                        ? "Configure push keys in your Worker environment to register browser push subscriptions."
+                        : "Once push notifications are enabled by your administrator, you can subscribe this device here."
                   }
                 />
               ) : (
@@ -6748,7 +7497,7 @@ export function SettingsConnectionsView({
                       disabled={pushBusy}
                       onClick={() => void handleUnsubscribePush(dev)}
                     >
-                      Unsubscribe
+                      Remove Device
                     </Button>
                   </div>
                 ))
@@ -6774,8 +7523,8 @@ export function SettingsConnectionsView({
           setPasskeyModalOpen(false);
           setPasskeyEnrollError(null);
         }}
-        title="Enroll Passkey (WebAuthn)"
-        description="Register a platform authenticator or FIDO2 roaming security key for passwordless login and step-up MFA."
+        title="Enroll Passkey"
+        description="Register Touch ID, Windows Hello, or a hardware security key for passwordless sign-in."
         size="sm"
       >
         <form onSubmit={handleEnrollPasskey} className="space-y-4">
@@ -6831,10 +7580,10 @@ export function SettingsConnectionsView({
         open={totpModalOpen}
         onClose={() => setTotpModalOpen(false)}
         title="Set Up Authenticator App (TOTP)"
-        description="Scan the QR code or enter the setup key in your authenticator app, then enter the 6-digit code to activate TOTP and generate 8 recovery codes."
+        description="Scan the QR code or enter the setup key, then enter the 6-digit code to activate and generate 8 recovery codes."
         size="sm"
       >
-        <form onSubmit={handleVerifyTotpEnroll} className="space-y-4">
+        <form onSubmit={handleVerifyTotpEnroll} className="space-y-3">
           <TotpSetupCard
             secretDisplay={totpSetupSecret}
             otpauthUri={totpOtpauthUri}
@@ -6868,8 +7617,8 @@ export function SettingsConnectionsView({
         onClose={() => {
           if (!totpDisabling) setTotpDisableModalOpen(false);
         }}
-        title="Disable Authenticator App (TOTP)"
-        description="Verify your current password and a valid authenticator or recovery code to disable TOTP on this account."
+        title="Disable Authenticator App"
+        description="Verify your current password and a valid authenticator or recovery code to turn off your authenticator app."
         size="sm"
       >
         <form onSubmit={handleDisableTotp} className="space-y-4">
@@ -6931,7 +7680,7 @@ export function SettingsConnectionsView({
               Cancel
             </Button>
             <Button type="submit" variant="destructive" size="touch" disabled={totpDisabling}>
-              {totpDisabling ? "Disabling…" : "Disable TOTP"}
+              {totpDisabling ? "Disabling…" : "Disable Authenticator"}
             </Button>
           </div>
         </form>
@@ -6992,22 +7741,40 @@ export function SettingsConnectionsView({
         </form>
       </Modal>
 
-      {/* Mint Agent API Key Modal */}
+      {/* Create Agent API Key Modal */}
       <Modal
         open={apiKeyModalOpen}
-        onClose={() => setApiKeyModalOpen(false)}
-        title="Mint Agent API Key"
-        description="Select explicit finite scopes (no wildcards) and explicitly choose allowed mailboxes."
+        onClose={() => {
+          if (!apiKeyCreating) {
+            setApiKeyModalOpen(false);
+            setApiKeyFormError(null);
+          }
+        }}
+        title="Create Agent API Key"
+        description="Choose which mailboxes, calendars, and actions this key can access."
         size="lg"
       >
-        <form onSubmit={handleCreateApiKey} className="space-y-5">
+        <form onSubmit={handleCreateApiKey} className="space-y-4">
+          {apiKeyFormError ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span>{apiKeyFormError}</span>
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Input
               label="Key name"
               required
               value={newKeyName}
-              onChange={(e) => setNewKeyName(e.target.value)}
-              placeholder="personal-harness MCP runner"
+              onChange={(e) => {
+                setNewKeyName(e.target.value);
+                if (apiKeyFormError) setApiKeyFormError(null);
+              }}
+              placeholder="e.g. Claude Desktop MCP"
             />
             <Select
               label="Lifetime (max 2 years)"
@@ -7024,15 +7791,16 @@ export function SettingsConnectionsView({
           {/* Default-deny 0-mailbox allowlist */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-foreground">
-                Mailbox Allowlist (Default-Deny)
-              </span>
+              <span className="text-xs font-semibold text-foreground">Mailbox Access</span>
               <Badge tone={newKeyMailboxes.length === 0 ? "warning" : "success"}>
                 {newKeyMailboxes.length === 0
-                  ? "Default-deny: 0 mailboxes selected"
-                  : `${newKeyMailboxes.length} mailbox(es) granted`}
+                  ? "0 mailboxes selected"
+                  : `${newKeyMailboxes.length} ${newKeyMailboxes.length === 1 ? "mailbox" : "mailboxes"} granted`}
               </Badge>
             </div>
+            <p className="text-xs text-muted-foreground">
+              Starts with no mailboxes selected. Check only the mailboxes this key should access.
+            </p>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {effectiveMailboxes.map((mb) => {
                 const selected = newKeyMailboxes.includes(mb.id);
@@ -7064,22 +7832,17 @@ export function SettingsConnectionsView({
             </div>
           </div>
 
-          {/* Per-Collection Grants (Calendars & Address Books) */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-foreground">
-                Calendar &amp; Address Book Collection Grants (Default-Deny)
-              </span>
-              <Badge
-                tone={Object.keys(newKeyCollectionGrants).length === 0 ? "neutral" : "success"}
-              >
-                {Object.keys(newKeyCollectionGrants).length === 0
-                  ? "0 collections granted"
-                  : `${Object.keys(newKeyCollectionGrants).length} collection(s) granted`}
-              </Badge>
-            </div>
+          {/* Layer 2: Per-Collection Grants (Calendars & Address Books) */}
+          <Disclosure
+            label="Calendar & address book access"
+            summary={
+              Object.keys(newKeyCollectionGrants).length === 0
+                ? "None (default)"
+                : `${Object.keys(newKeyCollectionGrants).length} granted`
+            }
+          >
             {availableCollections.length === 0 ? (
-              <p className="rounded-lg border border-border bg-muted/25 px-3 py-2.5 text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 No personal calendars or address books found for collection-level grants yet.
               </p>
             ) : (
@@ -7093,7 +7856,7 @@ export function SettingsConnectionsView({
                         "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors duration-150",
                         currentLevel
                           ? "border-primary bg-accent/50 text-foreground"
-                          : "border-border bg-muted/25 text-muted-foreground",
+                          : "border-border bg-background text-muted-foreground",
                       )}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -7126,20 +7889,23 @@ export function SettingsConnectionsView({
                 })}
               </div>
             )}
-          </div>
+          </Disclosure>
 
-          {/* Explicit finite scopes from @tower/contracts */}
-          <div className="space-y-3">
+          {/* Explicit Permissions */}
+          <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-foreground">
-                Explicit Finite Scopes ({newKeyScopes.length} / {TOWER_SCOPES.length} selected)
+                Permissions ({newKeyScopes.length} / {ALL_API_KEY_SCOPES.length} selected)
               </span>
-              <span className="text-xs text-muted-foreground">Zero wildcard scopes permitted</span>
+              <span className="text-xs text-muted-foreground">No wildcard access allowed</span>
             </div>
-            <div className="space-y-3">
-              {SCOPE_GROUPS.map((group) => (
-                <div key={group.title} className="rounded-lg border border-border bg-muted/25 p-3">
-                  <p className="mb-2 text-xs font-semibold text-foreground">{group.title}</p>
+            <div className="space-y-2.5">
+              {CORE_API_KEY_SCOPE_GROUPS.map((group) => (
+                <div
+                  key={group.title}
+                  className="rounded-lg border border-border bg-muted/25 p-2.5"
+                >
+                  <p className="mb-1.5 text-xs font-semibold text-foreground">{group.title}</p>
                   <div className="flex flex-wrap gap-2">
                     {group.scopes.map((scope) => {
                       const checked = newKeyScopes.includes(scope);
@@ -7147,19 +7913,23 @@ export function SettingsConnectionsView({
                         <label
                           key={scope}
                           className={cn(
-                            "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-3 text-xs font-mono transition-colors duration-150",
+                            "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs transition-colors duration-150",
                             checked
-                              ? "border-primary bg-accent text-primary font-medium"
+                              ? "border-primary bg-accent font-medium text-primary"
                               : "border-border bg-background text-muted-foreground hover:text-foreground",
                           )}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
-                            onChange={() => toggleNewKeyScope(scope)}
+                            onChange={() => {
+                              toggleNewKeyScope(scope);
+                              if (apiKeyFormError) setApiKeyFormError(null);
+                            }}
                             className="size-4 accent-primary"
                           />
-                          <span>{scope}</span>
+                          <span>{SCOPE_LABELS[scope] ?? scope}</span>
+                          <code className="font-mono text-[11px] opacity-75">{scope}</code>
                         </label>
                       );
                     })}
@@ -7167,14 +7937,70 @@ export function SettingsConnectionsView({
                 </div>
               ))}
             </div>
+
+            {/* Layer 2: Calendar, Contacts, Sync & Admin scopes */}
+            <Disclosure
+              label="Calendar, contacts, sync & admin permissions"
+              summary={(() => {
+                const count = ADVANCED_API_KEY_SCOPE_GROUPS.flatMap((g) => g.scopes).filter((s) =>
+                  newKeyScopes.includes(s),
+                ).length;
+                return count > 0 ? `${count} selected` : "0 selected";
+              })()}
+            >
+              <div className="space-y-2.5">
+                {ADVANCED_API_KEY_SCOPE_GROUPS.map((group) => (
+                  <div key={group.title} className="space-y-1.5">
+                    <p className="text-xs font-semibold text-foreground">{group.title}</p>
+                    <div className="flex flex-wrap gap-2">
+                      {group.scopes.map((scope) => {
+                        const checked = newKeyScopes.includes(scope);
+                        return (
+                          <label
+                            key={scope}
+                            className={cn(
+                              "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs transition-colors duration-150",
+                              checked
+                                ? "border-primary bg-accent font-medium text-primary"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                toggleNewKeyScope(scope);
+                                if (apiKeyFormError) setApiKeyFormError(null);
+                              }}
+                              className="size-4 accent-primary"
+                            />
+                            <span>{SCOPE_LABELS[scope] ?? scope}</span>
+                            <code className="font-mono text-[11px] opacity-75">{scope}</code>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Disclosure>
           </div>
 
-          <div className="flex flex-wrap justify-end gap-2 pt-2">
-            <Button variant="outline" size="touch" onClick={() => setApiKeyModalOpen(false)}>
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              disabled={apiKeyCreating}
+              onClick={() => {
+                setApiKeyModalOpen(false);
+                setApiKeyFormError(null);
+              }}
+            >
               Cancel
             </Button>
-            <Button type="submit" variant="primary" size="touch">
-              Mint Key
+            <Button type="submit" variant="primary" size="touch" disabled={apiKeyCreating}>
+              {apiKeyCreating ? "Creating…" : "Create API Key"}
             </Button>
           </div>
         </form>
@@ -7326,6 +8152,19 @@ export function SettingsConnectionsView({
               </div>
             ) : null}
 
+            {narrowScopesDraft.length === 0 ? (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>
+                  Removing all permissions will disconnect{" "}
+                  <strong>{narrowingConsent.appName}</strong> and revoke all access immediately.
+                </span>
+              </div>
+            ) : null}
+
             <div className="flex flex-wrap justify-end gap-2 pt-2">
               <Button
                 variant="outline"
@@ -7336,12 +8175,18 @@ export function SettingsConnectionsView({
                 Cancel
               </Button>
               <Button
-                variant="primary"
+                variant={narrowScopesDraft.length === 0 ? "destructive" : "primary"}
                 size="touch"
                 disabled={savingConsent}
                 onClick={() => void handleSaveNarrowConsent()}
               >
-                {savingConsent ? "Applying…" : "Apply Narrowed Consent"}
+                {savingConsent
+                  ? narrowScopesDraft.length === 0
+                    ? "Revoking…"
+                    : "Applying…"
+                  : narrowScopesDraft.length === 0
+                    ? "Revoke All Access"
+                    : "Apply Narrowed Consent"}
               </Button>
             </div>
           </div>
@@ -7351,17 +8196,31 @@ export function SettingsConnectionsView({
       {/* Template Create/Edit Modal */}
       <Modal
         open={templateModalOpen}
-        onClose={() => setTemplateModalOpen(false)}
+        onClose={() => {
+          if (!templateSaving) setTemplateModalOpen(false);
+        }}
         title={editingTemplateId ? "Edit Email Template" : "New Email Template"}
         description="Templates are stored encrypted per mailbox and available in the composer."
         size="md"
       >
         <form onSubmit={handleSaveTemplate} className="space-y-3.5">
+          {templateFormError ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span>{templateFormError}</span>
+            </div>
+          ) : null}
           <Input
             label="Template name"
             required
             value={templateName}
-            onChange={(e) => setTemplateName(e.target.value)}
+            onChange={(e) => {
+              setTemplateName(e.target.value);
+              if (templateFormError) setTemplateFormError(null);
+            }}
             placeholder="Quarterly Follow-up"
           />
           <Input
@@ -7375,15 +8234,24 @@ export function SettingsConnectionsView({
             required
             rows={6}
             value={templateBody}
-            onChange={(e) => setTemplateBody(e.target.value)}
+            onChange={(e) => {
+              setTemplateBody(e.target.value);
+              if (templateFormError) setTemplateFormError(null);
+            }}
             placeholder="Hi there, ..."
           />
           <div className="flex flex-wrap justify-end gap-2 pt-2">
-            <Button variant="outline" size="touch" onClick={() => setTemplateModalOpen(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              disabled={templateSaving}
+              onClick={() => setTemplateModalOpen(false)}
+            >
               Cancel
             </Button>
-            <Button type="submit" variant="primary" size="touch">
-              {editingTemplateId ? "Save Changes" : "Create Template"}
+            <Button type="submit" variant="primary" size="touch" disabled={templateSaving}>
+              {templateSaving ? "Saving…" : editingTemplateId ? "Save Changes" : "Create Template"}
             </Button>
           </div>
         </form>

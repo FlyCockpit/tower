@@ -63,6 +63,8 @@ import {
   VideoOff,
   Volume2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -253,6 +255,144 @@ const RRULE_PRESETS = [
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const TIMELINE_HOURS = Array.from({ length: 16 }, (_, i) => i + 7); // 7:00 - 22:00
+const WEEK_HOURS = Array.from({ length: 24 }, (_, i) => i); // 0:00 - 23:00
+const WEEK_ZOOM_LEVELS = [
+  { pxPerHour: 36, label: "70%" },
+  { pxPerHour: 52, label: "100%" },
+  { pxPerHour: 72, label: "140%" },
+  { pxPerHour: 96, label: "185%" },
+] as const;
+
+interface PositionedWeekEvent {
+  evt: RichCalendarEvent;
+  startMinutes: number;
+  endMinutes: number;
+  col: number;
+  totalCols: number;
+}
+
+function getLocalTimezoneShortName(date: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(date);
+    return parts.find((p) => p.type === "timeZoneName")?.value ?? "Local";
+  } catch {
+    return "Local";
+  }
+}
+
+function formatGridHourLabel(hour: number): string {
+  const sample = new Date(2026, 0, 1, hour, 0, 0, 0);
+  return sample.toLocaleTimeString(undefined, { hour: "numeric" });
+}
+
+function formatCompactClockTime(date: Date): string {
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function getTimedEventSegmentForDay(
+  evt: RichCalendarEvent,
+  day: Date,
+): { startMinutes: number; endMinutes: number } | null {
+  if (evt.allDay) return null;
+  const startDate = new Date(evt.startsAt);
+  const startMs = startDate.getTime();
+  if (Number.isNaN(startMs)) return null;
+
+  const endDateRaw = new Date(evt.endsAt);
+  const endMsRaw = endDateRaw.getTime();
+  const endMs = Number.isNaN(endMsRaw) || endMsRaw <= startMs ? startMs + 30 * 60 * 1000 : endMsRaw;
+  const endDate = new Date(endMs);
+
+  const dayStartMs = new Date(
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate(),
+    0,
+    0,
+    0,
+    0,
+  ).getTime();
+  const dayEndMs = new Date(
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate() + 1,
+    0,
+    0,
+    0,
+    0,
+  ).getTime();
+
+  if (endMs <= dayStartMs || startMs >= dayEndMs) return null;
+
+  const startMinutes =
+    startMs <= dayStartMs ? 0 : startDate.getHours() * 60 + startDate.getMinutes();
+  const endMinutesRaw = endMs >= dayEndMs ? 1440 : endDate.getHours() * 60 + endDate.getMinutes();
+  const endMinutes = Math.min(1440, Math.max(startMinutes + 15, endMinutesRaw));
+
+  return { startMinutes, endMinutes };
+}
+
+function layoutDayTimedEvents(events: RichCalendarEvent[], day: Date): PositionedWeekEvent[] {
+  const segments: Array<{
+    evt: RichCalendarEvent;
+    startMinutes: number;
+    endMinutes: number;
+  }> = [];
+
+  for (const evt of events) {
+    const seg = getTimedEventSegmentForDay(evt, day);
+    if (seg) {
+      segments.push({ evt, startMinutes: seg.startMinutes, endMinutes: seg.endMinutes });
+    }
+  }
+
+  segments.sort((a, b) => a.startMinutes - b.startMinutes || b.endMinutes - a.endMinutes);
+
+  const positioned: PositionedWeekEvent[] = [];
+  let cluster: typeof segments = [];
+  let clusterMaxEnd = -1;
+
+  const flushCluster = () => {
+    if (cluster.length === 0) return;
+    const colEndTimes: number[] = [];
+    const assigned: Array<{
+      evt: RichCalendarEvent;
+      startMinutes: number;
+      endMinutes: number;
+      col: number;
+    }> = [];
+
+    for (const item of cluster) {
+      let colIndex = colEndTimes.findIndex((endTime) => endTime <= item.startMinutes);
+      if (colIndex === -1) {
+        colIndex = colEndTimes.length;
+        colEndTimes.push(item.endMinutes);
+      } else {
+        colEndTimes[colIndex] = item.endMinutes;
+      }
+      assigned.push({ ...item, col: colIndex });
+    }
+
+    const totalCols = Math.max(1, colEndTimes.length);
+    for (const item of assigned) {
+      positioned.push({ ...item, totalCols });
+    }
+
+    cluster = [];
+    clusterMaxEnd = -1;
+  };
+
+  for (const seg of segments) {
+    if (cluster.length > 0 && seg.startMinutes >= clusterMaxEnd) {
+      flushCluster();
+    }
+    cluster.push(seg);
+    clusterMaxEnd = Math.max(clusterMaxEnd, seg.endMinutes);
+  }
+  flushCluster();
+
+  return positioned;
+}
 
 function getBrowserTimezone(): string {
   try {
@@ -361,8 +501,10 @@ function startOfWeek(date: Date): Date {
 
 function getMonthGridDays(anchor: Date): Date[] {
   const firstOfMonth = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+  const lastOfMonth = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0);
   const gridStart = startOfWeek(firstOfMonth);
-  return Array.from({ length: 42 }, (_, idx) => {
+  const weekRows = Math.max(5, Math.ceil((firstOfMonth.getDay() + lastOfMonth.getDate()) / 7));
+  return Array.from({ length: weekRows * 7 }, (_, idx) => {
     const d = new Date(gridStart);
     d.setDate(gridStart.getDate() + idx);
     return d;
@@ -526,6 +668,12 @@ export function CalendarMeetingsView({
   // ---- Calendar View, Navigation & Multi-Calendar State ----
   const [calendarView, setCalendarView] = useState<CalendarViewMode>("month");
   const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
+  const [weekZoomIndex, setWeekZoomIndex] = useState<number>(1);
+  const [currentTime, setCurrentTime] = useState<Date>(() => new Date());
+  const weekScrollRef = useRef<HTMLDivElement | null>(null);
+  const didAutoScrollWeekRef = useRef<boolean>(false);
+  const weekZoomIndexRef = useRef<number>(weekZoomIndex);
+  weekZoomIndexRef.current = weekZoomIndex;
   const [calendars, setCalendars] = useState<CalendarItem[]>([]);
   const [selectedCalendarId, setSelectedCalendarId] = useState<string>("all");
   const [fetchedEvents, setFetchedEvents] = useState<RichCalendarEvent[]>([]);
@@ -1980,14 +2128,18 @@ export function CalendarMeetingsView({
   }
 
   // ---- Calendar CRUD Handlers ----
-  function openCreateEventModal(prefillDate?: Date) {
+  function openCreateEventModal(prefillDate?: Date, prefillHour?: number) {
     const defaults = prefillDate
       ? (() => {
+          const clampedHour =
+            typeof prefillHour === "number" && Number.isFinite(prefillHour)
+              ? Math.min(23, Math.max(0, Math.floor(prefillHour)))
+              : 9;
           const s = new Date(
             prefillDate.getFullYear(),
             prefillDate.getMonth(),
             prefillDate.getDate(),
-            9,
+            clampedHour,
             0,
             0,
           );
@@ -2109,6 +2261,7 @@ export function CalendarMeetingsView({
 
     try {
       if (editingEvent) {
+        const attachingNewVideoMeeting = !editingEvent.meetingId && attachVideoMeeting;
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (editingEvent.etag) {
           headers["If-Match"] = editingEvent.etag;
@@ -2124,11 +2277,12 @@ export function CalendarMeetingsView({
             allDay: eventAllDay,
             timezone: eventTimezone.trim() || "UTC",
             rrule: eventRrule || null,
-            location: eventLocation.trim(),
+            location: eventLocation.trim() || (attachingNewVideoMeeting ? "Video Call" : ""),
             description: eventDescription.trim(),
             privacy: eventPrivacy,
             hideGuestList: eventHideGuestList,
             attendees: parsedAttendees,
+            ...(attachingNewVideoMeeting ? { attachVideoMeeting: true } : {}),
           }),
         });
         const data = (await res.json().catch(() => null)) as {
@@ -2162,8 +2316,15 @@ export function CalendarMeetingsView({
         };
         setEditedEventsById((prev) => ({ ...prev, [updated.id]: updated }));
         setScheduleOpen(false);
-        setScheduleBanner(`Updated "${updated.title}".`);
+        setScheduleBanner(
+          attachingNewVideoMeeting && updated.meetingId
+            ? `Updated "${updated.title}" with an attached video call.`
+            : `Updated "${updated.title}".`,
+        );
         void loadCalendarEvents(selectedCalendarId);
+        if (attachingNewVideoMeeting && updated.meetingId) {
+          void loadMeetingRooms();
+        }
         return;
       }
 
@@ -2755,8 +2916,9 @@ export function CalendarMeetingsView({
     });
   }
 
-  const today = new Date();
+  const today = currentTime;
   const monthDays = useMemo(() => getMonthGridDays(anchorDate), [anchorDate]);
+  const monthWeekCount = Math.max(5, Math.ceil(monthDays.length / 7));
   const weekDays = useMemo(() => {
     const start = startOfWeek(anchorDate);
     return Array.from({ length: 7 }, (_, i) => {
@@ -2765,6 +2927,106 @@ export function CalendarMeetingsView({
       return d;
     });
   }, [anchorDate]);
+
+  const weekZoom = WEEK_ZOOM_LEVELS[weekZoomIndex] ?? WEEK_ZOOM_LEVELS[1];
+  const weekHourHeight = weekZoom.pxPerHour;
+
+  const applyWeekZoom = useCallback((nextIndex: number) => {
+    const clamped = Math.max(0, Math.min(WEEK_ZOOM_LEVELS.length - 1, nextIndex));
+    const prevIndex = weekZoomIndexRef.current;
+    if (clamped === prevIndex) return;
+
+    const el = weekScrollRef.current;
+    const prevPx = (WEEK_ZOOM_LEVELS[prevIndex] ?? WEEK_ZOOM_LEVELS[1]).pxPerHour;
+    const nextPx = (WEEK_ZOOM_LEVELS[clamped] ?? WEEK_ZOOM_LEVELS[1]).pxPerHour;
+    const centerHour = el ? (el.scrollTop + el.clientHeight / 2) / prevPx : null;
+
+    weekZoomIndexRef.current = clamped;
+    setWeekZoomIndex(clamped);
+
+    if (el && centerHour !== null && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const targetTop = Math.max(0, centerHour * nextPx - el.clientHeight / 2);
+        el.scrollTop = targetTop;
+      });
+    }
+  }, []);
+
+  // Update live current-time line every 60s while viewing Week grid
+  useEffect(() => {
+    if (mode !== "calendar" || calendarView !== "week") return;
+    setCurrentTime(new Date());
+    const timer = window.setInterval(() => {
+      setCurrentTime(new Date());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [mode, calendarView]);
+
+  // Smart initial scroll when entering Week view
+  useEffect(() => {
+    if (mode !== "calendar" || calendarView !== "week") {
+      didAutoScrollWeekRef.current = false;
+      return;
+    }
+    if (didAutoScrollWeekRef.current) return;
+    const el = weekScrollRef.current;
+    if (!el) return;
+    didAutoScrollWeekRef.current = true;
+    const now = new Date();
+    const targetTop = Math.max(0, (Math.min(now.getHours(), 8) - 1) * weekHourHeight);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({ top: targetTop, behavior: reducedMotion ? "auto" : "smooth" });
+  }, [mode, calendarView, weekHourHeight]);
+
+  // Support Ctrl/Cmd + Wheel zoom on Week time grid
+  useEffect(() => {
+    if (mode !== "calendar" || calendarView !== "week") return;
+    const el = weekScrollRef.current;
+    if (!el) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      if (event.deltaY < 0) {
+        applyWeekZoom(weekZoomIndexRef.current + 1);
+      } else if (event.deltaY > 0) {
+        applyWeekZoom(weekZoomIndexRef.current - 1);
+      }
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, [mode, calendarView, applyWeekZoom]);
+
+  const weekDayColumns = useMemo(
+    () =>
+      weekDays.map((day) => ({
+        day,
+        isToday: isSameLocalDay(day, currentTime),
+        allDayEvents: mergedEvents.filter(
+          (evt) => Boolean(evt.allDay) && eventOccursOnLocalDay(evt, day),
+        ),
+        timedEvents: layoutDayTimedEvents(mergedEvents, day),
+      })),
+    [weekDays, currentTime, mergedEvents],
+  );
+
+  const weekHasAllDayEvents = useMemo(
+    () => weekDayColumns.some((col) => col.allDayEvents.length > 0),
+    [weekDayColumns],
+  );
+  const weekContainsToday = useMemo(
+    () => weekDayColumns.some((col) => col.isToday),
+    [weekDayColumns],
+  );
+  const localTimezoneShort = useMemo(() => getLocalTimezoneShortName(currentTime), [currentTime]);
+  const currentTimeTopPx =
+    (currentTime.getHours() + currentTime.getMinutes() / 60) * weekHourHeight;
+  const fillViewportCalendar =
+    mode === "calendar" &&
+    (calendarView === "month" || calendarView === "week") &&
+    !activeCall &&
+    !greenroomRoom;
 
   const waitingParticipants = liveParticipants.filter((p) => p.admissionState === "waiting");
   const admittedParticipants = liveParticipants.filter((p) => p.admissionState === "admitted");
@@ -3296,10 +3558,17 @@ export function CalendarMeetingsView({
   }
 
   return (
-    <div className="min-w-0 space-y-5">
+    <div
+      className={cn(
+        "min-w-0",
+        fillViewportCalendar
+          ? "flex flex-col gap-4 lg:h-[var(--app-page-height)] lg:min-h-[600px]"
+          : "space-y-5",
+      )}
+    >
       {/* Header */}
       <SectionHeader
-        className="flex-col md:flex-row md:items-center"
+        className="shrink-0 flex-col md:flex-row md:items-center"
         icon={
           mode === "meetings" ? (
             <img
@@ -4269,9 +4538,13 @@ export function CalendarMeetingsView({
 
       {/* CALENDAR MODE */}
       {mode === "calendar" ? (
-        <div className="space-y-4">
+        <div
+          className={cn(
+            fillViewportCalendar ? "flex flex-col gap-4 lg:min-h-0 lg:flex-1" : "space-y-4",
+          )}
+        >
           {/* Multi-Calendar Selector + View Switcher + Date Navigation */}
-          <Card className="space-y-3 p-3.5">
+          <Card className="shrink-0 space-y-3 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               {/* Calendar Pills */}
               <div className="flex flex-wrap items-center gap-1.5">
@@ -4400,45 +4673,86 @@ export function CalendarMeetingsView({
                           year: "numeric",
                         })}
                 </h3>
-                {calendarLoading ? (
-                  <span role="status" className="inline-flex items-center gap-1.5">
-                    <span className="sr-only">Syncing calendar events…</span>
-                    <span
-                      aria-hidden="true"
-                      className="h-3.5 w-16 animate-pulse rounded bg-muted motion-reduce:animate-none"
-                    />
-                  </span>
-                ) : (
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {mergedEvents.length} event{mergedEvents.length === 1 ? "" : "s"}
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {calendarView === "week" && (
+                    <fieldset
+                      aria-label="Week time grid zoom"
+                      className="m-0 inline-flex items-center rounded-lg border border-border bg-background p-0"
+                    >
+                      <button
+                        type="button"
+                        aria-label="Zoom out time grid"
+                        title="Zoom out"
+                        disabled={weekZoomIndex === 0}
+                        onClick={() => applyWeekZoom(weekZoomIndex - 1)}
+                        className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-s-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40 lg:min-h-9 lg:min-w-9"
+                      >
+                        <ZoomOut className="size-3.5" aria-hidden="true" />
+                      </button>
+                      <span
+                        className="min-w-[3.25rem] border-x border-border px-2 text-center text-xs font-medium tabular-nums text-foreground"
+                        aria-live="polite"
+                      >
+                        {weekZoom.label}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Zoom in time grid"
+                        title="Zoom in"
+                        disabled={weekZoomIndex === WEEK_ZOOM_LEVELS.length - 1}
+                        onClick={() => applyWeekZoom(weekZoomIndex + 1)}
+                        className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-e-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40 lg:min-h-9 lg:min-w-9"
+                      >
+                        <ZoomIn className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </fieldset>
+                  )}
+                  {calendarLoading ? (
+                    <span role="status" className="inline-flex items-center gap-1.5">
+                      <span className="sr-only">Syncing calendar events…</span>
+                      <span
+                        aria-hidden="true"
+                        className="h-3.5 w-16 animate-pulse rounded bg-muted motion-reduce:animate-none"
+                      />
+                    </span>
+                  ) : (
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      {mergedEvents.length} event{mergedEvents.length === 1 ? "" : "s"}
+                    </span>
+                  )}
+                </div>
               </div>
             )}
           </Card>
 
           {/* MONTH VIEW */}
           {calendarView === "month" && (
-            <Card className="overflow-x-auto p-2 sm:p-3">
-              <div className="lg:min-w-[640px]">
-                <div className="grid grid-cols-7 gap-1 pb-2 text-center text-xs font-semibold text-muted-foreground">
+            <Card className="flex flex-col overflow-x-auto p-2 sm:p-3 lg:min-h-0 lg:flex-1">
+              <div className="flex flex-1 flex-col lg:min-h-0 lg:min-w-[640px]">
+                <div className="grid shrink-0 grid-cols-7 gap-1 pb-2 text-center text-xs font-semibold text-muted-foreground">
                   {DAY_NAMES.map((day) => (
                     <div key={day} className="py-1">
                       {day}
                     </div>
                   ))}
                 </div>
-                <div className="grid grid-cols-7 gap-1">
+                <div
+                  className={cn(
+                    "grid flex-1 grid-cols-7 gap-1 lg:min-h-0 lg:auto-rows-fr",
+                    monthWeekCount === 5 ? "lg:grid-rows-5" : "lg:grid-rows-6",
+                  )}
+                >
                   {monthDays.map((day) => {
                     const inCurrentMonth = day.getMonth() === anchorDate.getMonth();
                     const isToday = isSameLocalDay(day, today);
                     const dayEvents = mergedEvents.filter((evt) => eventOccursOnLocalDay(evt, day));
+                    const maxMonthEvents = 4;
                     const dayAriaLabel = `View ${day.toDateString()}${dayEvents.length > 0 ? ` (${dayEvents.length} ${dayEvents.length === 1 ? "event" : "events"})` : ""}`;
                     return (
                       <div
                         key={day.toISOString()}
                         className={cn(
-                          "group flex min-h-[3.25rem] flex-col rounded-lg border p-1 sm:min-h-[5.5rem] sm:p-1.5",
+                          "group flex min-h-[3.25rem] flex-col rounded-lg border p-1 sm:min-h-[5.5rem] sm:p-1.5 lg:min-h-0 lg:overflow-hidden",
                           isToday
                             ? "border-primary/40 bg-accent/45"
                             : inCurrentMonth
@@ -4446,7 +4760,7 @@ export function CalendarMeetingsView({
                               : "border-border/40 bg-muted/20 text-muted-foreground/70",
                         )}
                       >
-                        <div className="flex items-center justify-center sm:justify-between">
+                        <div className="flex shrink-0 items-center justify-center sm:justify-between">
                           <button
                             type="button"
                             aria-label={dayAriaLabel}
@@ -4489,8 +4803,8 @@ export function CalendarMeetingsView({
                             })}
                           </div>
                         )}
-                        <div className="mt-1 hidden space-y-1 sm:block">
-                          {dayEvents.slice(0, 3).map((evt) => {
+                        <div className="mt-1 hidden min-h-0 flex-1 space-y-1 overflow-y-auto sm:block">
+                          {dayEvents.slice(0, maxMonthEvents).map((evt) => {
                             const cal = evt.calendarId
                               ? calendarNameById.get(evt.calendarId)
                               : undefined;
@@ -4499,7 +4813,7 @@ export function CalendarMeetingsView({
                                 key={evt.id}
                                 type="button"
                                 onClick={() => openEditEventModal(evt)}
-                                className="flex w-full cursor-pointer items-center gap-1 truncate rounded bg-accent px-1.5 py-0.5 text-start text-[11px] font-medium text-foreground hover:bg-primary/15"
+                                className="flex w-full cursor-pointer items-center gap-1 truncate rounded bg-accent px-1.5 py-0.5 text-start text-[11px] font-medium text-foreground transition-colors duration-150 hover:bg-primary/15"
                               >
                                 <span
                                   className="size-1.5 shrink-0 rounded-full"
@@ -4510,7 +4824,7 @@ export function CalendarMeetingsView({
                               </button>
                             );
                           })}
-                          {dayEvents.length > 3 && (
+                          {dayEvents.length > maxMonthEvents && (
                             <button
                               type="button"
                               onClick={() => {
@@ -4519,7 +4833,7 @@ export function CalendarMeetingsView({
                               }}
                               className="block w-full cursor-pointer rounded px-1 py-0.5 text-start text-[10px] font-medium tabular-nums text-primary transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                             >
-                              +{dayEvents.length - 3} more
+                              +{dayEvents.length - maxMonthEvents} more
                             </button>
                           )}
                         </div>
@@ -4533,71 +4847,244 @@ export function CalendarMeetingsView({
 
           {/* WEEK VIEW */}
           {calendarView === "week" && (
-            <Card className="overflow-x-auto p-3">
-              <div className="grid min-w-[700px] grid-cols-7 gap-2">
-                {weekDays.map((day) => {
-                  const isToday = isSameLocalDay(day, today);
-                  const dayEvents = mergedEvents.filter((evt) => eventOccursOnLocalDay(evt, day));
-                  return (
-                    <div
-                      key={day.toISOString()}
-                      className={cn(
-                        "flex min-h-72 flex-col rounded-lg border p-2",
-                        isToday
-                          ? "border-primary/50 bg-accent/25"
-                          : "border-border bg-background/60",
-                      )}
-                    >
-                      <div className="mb-2 flex items-center justify-between border-b border-border pb-1.5">
-                        <div>
-                          <p className="text-[11px] font-medium uppercase text-muted-foreground">
-                            {DAY_NAMES[day.getDay()]}
-                          </p>
-                          <p className="text-sm font-semibold tabular-nums text-foreground">
-                            {day.getDate()}
-                          </p>
-                        </div>
-                        <Button
-                          variant="ghost"
-                          size="icon-touch"
-                          aria-label={`Add event on ${day.toDateString()}`}
-                          title={`Add event on ${day.toDateString()}`}
-                          onClick={() => openCreateEventModal(day)}
+            <Card className="flex h-[70svh] max-h-[760px] min-h-[460px] flex-col overflow-hidden p-0 lg:h-auto lg:max-h-none lg:min-h-0 lg:flex-1">
+              <div ref={weekScrollRef} className="relative flex-1 overflow-auto overscroll-contain">
+                <div className="min-w-[680px]">
+                  {/* Sticky Header: Day Headers + Optional All-Day Strip */}
+                  <div className="sticky top-0 z-20 border-b border-border bg-card">
+                    <div className="grid grid-cols-[60px_repeat(7,minmax(0,1fr))]">
+                      {/* Timezone Gutter Corner */}
+                      <div className="flex items-end justify-center border-e border-border/70 px-1 pb-2">
+                        <span
+                          title={getBrowserTimezone()}
+                          className="truncate rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground"
                         >
-                          <Plus className="size-3.5" aria-hidden="true" />
-                        </Button>
+                          {localTimezoneShort}
+                        </span>
                       </div>
-                      <div className="flex-1 space-y-1.5">
-                        {dayEvents.length === 0 ? (
-                          <p className="py-4 text-center text-[11px] text-muted-foreground">
-                            No events
-                          </p>
-                        ) : (
-                          dayEvents.map((evt) => (
-                            <button
-                              key={evt.id}
-                              type="button"
-                              onClick={() => openEditEventModal(evt)}
-                              className="w-full cursor-pointer rounded-lg border border-primary/25 bg-accent/60 p-2 text-start transition-colors duration-150 hover:bg-accent"
+
+                      {/* 7 Day Column Headers */}
+                      {weekDayColumns.map(({ day, isToday }) => (
+                        <div
+                          key={day.toISOString()}
+                          className={cn(
+                            "flex items-center justify-between gap-1 border-e border-border/60 px-2 py-2 last:border-e-0",
+                            isToday && "bg-accent/35",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAnchorDate(day);
+                              setCalendarView("day");
+                            }}
+                            aria-label={`View ${day.toDateString()}`}
+                            className="flex min-h-11 min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-1 text-start transition-colors duration-150 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring lg:min-h-8"
+                          >
+                            <span className="text-[11px] font-semibold uppercase text-muted-foreground">
+                              {DAY_NAMES[day.getDay()]}
+                            </span>
+                            <span
+                              className={cn(
+                                "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold tabular-nums",
+                                isToday ? "bg-primary text-primary-foreground" : "text-foreground",
+                              )}
                             >
-                              <p className="truncate text-xs font-semibold text-foreground">
-                                {evt.title}
-                              </p>
-                              <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                                {evt.allDay
-                                  ? "All day"
-                                  : new Date(evt.startsAt).toLocaleTimeString([], {
-                                      hour: "numeric",
-                                      minute: "2-digit",
-                                    })}
-                              </p>
-                            </button>
-                          ))
+                              {day.getDate()}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Add event on ${day.toDateString()}`}
+                            title={`Add event on ${day.toDateString()}`}
+                            onClick={() => openCreateEventModal(day)}
+                            className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring lg:min-h-8 lg:min-w-8"
+                          >
+                            <Plus className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Sticky All-Day Strip */}
+                    {weekHasAllDayEvents && (
+                      <div className="grid grid-cols-[60px_repeat(7,minmax(0,1fr))] border-t border-border bg-muted/25">
+                        <div className="flex items-start justify-end border-e border-border/70 px-2 py-1.5">
+                          <span className="text-[10px] font-medium text-muted-foreground">
+                            All day
+                          </span>
+                        </div>
+                        {weekDayColumns.map(({ day, isToday, allDayEvents }) => (
+                          <div
+                            key={`allday-${day.toISOString()}`}
+                            className={cn(
+                              "min-h-8 space-y-1 border-e border-border/60 p-1 last:border-e-0",
+                              isToday && "bg-accent/20",
+                            )}
+                          >
+                            {allDayEvents.map((evt) => {
+                              const cal = evt.calendarId
+                                ? calendarNameById.get(evt.calendarId)
+                                : undefined;
+                              return (
+                                <button
+                                  key={evt.id}
+                                  type="button"
+                                  onClick={() => openEditEventModal(evt)}
+                                  className="flex w-full cursor-pointer items-center gap-1 truncate rounded border border-primary/20 bg-accent px-1.5 py-0.5 text-start text-[11px] font-medium text-foreground transition-colors duration-150 hover:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                                >
+                                  <span
+                                    className="size-1.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: cal?.color ?? "#4f46e5" }}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="truncate">{evt.title}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Scrollable 24-Hour Time Grid */}
+                  <div
+                    className="relative grid grid-cols-[60px_repeat(7,minmax(0,1fr))]"
+                    style={{ height: `${24 * weekHourHeight}px` }}
+                  >
+                    {/* Left Time Gutter */}
+                    <div className="relative border-e border-border/70 bg-muted/15">
+                      {WEEK_HOURS.map((hour) => (
+                        <div
+                          key={hour}
+                          style={{ top: `${hour * weekHourHeight}px` }}
+                          className={cn(
+                            "pointer-events-none absolute inset-x-0 flex justify-end pe-2",
+                            hour === 0 ? "pt-0.5" : "-translate-y-1/2",
+                          )}
+                        >
+                          <span className="text-[10px] font-medium tabular-nums text-muted-foreground">
+                            {formatGridHourLabel(hour)}
+                          </span>
+                        </div>
+                      ))}
+
+                      {weekContainsToday && (
+                        <div
+                          aria-hidden="true"
+                          style={{ top: `${currentTimeTopPx}px` }}
+                          className="pointer-events-none absolute inset-x-0.5 z-10 flex -translate-y-1/2 justify-end"
+                        >
+                          <span className="rounded bg-destructive px-1 py-0.5 text-[9px] leading-none font-semibold tabular-nums text-white shadow-xs">
+                            {formatCompactClockTime(currentTime)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 7 Day Columns */}
+                    {weekDayColumns.map(({ day, isToday, timedEvents }) => (
+                      <div
+                        key={`col-${day.toISOString()}`}
+                        className={cn(
+                          "relative border-e border-border/60 last:border-e-0",
+                          isToday && "bg-accent/15",
+                        )}
+                      >
+                        {/* 24 Clickable Hour Slots */}
+                        {WEEK_HOURS.map((hour) => (
+                          <button
+                            key={hour}
+                            type="button"
+                            aria-label={`Schedule event on ${day.toDateString()} at ${formatGridHourLabel(hour)}`}
+                            onClick={() => openCreateEventModal(day, hour)}
+                            style={{ height: `${weekHourHeight}px` }}
+                            className={cn(
+                              "relative block w-full cursor-pointer text-start transition-colors duration-100 hover:bg-accent/30 focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+                              hour > 0 && "border-t border-border/60",
+                            )}
+                          >
+                            {weekHourHeight >= 52 && (
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-border/35"
+                              />
+                            )}
+                          </button>
+                        ))}
+
+                        {/* Positioned Timed Events */}
+                        <div className="pointer-events-none absolute inset-0">
+                          {timedEvents.map(({ evt, startMinutes, endMinutes, col, totalCols }) => {
+                            const cal = evt.calendarId
+                              ? calendarNameById.get(evt.calendarId)
+                              : undefined;
+                            const accentColor = cal?.color ?? "#4f46e5";
+                            const topPx = (startMinutes / 60) * weekHourHeight;
+                            const rawHeightPx = ((endMinutes - startMinutes) / 60) * weekHourHeight;
+                            const maxRemainingPx = Math.max(24, 24 * weekHourHeight - topPx);
+                            const heightPx = Math.min(maxRemainingPx, Math.max(24, rawHeightPx));
+                            const startObj = new Date(evt.startsAt);
+                            const endObj = new Date(evt.endsAt);
+                            const timeRangeLabel = Number.isNaN(endObj.getTime())
+                              ? formatCompactClockTime(startObj)
+                              : `${formatCompactClockTime(startObj)} – ${formatCompactClockTime(endObj)}`;
+
+                            return (
+                              <div
+                                key={evt.id}
+                                style={{
+                                  top: `${topPx}px`,
+                                  height: `${heightPx}px`,
+                                  left: `${(col / totalCols) * 100}%`,
+                                  width: `${(1 / totalCols) * 100}%`,
+                                }}
+                                className="pointer-events-none absolute px-0.5 py-px"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => openEditEventModal(evt)}
+                                  style={{ borderInlineStartColor: accentColor }}
+                                  className="pointer-events-auto flex h-full w-full cursor-pointer flex-col overflow-hidden rounded-md border border-border/80 border-s-[3px] bg-card/95 px-1.5 py-0.5 text-start shadow-xs transition-colors duration-150 hover:bg-accent focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                                >
+                                  <span className="flex items-center gap-1 truncate text-[11px] leading-tight font-semibold text-foreground">
+                                    {evt.meetingId && (
+                                      <Video
+                                        className="size-3 shrink-0 text-primary"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    <span className="truncate">{evt.title}</span>
+                                  </span>
+                                  {heightPx >= 36 && (
+                                    <span className="truncate text-[10px] leading-tight tabular-nums text-muted-foreground">
+                                      {heightPx >= 46
+                                        ? timeRangeLabel
+                                        : formatCompactClockTime(startObj)}
+                                    </span>
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Live Current-Time Indicator Line */}
+                        {isToday && (
+                          <div
+                            aria-hidden="true"
+                            style={{ top: `${currentTimeTopPx}px` }}
+                            className="pointer-events-none absolute inset-x-0 z-10 flex -translate-y-1/2 items-center"
+                          >
+                            <span className="-ms-[5px] size-2.5 shrink-0 rounded-full bg-destructive shadow-xs" />
+                            <span className="h-0.5 flex-1 bg-destructive" />
+                          </div>
                         )}
                       </div>
-                    </div>
-                  );
-                })}
+                    ))}
+                  </div>
+                </div>
               </div>
             </Card>
           )}
@@ -5477,13 +5964,116 @@ export function CalendarMeetingsView({
             )}
           </div>
 
-          <Input
-            label="Location"
-            placeholder="Conference Room B or street address"
-            hint="Optional room or address — leave blank to use the attached video call."
-            value={eventLocation}
-            onChange={(e) => setEventLocation(e.target.value)}
-          />
+          <div className="space-y-2.5">
+            {!editingEvent?.meetingId && !attachVideoMeeting ? (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    label="Location"
+                    placeholder="Conference Room B or street address"
+                    value={eventLocation}
+                    onChange={(e) => setEventLocation(e.target.value)}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="touch"
+                  className="w-full shrink-0 sm:w-auto"
+                  onClick={() => setAttachVideoMeeting(true)}
+                >
+                  <Video className="size-4 text-primary" aria-hidden="true" />
+                  <span>Add Video Meeting</span>
+                </Button>
+              </div>
+            ) : (
+              <>
+                <Input
+                  label="Location"
+                  placeholder="Conference Room B or street address"
+                  hint="Optional room or address — leave blank to use the attached video call."
+                  value={eventLocation}
+                  onChange={(e) => setEventLocation(e.target.value)}
+                />
+                {editingEvent?.meetingId ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-accent/35 p-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
+                        <Video className="size-4" aria-hidden="true" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">Video call attached</p>
+                        <p className="truncate font-mono text-[11px] text-muted-foreground">
+                          {editingEvent.meetingUrl ?? `/meet/${editingEvent.meetingId}`}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="min-h-11"
+                        onClick={() =>
+                          editingEvent.meetingId && void handleCopyGuestLink(editingEvent.meetingId)
+                        }
+                      >
+                        {copiedRoomId === editingEvent.meetingId ? (
+                          <Check className="size-3.5 text-state-success" aria-hidden="true" />
+                        ) : (
+                          <Copy className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          {copiedRoomId === editingEvent.meetingId
+                            ? "Copied Link"
+                            : "Copy Guest Link"}
+                        </span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        className="min-h-11"
+                        onClick={() => {
+                          if (editingEvent.meetingId) {
+                            setScheduleOpen(false);
+                            onJoinCall(editingEvent.meetingId);
+                          }
+                        }}
+                      >
+                        <Video className="size-3.5" aria-hidden="true" />
+                        <span>Join Video Call</span>
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-primary/30 bg-accent/35 px-3 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
+                        <Video className="size-4" aria-hidden="true" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">Tower Video Meeting</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Join link created automatically when you save
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-11 text-muted-foreground hover:text-destructive sm:min-h-8"
+                      onClick={() => setAttachVideoMeeting(false)}
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                      <span>Remove</span>
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
 
           <Textarea
             label="Notes / Agenda"
@@ -5492,66 +6082,6 @@ export function CalendarMeetingsView({
             value={eventDescription}
             onChange={(e) => setEventDescription(e.target.value)}
           />
-
-          {!editingEvent ? (
-            <div className="rounded-lg border border-border bg-muted/35 p-3">
-              <Switch
-                checked={attachVideoMeeting}
-                onCheckedChange={setAttachVideoMeeting}
-                label="Attach video call"
-                description="Create a video meeting and include its join link in this event."
-              />
-            </div>
-          ) : editingEvent.meetingId ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-accent/35 p-3">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
-                  <Video className="size-4" aria-hidden="true" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-foreground">Video call attached</p>
-                  <p className="truncate font-mono text-[11px] text-muted-foreground">
-                    {editingEvent.meetingUrl ?? `/meet/${editingEvent.meetingId}`}
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() =>
-                    editingEvent.meetingId && void handleCopyGuestLink(editingEvent.meetingId)
-                  }
-                >
-                  {copiedRoomId === editingEvent.meetingId ? (
-                    <Check className="size-3.5 text-state-success" aria-hidden="true" />
-                  ) : (
-                    <Copy className="size-3.5" aria-hidden="true" />
-                  )}
-                  <span>
-                    {copiedRoomId === editingEvent.meetingId ? "Copied Link" : "Copy Guest Link"}
-                  </span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => {
-                    if (editingEvent.meetingId) {
-                      setScheduleOpen(false);
-                      onJoinCall(editingEvent.meetingId);
-                    }
-                  }}
-                >
-                  <Video className="size-3.5" aria-hidden="true" />
-                  <span>Join Video Call</span>
-                </Button>
-              </div>
-            </div>
-          ) : null}
 
           <Disclosure
             label="Repeat, timezone & privacy"

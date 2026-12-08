@@ -1201,7 +1201,7 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
                           </span>
                         )}
                       </button>
-                      <div className="flex shrink-0 items-center">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <Button
                           variant="ghost"
                           size="icon-touch"

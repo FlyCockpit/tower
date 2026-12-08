@@ -1,6 +1,13 @@
-import { cn } from "@tower/ui";
+import {
+  cn,
+  Popover,
+  PopoverPopup,
+  PopoverPortal,
+  PopoverPositioner,
+  PopoverTrigger,
+} from "@tower/ui";
 import { Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 
 export const QUICK_REACTIONS = ["👍", "🚀", "✅", "👀"] as const;
 
@@ -229,35 +236,25 @@ const ALL_EMOJIS: readonly EmojiTuple[] = EMOJI_CATEGORIES.flatMap((c) => c.item
 const EMOJI_CHAR_RE = /\p{Extended_Pictographic}/u;
 
 export interface EmojiPickerPopoverProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelect: (emoji: string) => void;
+  triggerAriaLabel: string;
+  triggerTitle?: string;
+  triggerClassName?: string;
+  triggerChildren: ReactNode;
+  align?: "start" | "center" | "end";
+}
+
+interface EmojiPickerContentProps {
   onSelect: (emoji: string) => void;
   onClose: () => void;
 }
 
-export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProps) {
+function EmojiPickerContent({ onSelect, onClose }: EmojiPickerContentProps) {
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<EmojiCategoryId>("smileys");
-  const containerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    }
-    function handlePointerDown(e: PointerEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    }
-    document.addEventListener("keydown", handleKeyDown);
-    document.addEventListener("pointerdown", handlePointerDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      document.removeEventListener("pointerdown", handlePointerDown);
-    };
-  }, [onClose]);
 
   const trimmedQuery = query.trim();
   const hasRawEmoji = trimmedQuery.length > 0 && EMOJI_CHAR_RE.test(trimmedQuery);
@@ -294,13 +291,6 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
     return matches;
   }, [trimmedQuery, activeCategoryMeta]);
 
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      containerRef.current?.scrollIntoView({ block: "nearest" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
   function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -322,10 +312,7 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
   }
 
   return (
-    <div
-      ref={containerRef}
-      className="mt-2 w-72 max-w-full rounded-xl border border-border bg-card p-2 shadow-md sm:w-80"
-    >
+    <div>
       {/* Top quick-reactions bar (preserves exact E2E toolbar & aria-label selectors) */}
       <div className="flex items-center justify-between gap-1 border-b border-border pb-1.5">
         <div role="toolbar" aria-label="Quick reactions" className="flex items-center gap-1">
@@ -450,5 +437,41 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
         )}
       </div>
     </div>
+  );
+}
+
+export function EmojiPickerPopover({
+  open,
+  onOpenChange,
+  onSelect,
+  triggerAriaLabel,
+  triggerTitle,
+  triggerClassName,
+  triggerChildren,
+  align = "start",
+}: EmojiPickerPopoverProps) {
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger
+        aria-label={triggerAriaLabel}
+        title={triggerTitle ?? triggerAriaLabel}
+        className={triggerClassName}
+      >
+        {triggerChildren}
+      </PopoverTrigger>
+      <PopoverPortal>
+        <PopoverPositioner
+          side="bottom"
+          align={align}
+          sideOffset={6}
+          collisionPadding={12}
+          collisionAvoidance={{ side: "flip", align: "shift", fallbackAxisSide: "none" }}
+        >
+          <PopoverPopup className="w-[min(18rem,calc(100vw-1.5rem))] p-2 sm:w-80">
+            <EmojiPickerContent onSelect={onSelect} onClose={() => onOpenChange(false)} />
+          </PopoverPopup>
+        </PopoverPositioner>
+      </PopoverPortal>
+    </Popover>
   );
 }

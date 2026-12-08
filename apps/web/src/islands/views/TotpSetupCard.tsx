@@ -74,30 +74,30 @@ export function TotpSetupCard({
   }
 
   return (
-    <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
+    <div className="space-y-2.5 rounded-xl border border-border bg-muted/40 p-3 text-xs">
       {resolvedUri ? (
-        <div className="flex flex-col items-center gap-2.5 text-center">
+        <div className="flex flex-col items-center gap-2 text-center">
           <p className="font-medium text-foreground">Scan with your authenticator app</p>
           <div
             data-totp-qr=""
-            className="flex items-center justify-center rounded-xl border border-border bg-white p-3.5 shadow-xs"
+            className="flex items-center justify-center rounded-xl border border-border bg-white p-2.5 shadow-xs"
           >
             <Suspense
               fallback={
                 <output
                   aria-label="Loading QR code"
-                  className="block size-44 animate-pulse rounded-md bg-muted"
+                  className="block size-36 animate-pulse rounded-md bg-muted motion-reduce:animate-none"
                 />
               }
             >
               <QRCodeSVG
                 value={resolvedUri}
-                size={176}
+                size={144}
                 level="M"
                 bgColor="#ffffff"
                 fgColor="#000000"
                 title="Two-factor authentication QR code"
-                className="aspect-square h-auto w-44 max-w-full"
+                className="aspect-square h-auto w-36 max-w-full"
               />
             </Suspense>
           </div>
@@ -111,16 +111,16 @@ export function TotpSetupCard({
         </div>
       ) : null}
 
-      <div className="border-t border-border/70 pt-3">
+      <div className="border-t border-border/70 pt-2.5">
         <div className="flex items-center justify-between gap-2">
           <p className="font-medium text-foreground">Or enter setup key manually</p>
           <Button
             type="button"
             variant="outline"
-            size="sm"
+            size="touch"
             onClick={() => void handleCopyKey()}
             aria-label="Copy setup key"
-            className="min-h-9 shrink-0 px-2.5 text-xs"
+            className="min-h-11 shrink-0 px-3 text-xs"
           >
             {copied ? (
               <>
@@ -135,7 +135,7 @@ export function TotpSetupCard({
             )}
           </Button>
         </div>
-        <code className="mt-1.5 block break-all select-all rounded-lg border border-border/60 bg-background/80 px-2.5 py-2 font-mono text-sm tracking-wider text-primary">
+        <code className="mt-1.5 block break-words select-all rounded-lg border border-border/60 bg-background/80 px-2.5 py-2 font-mono text-xs leading-relaxed tracking-wide text-primary">
           {secretDisplay}
         </code>
         <p className="mt-1.5 text-muted-foreground">

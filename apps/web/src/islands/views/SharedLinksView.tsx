@@ -168,8 +168,8 @@ export function SharedLinksView({ onNotify }: SharedLinksViewProps) {
 
       onNotify?.(
         reclaimedBytes > 0
-          ? `Link expired and ${formatBytes(reclaimedBytes)} deleted from R2.`
-          : "Link expired and R2 file already removed.",
+          ? `Link expired and ${formatBytes(reclaimedBytes)} freed from cloud storage.`
+          : "Link expired; stored file was already removed.",
         "success",
       );
     } catch {
@@ -185,8 +185,8 @@ export function SharedLinksView({ onNotify }: SharedLinksViewProps) {
       <Card className="p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <HardDrive className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <div className="flex items-start gap-2">
+              <HardDrive className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
               <h3 className="text-sm font-semibold text-foreground">
                 Mail Drop Shared Attachment Links
               </h3>
@@ -197,13 +197,13 @@ export function SharedLinksView({ onNotify }: SharedLinksViewProps) {
               ) : (
                 <>
                   {activeCount} active {activeCount === 1 ? "link" : "links"} ·{" "}
-                  {formatBytes(totalActiveBytes)} stored in R2
+                  {formatBytes(totalActiveBytes)} in cloud storage
                 </>
               )}
             </p>
             <p className="text-xs text-muted-foreground">
-              Expiring a link immediately revokes recipient access and deletes the underlying file
-              from R2 to reclaim storage and reduce cost.
+              Expiring a link immediately stops downloads and permanently deletes the stored file
+              from cloud storage to free up space.
             </p>
           </div>
           <Button
@@ -294,7 +294,7 @@ export function SharedLinksView({ onNotify }: SharedLinksViewProps) {
         <EmptyState
           icon={<Link2 className="size-5" aria-hidden="true" />}
           title="No shared attachment links yet"
-          description="Large email attachments over 10 MB uploaded as expiring Mail Drop download links appear here. You can track downloads and delete R2 files at any time."
+          description="Large email attachments over 10 MB uploaded as expiring Mail Drop download links appear here. You can track downloads and delete stored files at any time."
         />
       ) : filteredShares.length === 0 && !error ? (
         <EmptyState
@@ -334,7 +334,7 @@ export function SharedLinksView({ onNotify }: SharedLinksViewProps) {
                             <span>Passcode protected</span>
                           </Badge>
                         ) : null}
-                        {share.r2DeletedAt ? <Badge tone="neutral">R2 file deleted</Badge> : null}
+                        {share.r2DeletedAt ? <Badge tone="neutral">File deleted</Badge> : null}
                       </div>
 
                       <p className="break-all text-xs text-muted-foreground tabular-nums">

@@ -335,6 +335,7 @@ const patchCalendarEventBodySchema = z.object({
     .optional(),
   hideGuestList: z.boolean().optional(),
   exdates: z.array(z.string().min(1).max(64)).max(200).optional(),
+  attachVideoMeeting: z.boolean().optional(),
 });
 
 const testTransportBodySchema = z.object({
@@ -3497,11 +3498,40 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const expectedEtag =
       parsed.data.etag ?? (ifMatchHeader && ifMatchHeader !== "*" ? ifMatchHeader : undefined);
 
+    if (expectedEtag !== undefined && existing.etag !== expectedEtag) {
+      return c.json(
+        {
+          error: "Calendar event was modified concurrently (ETag mismatch)",
+          code: "ETAG_MISMATCH",
+          currentEtag: existing.etag,
+        },
+        412,
+      );
+    }
+
+    let attachedMeetingId: string | undefined;
+    if (parsed.data.attachVideoMeeting && !existing.meetingId) {
+      const mtg = await repos.cal.createMeetingRoom({
+        title: parsed.data.title ?? existing.title,
+        hostUserId: actor.user.id,
+        waitingRoomEnabled: true,
+        allowGuests: true,
+      });
+      attachedMeetingId = mtg.id;
+    }
+
     const normalizedAttendees = parsed.data.attendees?.map((item) =>
       typeof item === "string"
         ? { email: item.trim().toLowerCase(), status: "pending" as const }
         : { email: item.email.trim().toLowerCase(), status: item.status },
     );
+
+    const resolvedLocation =
+      parsed.data.location !== undefined
+        ? parsed.data.location || (attachedMeetingId ? "Tower Video Room" : "")
+        : attachedMeetingId && !existing.location
+          ? "Tower Video Room"
+          : undefined;
 
     const result = await repos.cal.updateEvent(
       eventId,
@@ -3517,12 +3547,13 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
             : parsed.data.recurrenceRule !== undefined
               ? parsed.data.recurrenceRule
               : undefined,
-        location: parsed.data.location,
+        location: resolvedLocation,
         description: parsed.data.description,
         privacy: normalizeCalendarPrivacy(parsed.data.privacy),
         attendees: normalizedAttendees,
         hideGuestList: parsed.data.hideGuestList,
         exdates: parsed.data.exdates,
+        ...(attachedMeetingId ? { meetingId: attachedMeetingId } : {}),
       },
       expectedEtag,
     );

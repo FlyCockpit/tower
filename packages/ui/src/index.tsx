@@ -27,6 +27,13 @@ export {
   DrawerTrigger,
 } from "./components/drawer.tsx";
 export { Modal, type ModalProps } from "./components/modal.tsx";
+export {
+  Popover,
+  PopoverPopup,
+  PopoverPortal,
+  PopoverPositioner,
+  PopoverTrigger,
+} from "./components/popover.tsx";
 export { Switch, type SwitchProps } from "./components/switch.tsx";
 export { Toaster, type ToasterProps, towerToast } from "./components/toaster.tsx";
 export { type ClassValue, cn } from "./lib/utils.ts";

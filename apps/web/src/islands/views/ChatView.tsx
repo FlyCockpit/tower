@@ -138,6 +138,15 @@ function formatChannelLabel(channel: Pick<ChatChannelView, "name" | "kind">): st
   return channel.kind === "dm" ? channel.name : `#${channel.name}`;
 }
 
+const SPACE_FOCUS_IGNORE_SELECTOR =
+  'input, textarea, select, button, a, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="combobox"]';
+
+function isEditableOrInteractiveElement(node: EventTarget | null): boolean {
+  if (!(node instanceof Element)) return false;
+  if (node instanceof HTMLElement && node.isContentEditable) return true;
+  return node.closest(SPACE_FOCUS_IGNORE_SELECTOR) !== null;
+}
+
 function formatAgentVisibility(visibility: AgentVisibilityMode): string {
   return visibility === "all-messages" ? "all messages" : "mentions only";
 }
@@ -585,6 +594,53 @@ export function ChatView({
     hasAnyModalOpen,
     pickerMessageId,
     editingMessageId,
+  ]);
+
+  // Spacebar focuses the active message or thread composer when no modal, popover, or interactive control is focused
+  useEffect(() => {
+    function handleSpaceFocus(e: KeyboardEvent) {
+      if (e.key !== " " || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat) {
+        return;
+      }
+      if (
+        hasAnyModalOpen ||
+        pickerMessageId !== null ||
+        openMoreMenuMsgId !== null ||
+        editingMessageId !== null ||
+        activeChannel?.archived
+      ) {
+        return;
+      }
+      if (
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"]:not([aria-label="Thread replies"])',
+        )
+      ) {
+        return;
+      }
+      if (
+        isEditableOrInteractiveElement(e.target) ||
+        isEditableOrInteractiveElement(document.activeElement)
+      ) {
+        return;
+      }
+      const targetComposer =
+        activeThreadRootId && threadComposerRef.current
+          ? threadComposerRef.current
+          : composerRef.current;
+      if (!targetComposer) return;
+      e.preventDefault();
+      targetComposer.focus();
+    }
+    window.addEventListener("keydown", handleSpaceFocus);
+    return () => window.removeEventListener("keydown", handleSpaceFocus);
+  }, [
+    hasAnyModalOpen,
+    pickerMessageId,
+    openMoreMenuMsgId,
+    editingMessageId,
+    activeChannel?.archived,
+    activeThreadRootId,
   ]);
 
   // ---- Channel Human Members Loaders & Mutations ----
@@ -2812,14 +2868,6 @@ export function ChatView({
                             />
                           )}
 
-                          {/* Any-Emoji Reaction Picker Popover */}
-                          {isPickerOpen && (
-                            <EmojiPickerPopover
-                              onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
-                              onClose={() => setPickerMessageId(null)}
-                            />
-                          )}
-
                           {/* Reaction Chips & Thread Reply Count */}
                           {(reactions.length > 0 || replyCount > 0) && (
                             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -2866,22 +2914,29 @@ export function ChatView({
                               (isPickerOpen || isMoreOpen) && "sm:opacity-100",
                             )}
                           >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMoreMenuMsgId(null);
-                                setPickerMessageId((current) =>
-                                  current === msg.id ? null : msg.id,
-                                );
+                            <EmojiPickerPopover
+                              open={isPickerOpen}
+                              onOpenChange={(nextOpen) => {
+                                if (nextOpen) {
+                                  setOpenMoreMenuMsgId(null);
+                                  setPickerMessageId(msg.id);
+                                } else {
+                                  setPickerMessageId((current) =>
+                                    current === msg.id ? null : current,
+                                  );
+                                }
                               }}
-                              aria-label="Add reaction"
-                              title="Add reaction"
-                              aria-expanded={isPickerOpen}
-                              className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
-                            >
-                              <SmilePlus className="size-3.5" aria-hidden="true" />
-                              <span>React</span>
-                            </button>
+                              onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
+                              triggerAriaLabel="Add reaction"
+                              triggerTitle="Add reaction"
+                              triggerClassName="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                              triggerChildren={
+                                <>
+                                  <SmilePlus className="size-3.5" aria-hidden="true" />
+                                  <span>React</span>
+                                </>
+                              }
+                            />
                             <button
                               type="button"
                               title="Reply in thread"
@@ -3246,20 +3301,25 @@ export function ChatView({
                                   )}
                                 </div>
                                 <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    aria-label="Add reaction to reply"
-                                    title="Add reaction"
-                                    aria-expanded={isReplyPickerOpen}
-                                    onClick={() =>
-                                      setPickerMessageId((current) =>
-                                        current === reply.id ? null : reply.id,
-                                      )
+                                  <EmojiPickerPopover
+                                    open={isReplyPickerOpen}
+                                    onOpenChange={(nextOpen) => {
+                                      if (nextOpen) {
+                                        setPickerMessageId(reply.id);
+                                      } else {
+                                        setPickerMessageId((current) =>
+                                          current === reply.id ? null : current,
+                                        );
+                                      }
+                                    }}
+                                    onSelect={(emoji) => void handleToggleReaction(reply, emoji)}
+                                    triggerAriaLabel="Add reaction to reply"
+                                    triggerTitle="Add reaction"
+                                    triggerClassName="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground sm:min-h-7 sm:min-w-7"
+                                    triggerChildren={
+                                      <SmilePlus className="size-3.5" aria-hidden="true" />
                                     }
-                                    className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground sm:min-h-7 sm:min-w-7"
-                                  >
-                                    <SmilePlus className="size-3.5" aria-hidden="true" />
-                                  </button>
+                                  />
                                   {canEditMessage(reply) && (
                                     <button
                                       type="button"
@@ -3350,13 +3410,6 @@ export function ChatView({
                                 <MessageAttachments
                                   attachments={replyAttachments}
                                   onOpenLightbox={setLightboxAttachment}
-                                />
-                              )}
-
-                              {isReplyPickerOpen && (
-                                <EmojiPickerPopover
-                                  onSelect={(emoji) => void handleToggleReaction(reply, emoji)}
-                                  onClose={() => setPickerMessageId(null)}
                                 />
                               )}
 
@@ -3465,8 +3518,9 @@ export function ChatView({
                         <Button
                           type="submit"
                           variant="primary"
-                          size="touch"
-                          className="shrink-0"
+                          size="icon-touch"
+                          aria-label={threadSending ? "Sending reply…" : "Send reply"}
+                          title={threadSending ? "Sending reply…" : "Send reply"}
                           disabled={!canSubmitThread}
                         >
                           {threadSending ? (
@@ -3477,7 +3531,6 @@ export function ChatView({
                           ) : (
                             <Send className="size-4" aria-hidden="true" />
                           )}
-                          <span>{threadSending ? "Sending…" : "Send Reply"}</span>
                         </Button>
                       </div>
                       <label className="mt-1.5 inline-flex min-h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none hover:text-foreground lg:min-h-8">
