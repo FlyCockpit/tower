@@ -350,8 +350,13 @@ export function SectionHeader({
   className,
 }: SectionHeaderProps) {
   return (
-    <div className={cn("flex flex-wrap items-start justify-between gap-3", className)}>
-      <div className="min-w-0 flex-1">
+    <div
+      className={cn(
+        "flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-start lg:justify-between",
+        className,
+      )}
+    >
+      <div className="min-w-[min(100%,18rem)] flex-1">
         <div className="flex flex-wrap items-center gap-2">
           {icon ? (
             <span className="inline-flex shrink-0 text-primary" aria-hidden="true">

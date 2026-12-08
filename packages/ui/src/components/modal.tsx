@@ -8,6 +8,7 @@ export interface ModalProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  ariaLabel?: string;
   description?: string;
   children: ReactNode;
   footer?: ReactNode;
@@ -26,6 +27,7 @@ export function Modal({
   open,
   onClose,
   title,
+  ariaLabel,
   description,
   children,
   footer,
@@ -54,6 +56,7 @@ export function Modal({
         <DialogPrimitive.Popup
           data-slot="modal-content"
           aria-modal="true"
+          aria-label={ariaLabel}
           className={cn(
             "fixed top-1/2 left-1/2 z-50 flex max-h-[88svh] w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl outline-none duration-150 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
             maxWidth ?? sizeStyles[size],

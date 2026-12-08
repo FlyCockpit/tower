@@ -4,7 +4,19 @@ import {
   TOWER_SCOPES,
   type TowerScope,
 } from "@tower/contracts";
-import { Badge, Button, Card, Input, Modal, Select, Switch } from "@tower/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  Disclosure,
+  EmptyState,
+  Input,
+  Modal,
+  SectionHeader,
+  Select,
+  Switch,
+  Textarea,
+} from "@tower/ui";
 import {
   AlertTriangle,
   Bot,
@@ -51,12 +63,121 @@ const AGENT_SCOPE_OPTIONS: readonly TowerScope[] = TOWER_SCOPES.filter(
     scope !== "domains:manage",
 );
 
+interface ScopeCategory {
+  title: string;
+  scopes: Array<{ scope: TowerScope; label: string }>;
+}
+
+const AGENT_SCOPE_CATEGORIES: readonly ScopeCategory[] = [
+  {
+    title: "Chat & MCP",
+    scopes: [
+      { scope: "chat:read", label: "Read channel messages" },
+      { scope: "chat:write", label: "Post & reply in channels" },
+      { scope: "mcp:access", label: "Connect via Remote MCP" },
+    ],
+  },
+  {
+    title: "Mail & Transactional",
+    scopes: [
+      { scope: "mail:read", label: "Read mailbox messages" },
+      { scope: "mail:write", label: "Organize & draft mail" },
+      { scope: "mail:send", label: "Send email messages" },
+      { scope: "transactional:read", label: "View transactional logs" },
+      { scope: "transactional:send", label: "Send transactional mail" },
+    ],
+  },
+  {
+    title: "Calendar, Contacts & Meetings",
+    scopes: [
+      { scope: "calendar:read", label: "View calendar events" },
+      { scope: "calendar:write", label: "Create & edit events" },
+      { scope: "calendar:invite", label: "Send calendar invites" },
+      { scope: "contacts:read", label: "Read address books" },
+      { scope: "contacts:write", label: "Edit contact cards" },
+      { scope: "meetings:read", label: "View video meetings" },
+      { scope: "meetings:write", label: "Create & manage meetings" },
+    ],
+  },
+  {
+    title: "Protocols, Automation & Compliance",
+    scopes: [
+      { scope: "jmap:access", label: "Sync mail via JMAP" },
+      { scope: "dav:access", label: "Sync CalDAV & CardDAV" },
+      { scope: "webhooks:manage", label: "Configure webhooks" },
+      { scope: "agents:manage", label: "Manage agent identities" },
+      { scope: "compliance:read", label: "Read compliance records" },
+      { scope: "compliance:review", label: "Review compliance holds" },
+    ],
+  },
+];
+
+interface ScopePreset {
+  id: string;
+  label: string;
+  scopes: readonly TowerScope[];
+}
+
+const SCOPE_PRESETS: readonly ScopePreset[] = [
+  {
+    id: "chat-mcp",
+    label: "Chat & MCP",
+    scopes: ["chat:read", "chat:write", "mcp:access"],
+  },
+  {
+    id: "standard-workspace",
+    label: "Standard Workspace",
+    scopes: [
+      "chat:read",
+      "chat:write",
+      "mail:read",
+      "mail:write",
+      "calendar:read",
+      "contacts:read",
+      "mcp:access",
+    ],
+  },
+  {
+    id: "read-only",
+    label: "Read-Only",
+    scopes: [
+      "mail:read",
+      "chat:read",
+      "calendar:read",
+      "contacts:read",
+      "meetings:read",
+      "mcp:access",
+    ],
+  },
+  {
+    id: "full-access",
+    label: "Full Access",
+    scopes: AGENT_SCOPE_OPTIONS,
+  },
+];
+
+function scopesEqual(a: readonly TowerScope[], b: readonly TowerScope[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((scope) => setA.has(scope));
+}
+
+function formatTransportLabel(mode: "mcp+stream" | "webhook"): string {
+  return mode === "webhook" ? "HTTPS Webhook" : "Remote MCP + Stream";
+}
+
+function formatChannelVisibility(visibility: "mention-only" | "all-messages"): string {
+  return visibility === "all-messages" ? "All messages" : "Mentions only";
+}
+
 export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: AgentsViewProps) {
   // Live agents hydrated via towerRpc.agents.list() (falls back to workspace snapshot prop until loaded)
   const [liveAgents, setLiveAgents] = useState<AgentWithWebhook[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   // Local overrides when editing policy via PATCH /api/v1/agents/:id
   const [agentOverrides, setAgentOverrides] = useState<Record<string, AgentWithWebhook>>({});
   const [banner, setBanner] = useState<{ tone: "success" | "error"; message: string } | null>(null);
+  const [togglingAgentId, setTogglingAgentId] = useState<string | null>(null);
 
   // Create Agent Modal state (kept exact for E2E compatibility)
   const [createOpen, setCreateOpen] = useState(false);
@@ -82,6 +203,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     detail?: string;
   } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [confirmRevokeCredId, setConfirmRevokeCredId] = useState<string | null>(null);
   const [revokingCredId, setRevokingCredId] = useState<string | null>(null);
   const [rotatingCredId, setRotatingCredId] = useState<string | null>(null);
   const [rotateOverlapHours, setRotateOverlapHours] = useState("24");
@@ -112,12 +234,18 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
 
   const refreshAgents = useCallback(async () => {
     try {
+      setLoadError(null);
       const data = await towerRpc.agents.list();
       if (Array.isArray(data.agents)) {
         setLiveAgents(data.agents as unknown as AgentWithWebhook[]);
       }
-    } catch {
-      // Keep prop snapshot gracefully on transient network failure
+    } catch (err) {
+      setLoadError(
+        getOrpcErrorMessage(
+          err,
+          "Couldn't load agent identities. Check your connection and try again.",
+        ),
+      );
     }
   }, []);
 
@@ -144,7 +272,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
               type: "streamable-http",
               url: mcpEndpointUrl,
               headers: {
-                Authorization: "Bearer <scoped-agent-identity-token>",
+                Authorization: "Bearer <agent-access-token>",
               },
             },
           },
@@ -157,18 +285,40 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
 
   async function copyText(value: string, onSuccess: () => void) {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(value);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
       }
+      await navigator.clipboard.writeText(value);
+      onSuccess();
     } catch {
-      // Clipboard API may be unavailable in restricted contexts
+      const msg = "Couldn't copy to clipboard. Copy the text manually.";
+      setBanner({ tone: "error", message: msg });
+      onNotify?.(msg, "error");
     }
-    onSuccess();
   }
 
-  async function handleTogglePause(agentId: string, paused: boolean) {
-    await onTogglePause(agentId, paused);
-    await refreshAgents();
+  function openCreateAgentModal() {
+    setCreateError(null);
+    setCreateOpen(true);
+  }
+
+  async function handleTogglePause(agent: AgentWithWebhook, nextPaused: boolean) {
+    if (togglingAgentId) return;
+    setTogglingAgentId(agent.id);
+    try {
+      await onTogglePause(agent.id, nextPaused);
+      await refreshAgents();
+      setBanner({
+        tone: "success",
+        message: nextPaused ? `Paused @${agent.handle}.` : `Resumed @${agent.handle}.`,
+      });
+    } catch (err) {
+      const msg = getOrpcErrorMessage(err, "Couldn't update agent status. Refresh and try again.");
+      setBanner({ tone: "error", message: msg });
+      onNotify?.(msg, "error");
+    } finally {
+      setTogglingAgentId(null);
+    }
   }
 
   async function handleCreate(e: SyntheticEvent) {
@@ -199,7 +349,9 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
             ? rawAgent.handle
             : normalizedHandle;
         await refreshAgents();
-        onNotify?.(`Created @${createdHandle} with default-deny room access.`, "success");
+        const msg = `Created @${createdHandle}. Invite it to a channel to grant access.`;
+        setBanner({ tone: "success", message: msg });
+        onNotify?.(msg, "success");
       } else {
         await onCreateAgent({
           displayName: trimmedName,
@@ -208,6 +360,10 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
           mailboxAddress: trimmedMailbox || undefined,
         });
         await refreshAgents();
+        setBanner({
+          tone: "success",
+          message: `Created @${normalizedHandle}. Invite it to a channel to grant access.`,
+        });
       }
       setDisplayName("");
       setHandle("");
@@ -215,7 +371,12 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       setMailboxAddress("");
       setCreateOpen(false);
     } catch (err) {
-      setCreateError(getOrpcErrorMessage(err, "Unable to create agent identity."));
+      setCreateError(
+        getOrpcErrorMessage(
+          err,
+          "Couldn't create agent identity. Check that the handle is unique and try again.",
+        ),
+      );
     } finally {
       setSaving(false);
     }
@@ -231,12 +392,20 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
         Array.isArray(data.keys) ? (data.keys as unknown as AgentCredentialItem[]) : [],
       );
     } catch (err) {
-      setCredError(getOrpcErrorMessage(err, "Unable to load agent credentials."));
+      setCredError(getOrpcErrorMessage(err, "Couldn't load agent credentials."));
       setCredentials([]);
     } finally {
       setCredsLoading(false);
     }
   }, []);
+
+  function closeCredentialsModal() {
+    setCredAgent(null);
+    setMintedToken(null);
+    setMintedTokenMeta(null);
+    setRotatingCredId(null);
+    setConfirmRevokeCredId(null);
+  }
 
   function openCredentialsModal(agent: AgentWithWebhook) {
     setCredAgent(agent);
@@ -247,6 +416,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     setMintedTokenMeta(null);
     setCopiedToken(false);
     setRotatingCredId(null);
+    setConfirmRevokeCredId(null);
     setRotateOverlapHours("24");
     setCredError(null);
     void loadCredentials(agent.id);
@@ -269,7 +439,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       return;
     }
     if (credScopes.length === 0) {
-      setCredError("Select at least one explicit scope (wildcards are not permitted).");
+      setCredError("Select at least one permission (wildcards aren't allowed).");
       return;
     }
     if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 730) {
@@ -299,20 +469,20 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       } | null;
 
       if (!res.ok) {
-        setCredError(data?.error ?? "Unable to mint agent credential.");
+        setCredError(data?.error ?? "Couldn't create access token.");
         return;
       }
 
       const secret = data?.token ?? data?.credentialSecret ?? null;
       setMintedToken(secret);
       setMintedTokenMeta({
-        heading: "Copy this Bearer token now — it will never be shown again.",
+        heading: "Copy this access token now — it won't be shown again.",
       });
       setCopiedToken(false);
       await loadCredentials(credAgent.id);
-      onNotify?.(`Minted scoped Bearer token for @${credAgent.handle}.`, "success");
+      onNotify?.(`Created access token for @${credAgent.handle}.`, "success");
     } catch {
-      setCredError("Network error while minting agent credential.");
+      setCredError("Network error while creating access token.");
     } finally {
       setCredMinting(false);
     }
@@ -349,7 +519,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       } | null;
 
       if (!res.ok) {
-        setCredError(data?.error ?? "Unable to rotate credential.");
+        setCredError(data?.error ?? "Couldn't rotate credential.");
         return;
       }
 
@@ -357,11 +527,11 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       const overlapUntil = data?.overlapExpiresAt ?? data?.previousSecretExpiresAt ?? null;
       setMintedToken(rotatedSecret);
       setMintedTokenMeta({
-        heading: "Credential rotated — copy this new Bearer secret now (shown once).",
+        heading: "Credential rotated — copy this new access token now (shown once).",
         detail:
           overlapHours > 0 && overlapUntil
-            ? `Previous secret remains valid until ${new Date(overlapUntil).toLocaleString()} (${overlapHours}h overlap).`
-            : "Previous secret was invalidated immediately (0h overlap).",
+            ? `Previous token remains valid until ${new Date(overlapUntil).toLocaleString()} (${overlapHours}h overlap).`
+            : "Previous token was invalidated immediately (0h overlap).",
       });
       setCopiedToken(false);
       setRotatingCredId(null);
@@ -385,9 +555,10 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       );
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setCredError(err?.error ?? "Unable to revoke credential.");
+        setCredError(err?.error ?? "Couldn't revoke credential.");
         return;
       }
+      setConfirmRevokeCredId(null);
       await loadCredentials(credAgent.id);
       onNotify?.("Agent credential revoked immediately.", "success");
     } catch {
@@ -418,13 +589,13 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       return;
     }
 
-    const trimmedWebhook = policyWebhookUrl.trim();
+    const trimmedWebhook = policyTransportMode === "webhook" ? policyWebhookUrl.trim() : "";
     if (policyTransportMode === "webhook" && !trimmedWebhook) {
-      setPolicyError("Webhook URL is required when transport mode is webhook.");
+      setPolicyError("Webhook URL is required for HTTPS webhook delivery.");
       return;
     }
     if (trimmedWebhook && !trimmedWebhook.startsWith("https://")) {
-      setPolicyError("Webhook URL must be a public HTTPS port 443 endpoint.");
+      setPolicyError("Webhook URL must be a public HTTPS URL on port 443.");
       return;
     }
 
@@ -454,7 +625,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
       } | null;
 
       if (!res.ok) {
-        setPolicyError(data?.error ?? "Unable to update agent policy.");
+        setPolicyError(data?.error ?? "Couldn't update agent policy.");
         return;
       }
 
@@ -482,28 +653,54 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
     }
   }
 
+  const activeScopeSummary = useMemo(() => {
+    const matchedPreset = SCOPE_PRESETS.find((preset) => scopesEqual(preset.scopes, credScopes));
+    if (matchedPreset) {
+      return `${matchedPreset.label} · ${credScopes.length} selected`;
+    }
+    if (credScopes.length === 0) {
+      return "None selected";
+    }
+    const preview = credScopes.slice(0, 3).join(", ");
+    return `${credScopes.length} selected (${preview}${credScopes.length > 3 ? "…" : ""})`;
+  }, [credScopes]);
+
   return (
     <div className="min-w-0 space-y-5 pb-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">Agent Identities</h2>
-          <p className="text-sm text-muted-foreground">
-            First-class AI principals with human sponsors, default-deny room grants, anti-loop caps,
-            scoped Bearer credentials, and Remote MCP / WebSocket stream access.
-          </p>
-        </div>
-        <Button
-          variant="primary"
-          size="touch"
-          onClick={() => {
-            setCreateError(null);
-            setCreateOpen(true);
-          }}
+      <SectionHeader
+        icon={<Bot className="size-5" />}
+        title="Agent Identities"
+        description="Create AI teammates with scoped tokens, reply limits, and human approval rules."
+        actions={
+          mergedAgents.length > 0 ? (
+            <Button variant="primary" size="touch" onClick={openCreateAgentModal}>
+              <Plus className="size-4" aria-hidden="true" />
+              <span>New Agent Identity</span>
+            </Button>
+          ) : undefined
+        }
+      />
+
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive"
         >
-          <Plus className="size-4" aria-hidden="true" />
-          <span>New Agent Identity</span>
-        </Button>
-      </div>
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+            <span>{loadError}</span>
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="min-h-11"
+            onClick={() => void refreshAgents()}
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>Retry</span>
+          </Button>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -515,163 +712,200 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
           }
         >
           <span className="flex items-center gap-2">
-            <Check className="size-4 shrink-0 text-state-success" aria-hidden="true" />
+            {banner.tone === "error" ? (
+              <AlertTriangle className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+            ) : (
+              <Check className="size-4 shrink-0 text-state-success" aria-hidden="true" />
+            )}
             <span>{banner.message}</span>
           </span>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon-touch"
             aria-label="Dismiss message"
+            title="Dismiss message"
             onClick={() => setBanner(null)}
-            className="inline-flex min-h-8 min-w-8 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="-me-1.5"
           >
-            <X className="size-3.5" aria-hidden="true" />
-          </button>
+            <X className="size-4" aria-hidden="true" />
+          </Button>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        {mergedAgents.map((agent) => (
-          <Card key={agent.id} className="p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex min-w-0 flex-1 items-start gap-3">
-                <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-accent text-primary ring-1 ring-primary/25">
-                  <Bot className="size-5" aria-hidden="true" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-semibold text-foreground">{agent.displayName}</h3>
-                    <span className="font-mono text-xs text-muted-foreground">@{agent.handle}</span>
-                    <Badge tone={agent.paused ? "warning" : "success"}>
-                      {agent.paused ? "Paused" : "Active"}
-                    </Badge>
+      {mergedAgents.length === 0 ? (
+        <EmptyState
+          icon={<Bot className="size-5" />}
+          title="No agent identities yet"
+          description="Create an agent identity to connect Claude Desktop, Cursor, Codex, or custom runners with scoped permissions."
+          action={
+            <Button variant="primary" size="touch" onClick={openCreateAgentModal}>
+              <Plus className="size-4" aria-hidden="true" />
+              <span>New Agent Identity</span>
+            </Button>
+          }
+        />
+      ) : (
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          {mergedAgents.map((agent) => {
+            const isToggling = togglingAgentId === agent.id;
+            return (
+              <Card key={agent.id} className="p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-accent text-primary ring-1 ring-primary/25">
+                      <Bot className="size-5" aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-foreground">
+                          {agent.displayName}
+                        </h3>
+                        <span className="font-mono text-xs text-muted-foreground">
+                          @{agent.handle}
+                        </span>
+                        <Badge tone={agent.paused ? "warning" : "success"}>
+                          {agent.paused ? "Paused" : "Active"}
+                        </Badge>
+                      </div>
+                      {agent.description && (
+                        <p className="mt-1 text-xs text-muted-foreground">{agent.description}</p>
+                      )}
+                    </div>
                   </div>
-                  <p className="mt-1 text-xs text-muted-foreground">{agent.description}</p>
+                  <Button
+                    variant={agent.paused ? "primary" : "outline"}
+                    size="sm"
+                    className="min-h-11"
+                    disabled={isToggling}
+                    onClick={() => void handleTogglePause(agent, !agent.paused)}
+                  >
+                    {agent.paused ? (
+                      <>
+                        <Play className="size-3.5" aria-hidden="true" />
+                        <span>{isToggling ? "Resuming…" : "Resume"}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="size-3.5" aria-hidden="true" />
+                        <span>{isToggling ? "Pausing…" : "Pause"}</span>
+                      </>
+                    )}
+                  </Button>
                 </div>
-              </div>
-              <Button
-                variant={agent.paused ? "primary" : "outline"}
-                size="sm"
-                className="min-h-11"
-                onClick={() => void handleTogglePause(agent.id, !agent.paused)}
-              >
-                {agent.paused ? (
-                  <>
-                    <Play className="size-3.5" aria-hidden="true" />
-                    <span>Resume</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="size-3.5" aria-hidden="true" />
-                    <span>Pause</span>
-                  </>
-                )}
-              </Button>
-            </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/40 p-3 text-xs sm:grid-cols-2">
-              <div className="flex items-center gap-1.5 text-muted-foreground">
-                <Shield className="size-3.5 text-primary" aria-hidden="true" />
-                <span>
-                  Sponsor: <strong className="text-foreground">{agent.sponsorName}</strong>
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 text-muted-foreground">
-                <Mail className="size-3.5 text-primary" aria-hidden="true" />
-                <span className="truncate">
-                  Mailbox:{" "}
-                  <strong className="text-foreground">{agent.mailboxAddress ?? "None"}</strong>
-                </span>
-              </div>
-              <div className="text-muted-foreground">
-                Anti-loop cap:{" "}
-                <strong className="text-foreground">{agent.maxConsecutiveTurns} turns</strong>
-              </div>
-              <div className="text-muted-foreground">
-                Transport: <strong className="text-foreground">{agent.transportMode}</strong>
-              </div>
-              {agent.transportMode === "webhook" && (
-                <div className="flex items-center gap-1.5 text-muted-foreground sm:col-span-2">
-                  <Globe className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  <span className="min-w-0 truncate">
-                    Webhook URL:{" "}
-                    <code className="font-mono text-foreground">
-                      {agent.webhookUrl || "Not configured"}
-                    </code>
-                  </span>
+                <div className="mt-4 grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/40 p-3 text-xs sm:grid-cols-2">
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <Shield className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate">
+                      Sponsor: <strong className="text-foreground">{agent.sponsorName}</strong>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <Mail className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate">
+                      Mailbox:{" "}
+                      <strong className="text-foreground">{agent.mailboxAddress ?? "None"}</strong>
+                    </span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    Reply limit:{" "}
+                    <strong className="text-foreground">
+                      {agent.maxConsecutiveTurns} consecutive turns
+                    </strong>
+                  </div>
+                  <div className="text-muted-foreground">
+                    Delivery:{" "}
+                    <strong className="text-foreground">
+                      {formatTransportLabel(agent.transportMode)}
+                    </strong>
+                  </div>
+                  {agent.transportMode === "webhook" && (
+                    <div className="flex items-center gap-1.5 text-muted-foreground sm:col-span-2">
+                      <Globe className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                      <span className="min-w-0 truncate">
+                        Webhook URL:{" "}
+                        <code className="font-mono text-foreground">
+                          {agent.webhookUrl || "Not configured"}
+                        </code>
+                      </span>
+                    </div>
+                  )}
+                  <div className="text-muted-foreground sm:col-span-2">
+                    External mail approval:{" "}
+                    <strong className="text-foreground">
+                      {agent.requireApprovalForExternalMail
+                        ? "Required (human sponsor sign-off)"
+                        : "Direct send allowed"}
+                    </strong>
+                  </div>
                 </div>
-              )}
-              <div className="text-muted-foreground sm:col-span-2">
-                External mail approval:{" "}
-                <strong className="text-foreground">
-                  {agent.requireApprovalForExternalMail
-                    ? "Required (human sponsor sign-off)"
-                    : "Direct send allowed"}
-                </strong>
-              </div>
-            </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">Joined rooms:</span>
-                {agent.joinedChannels.length === 0 ? (
-                  <Badge tone="neutral">No rooms granted</Badge>
-                ) : (
-                  agent.joinedChannels.map((ch) => (
-                    <Badge key={ch.channelId} tone="primary">
-                      {ch.channelName} · {ch.visibility}
-                    </Badge>
-                  ))
-                )}
-              </div>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Channels:</span>
+                    {agent.joinedChannels.length === 0 ? (
+                      <>
+                        <Badge tone="neutral">None yet</Badge>
+                        <span className="text-xs text-muted-foreground">
+                          Invite from a channel&apos;s settings in Messages.
+                        </span>
+                      </>
+                    ) : (
+                      agent.joinedChannels.map((ch) => (
+                        <Badge key={ch.channelId} tone="primary">
+                          {ch.channelName} · {formatChannelVisibility(ch.visibility)}
+                        </Badge>
+                      ))
+                    )}
+                  </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => openCredentialsModal(agent)}
-                >
-                  <KeyRound className="size-3.5" aria-hidden="true" />
-                  <span>Credentials</span>
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => openPolicyModal(agent)}
-                >
-                  <Settings2 className="size-3.5" aria-hidden="true" />
-                  <span>Edit Policy</span>
-                </Button>
-              </div>
-            </div>
-          </Card>
-        ))}
-      </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => openCredentialsModal(agent)}
+                    >
+                      <KeyRound className="size-3.5" aria-hidden="true" />
+                      <span>Credentials</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      onClick={() => openPolicyModal(agent)}
+                    >
+                      <Settings2 className="size-3.5" aria-hidden="true" />
+                      <span>Edit Policy</span>
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
 
-      {/* Upgraded Remote MCP & Stream Connection Card */}
-      <Card className="space-y-4 p-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <Terminal className="size-4 text-primary" aria-hidden="true" />
-              <h3 className="text-sm font-semibold text-foreground">
-                Connect External Agents (Remote MCP + Outbound Event Stream)
-              </h3>
-            </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Connect Claude Desktop, Cursor, Codex, <code>personal-harness</code>, or{" "}
-              <code>cockpit-code</code> using stateless Streamable-HTTP MCP (with prompt-injection
-              untrusted-data framing) and a scoped agent Bearer credential.
-            </p>
+      {/* Compact Remote MCP Connection Card */}
+      <Card className="space-y-3 p-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <Terminal className="size-4 text-primary" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-foreground">
+              Connect External Runners (Remote MCP)
+            </h3>
           </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Connect Claude Desktop, Cursor, Codex, or any MCP client using this endpoint and a
+            scoped token from an agent&apos;s Credentials modal.
+          </p>
         </div>
 
         {/* Live Full MCP Endpoint URL */}
         <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0 flex-1">
             <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              Live Streamable-HTTP MCP Endpoint
+              Remote MCP Endpoint
             </p>
             <p className="break-all font-mono text-xs font-medium text-foreground sm:truncate">
               {mcpEndpointUrl}
@@ -702,11 +936,15 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
           </Button>
         </div>
 
-        {/* Copyable mcpServers JSON Snippet for Claude Desktop / Cursor / Codex */}
-        <div className="space-y-2">
+        {/* Collapsible mcpServers JSON Snippet */}
+        <Disclosure
+          label="MCP client configuration (JSON)"
+          summary="Claude Desktop, Cursor, Codex"
+          contentClassName="space-y-2"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-medium text-foreground">
-              Claude Desktop / Cursor / Codex <code>mcpServers</code> configuration
+            <p className="text-xs text-muted-foreground">
+              Paste into your MCP client config and replace the placeholder with an agent token.
             </p>
             <Button
               variant="outline"
@@ -735,119 +973,98 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
           <pre className="overflow-x-auto rounded-lg border border-border bg-muted p-3 font-mono text-xs text-foreground">
             {mcpSnippetJson}
           </pre>
-        </div>
+        </Disclosure>
       </Card>
 
-      {/* Create Agent Identity Modal (preserved exact selectors for E2E Scenario 4) */}
-      {createOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Create new agent identity"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <form
-            onSubmit={handleCreate}
-            className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-lg"
+      {/* Create Agent Identity Modal (preserves exact E2E Scenario 4 selectors) */}
+      <Modal
+        open={createOpen}
+        onClose={() => {
+          if (!saving) setCreateOpen(false);
+        }}
+        title="Create Agent Identity"
+        ariaLabel="Create new agent identity"
+        description="Create an AI agent identity sponsored by your account. Agents start with no channel access until invited."
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="touch"
+              onClick={() => setCreateOpen(false)}
+              disabled={saving}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="create-agent-form"
+              variant="primary"
+              size="touch"
+              disabled={saving}
+            >
+              <span>{saving ? "Creating…" : "Create Agent"}</span>
+            </Button>
+          </>
+        }
+      >
+        <form id="create-agent-form" onSubmit={handleCreate} className="space-y-3.5">
+          {createError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {createError}
+            </div>
+          )}
+          <Input
+            label="Display name"
+            required
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder="Billing Assistant"
+          />
+          <Input
+            label="Handle"
+            required
+            value={handle}
+            onChange={(e) => setHandle(e.target.value)}
+            placeholder="billing-agent"
+            hint="Lowercase letters, numbers, hyphens, or underscores without @."
+            className="font-mono"
+          />
+          <Textarea
+            label="Role & instructions (optional)"
+            rows={2}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Triages billing inquiries and drafts replies for human approval."
+          />
+          <Disclosure
+            label="Dedicated mailbox (optional)"
+            summary={mailboxAddress.trim() || "None"}
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-foreground">Create Agent Identity</h3>
-              <Button
-                variant="ghost"
-                size="icon-touch"
-                aria-label="Close modal"
-                onClick={() => setCreateOpen(false)}
-              >
-                <X className="size-4" aria-hidden="true" />
-              </Button>
-            </div>
-
-            <div className="mt-4 space-y-3">
-              {createError && (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
-                >
-                  {createError}
-                </div>
-              )}
-              <label className="block text-xs font-medium text-foreground">
-                Display name
-                <input
-                  required
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Billing Assistant"
-                  className="mt-1 min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground"
-                />
-              </label>
-              <label className="block text-xs font-medium text-foreground">
-                Handle (lowercase, without @)
-                <input
-                  required
-                  value={handle}
-                  onChange={(e) => setHandle(e.target.value)}
-                  placeholder="billing-agent"
-                  className="mt-1 min-h-11 w-full rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground"
-                />
-              </label>
-              <label className="block text-xs font-medium text-foreground">
-                Dedicated mailbox (optional)
-                <input
-                  type="email"
-                  value={mailboxAddress}
-                  onChange={(e) => setMailboxAddress(e.target.value)}
-                  placeholder="billing-agent@flycockpit.app"
-                  className="mt-1 min-h-11 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground"
-                />
-              </label>
-              <label className="block text-xs font-medium text-foreground">
-                Role / bio
-                <textarea
-                  rows={2}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Triages billing inquiries and drafts replies for human approval."
-                  className="mt-1 w-full rounded-lg border border-input bg-background p-2.5 text-sm text-foreground"
-                />
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <Button variant="outline" size="touch" onClick={() => setCreateOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" variant="primary" size="touch" disabled={saving}>
-                Create Agent
-              </Button>
-            </div>
-          </form>
-        </div>
-      )}
+            <Input
+              label="Mailbox address"
+              type="email"
+              value={mailboxAddress}
+              onChange={(e) => setMailboxAddress(e.target.value)}
+              placeholder="billing-agent@flycockpit.app"
+              hint="Bind an existing Tower mailbox to this agent. Leave blank if it won't send or receive email."
+            />
+          </Disclosure>
+        </form>
+      </Modal>
 
       {/* Agent Credentials Modal */}
       <Modal
         open={credAgent !== null}
-        onClose={() => {
-          setCredAgent(null);
-          setMintedToken(null);
-          setMintedTokenMeta(null);
-          setRotatingCredId(null);
-        }}
+        onClose={closeCredentialsModal}
         title={credAgent ? `Credentials for @${credAgent.handle}` : "Agent Credentials"}
-        description="Mint or rotate finite-scope Bearer tokens for MCP or API runners. Tokens are displayed once and stored as SHA-256 hashes."
+        description="Create, rotate, or revoke access tokens for MCP clients and API runners. Each token is shown once and stored as a hash."
         size="lg"
         footer={
-          <Button
-            variant="outline"
-            size="touch"
-            onClick={() => {
-              setCredAgent(null);
-              setMintedToken(null);
-              setMintedTokenMeta(null);
-              setRotatingCredId(null);
-            }}
-          >
+          <Button variant="outline" size="touch" onClick={closeCredentialsModal}>
             Close
           </Button>
         }
@@ -874,7 +1091,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-foreground">
                       {mintedTokenMeta?.heading ??
-                        "Copy this Bearer token now — it will never be shown again."}
+                        "Copy this access token now — it won't be shown again."}
                     </p>
                     {mintedTokenMeta?.detail && (
                       <p className="mt-0.5 text-[11px] text-muted-foreground">
@@ -905,7 +1122,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                     ) : (
                       <>
                         <Copy className="size-4" aria-hidden="true" />
-                        <span>Copy Bearer Token</span>
+                        <span>Copy Access Token</span>
                       </>
                     )}
                   </Button>
@@ -913,82 +1130,33 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
               </div>
             )}
 
-            {/* Mint New Credential Form */}
-            <form
-              onSubmit={handleMintCredential}
-              className="space-y-3.5 rounded-xl border border-border bg-muted/30 p-3.5"
-            >
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Mint Scoped Bearer Token
-              </h4>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Input
-                  label="Credential name"
-                  required
-                  placeholder="e.g. Claude Desktop MCP"
-                  value={credName}
-                  onChange={(e) => setCredName(e.target.value)}
-                />
-                <Input
-                  label="Expires in (days, 1–730)"
-                  type="number"
-                  min={1}
-                  max={730}
-                  required
-                  value={credExpiresDays}
-                  onChange={(e) => setCredExpiresDays(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-foreground">
-                  Finite scopes ({credScopes.length} selected · zero wildcards)
-                </p>
-                <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto rounded-lg border border-border bg-background p-2 sm:grid-cols-2">
-                  {AGENT_SCOPE_OPTIONS.map((scope) => {
-                    const checked = credScopes.includes(scope);
-                    return (
-                      <label
-                        key={scope}
-                        className="flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-2 text-xs font-mono text-foreground hover:bg-muted/60"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleScope(scope)}
-                        />
-                        <span>{scope}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <Button type="submit" variant="primary" size="touch" disabled={credMinting}>
-                  <KeyRound className="size-4" aria-hidden="true" />
-                  <span>{credMinting ? "Minting…" : "Mint Bearer Token"}</span>
-                </Button>
-              </div>
-            </form>
-
-            {/* Existing Credentials List */}
+            {/* Existing Credentials List — Layer 1 Prominent */}
             <div className="space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Issued Credentials
-              </h4>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Issued Credentials
+                </h4>
+                {!credsLoading && credentials.length > 0 && (
+                  <Badge tone="neutral">
+                    {credentials.length} {credentials.length === 1 ? "token" : "tokens"}
+                  </Badge>
+                )}
+              </div>
               {credsLoading ? (
-                <p className="text-xs text-muted-foreground">Loading credentials…</p>
+                <p className="text-xs text-muted-foreground" role="status">
+                  Loading credentials…
+                </p>
               ) : credentials.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
-                  No credentials issued for @{credAgent.handle} yet.
+                <p className="rounded-lg border border-dashed border-border bg-muted/25 px-3 py-3 text-xs text-muted-foreground">
+                  No credentials issued for @{credAgent.handle} yet. Create an access token below to
+                  connect an MCP client or API runner.
                 </p>
               ) : (
                 <div className="space-y-2">
                   {credentials.map((cred) => {
                     const isRevoked = Boolean(cred.revokedAt);
                     const isRotatingOpen = rotatingCredId === cred.id;
+                    const isConfirmingRevoke = confirmRevokeCredId === cred.id;
                     const hasActiveOverlap =
                       Boolean(cred.overlapExpiresAt) &&
                       Date.parse(cred.overlapExpiresAt ?? "") > Date.now();
@@ -1017,7 +1185,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                                 ? ` · Last used ${new Date(cred.lastUsedAt).toLocaleString()}`
                                 : " · Never used"}
                               {hasActiveOverlap && cred.overlapExpiresAt
-                                ? ` · Previous secret valid until ${new Date(cred.overlapExpiresAt).toLocaleString()}`
+                                ? ` · Previous token valid until ${new Date(cred.overlapExpiresAt).toLocaleString()}`
                                 : ""}
                             </p>
                             <div className="mt-1.5 flex flex-wrap gap-1">
@@ -1029,7 +1197,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                             </div>
                           </div>
 
-                          {!isRevoked && (
+                          {!isRevoked && !isConfirmingRevoke && (
                             <div className="flex flex-wrap items-center gap-1.5">
                               <Button
                                 variant="outline"
@@ -1039,6 +1207,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                                   rotateSubmittingId === cred.id || revokingCredId === cred.id
                                 }
                                 onClick={() => {
+                                  setConfirmRevokeCredId(null);
                                   if (isRotatingOpen) {
                                     setRotatingCredId(null);
                                   } else {
@@ -1058,14 +1227,53 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                                 disabled={
                                   revokingCredId === cred.id || rotateSubmittingId === cred.id
                                 }
-                                onClick={() => void handleRevokeCredential(cred.id)}
+                                onClick={() => {
+                                  setRotatingCredId(null);
+                                  setConfirmRevokeCredId(cred.id);
+                                  setCredError(null);
+                                }}
                               >
                                 <Trash2 className="size-3.5" aria-hidden="true" />
-                                <span>{revokingCredId === cred.id ? "Revoking…" : "Revoke"}</span>
+                                <span>Revoke</span>
                               </Button>
                             </div>
                           )}
                         </div>
+
+                        {!isRevoked && isConfirmingRevoke && (
+                          <div
+                            aria-live="polite"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2.5"
+                          >
+                            <p className="text-xs font-medium text-destructive">
+                              Revoke &ldquo;{cred.name}&rdquo;? Connected runners will lose access
+                              immediately.
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="min-h-11"
+                                disabled={revokingCredId === cred.id}
+                                onClick={() => setConfirmRevokeCredId(null)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                size="sm"
+                                className="min-h-11"
+                                disabled={revokingCredId === cred.id}
+                                onClick={() => void handleRevokeCredential(cred.id)}
+                              >
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                                <span>
+                                  {revokingCredId === cred.id ? "Revoking…" : "Confirm Revoke"}
+                                </span>
+                              </Button>
+                            </div>
+                          </div>
+                        )}
 
                         {!isRevoked && isRotatingOpen && (
                           <div className="flex flex-wrap items-end gap-2.5 rounded-lg border border-border bg-muted/35 p-3">
@@ -1076,7 +1284,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                               max={168}
                               value={rotateOverlapHours}
                               onChange={(e) => setRotateOverlapHours(e.target.value)}
-                              hint="Keep previous secret valid during rollover (0 = immediate cutover)."
+                              hint="Keep previous token valid during rollover (0 = immediate cutover)."
                               containerClassName="min-w-0 flex-1"
                             />
                             <div className="flex items-center gap-1.5 pb-0.5">
@@ -1112,6 +1320,110 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
                 </div>
               )}
             </div>
+
+            {/* Mint New Credential Form */}
+            <form
+              onSubmit={handleMintCredential}
+              className="space-y-3.5 rounded-xl border border-border bg-muted/30 p-3.5"
+            >
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Create Access Token
+              </h4>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Input
+                  label="Credential name"
+                  required
+                  placeholder="e.g. Claude Desktop MCP"
+                  value={credName}
+                  onChange={(e) => setCredName(e.target.value)}
+                />
+                <Input
+                  label="Expires in (days)"
+                  type="number"
+                  min={1}
+                  max={730}
+                  required
+                  hint="1–730 days. Shorter lifetimes reduce risk if a token leaks."
+                  value={credExpiresDays}
+                  onChange={(e) => setCredExpiresDays(e.target.value)}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div>
+                  <p className="text-xs font-medium text-foreground">Permission preset</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Wildcards aren&apos;t allowed — choose a preset or customize exact permissions
+                    below.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {SCOPE_PRESETS.map((preset) => {
+                    const active = scopesEqual(preset.scopes, credScopes);
+                    return (
+                      <Button
+                        key={preset.id}
+                        type="button"
+                        variant={active ? "primary" : "outline"}
+                        size="sm"
+                        className="min-h-11"
+                        aria-pressed={active}
+                        onClick={() => setCredScopes([...preset.scopes])}
+                      >
+                        <span>{preset.label}</span>
+                      </Button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <Disclosure
+                label="Customize permissions"
+                summary={activeScopeSummary}
+                contentClassName="space-y-3"
+              >
+                <div className="max-h-64 space-y-3 overflow-y-auto pr-1">
+                  {AGENT_SCOPE_CATEGORIES.map((category) => (
+                    <div key={category.title} className="space-y-1.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        {category.title}
+                      </p>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {category.scopes.map(({ scope, label }) => {
+                          const checked = credScopes.includes(scope);
+                          return (
+                            <label
+                              key={scope}
+                              className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg border border-border/70 bg-background px-2.5 py-1.5 text-xs hover:bg-muted/60"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleScope(scope)}
+                              />
+                              <span className="min-w-0 flex-1">
+                                <span className="block font-medium text-foreground">{label}</span>
+                                <span className="block font-mono text-[11px] text-muted-foreground">
+                                  {scope}
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </Disclosure>
+
+              <div className="flex justify-end">
+                <Button type="submit" variant="primary" size="touch" disabled={credMinting}>
+                  <KeyRound className="size-4" aria-hidden="true" />
+                  <span>{credMinting ? "Creating…" : "Create Access Token"}</span>
+                </Button>
+              </div>
+            </form>
           </div>
         )}
       </Modal>
@@ -1121,7 +1433,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
         open={policyAgent !== null}
         onClose={() => setPolicyAgent(null)}
         title={policyAgent ? `Edit Policy · @${policyAgent.handle}` : "Edit Agent Policy"}
-        description="Configure anti-loop turn caps, external mail approval gates, transport mode, webhook destination, and dedicated mailbox."
+        description="Control reply limits, external email approval, delivery method, and mailbox binding."
         size="md"
         footer={
           <>
@@ -1161,7 +1473,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
             min={1}
             max={20}
             required
-            hint="Anti-loop circuit breaker pausing the agent after consecutive autonomous replies."
+            hint="Pauses the agent automatically after this many back-to-back replies."
             value={policyMaxTurns}
             onChange={(e) => setPolicyMaxTurns(e.target.value)}
           />
@@ -1176,33 +1488,41 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
           </div>
 
           <Select
-            label="Transport mode"
+            label="Delivery method"
             value={policyTransportMode}
             onChange={(e) => setPolicyTransportMode(e.target.value as "mcp+stream" | "webhook")}
           >
-            <option value="mcp+stream">
-              mcp+stream (Remote MCP + behind-NAT WebSocket stream)
-            </option>
-            <option value="webhook">webhook (HTTPS port 443 push delivery)</option>
+            <option value="mcp+stream">Remote MCP + WebSocket stream (recommended)</option>
+            <option value="webhook">HTTPS webhook push (port 443)</option>
           </Select>
 
-          <Input
-            label="Webhook URL (HTTPS port 443)"
-            type="url"
-            placeholder="https://runner.example.com/tower-hook"
-            hint="Required when transport mode is webhook. Leave blank to clear."
-            value={policyWebhookUrl}
-            onChange={(e) => setPolicyWebhookUrl(e.target.value)}
-          />
+          {policyTransportMode === "webhook" && (
+            <Input
+              label="Webhook URL"
+              type="url"
+              required
+              placeholder="https://runner.example.com/tower-hook"
+              hint="Required for webhook delivery. Must be a public HTTPS URL on port 443."
+              value={policyWebhookUrl}
+              onChange={(e) => setPolicyWebhookUrl(e.target.value)}
+            />
+          )}
 
-          <Input
-            label="Dedicated mailbox address"
-            type="email"
-            placeholder="agent@flycockpit.app"
-            hint="Optional existing Tower mailbox bound to this agent. Leave blank to unbind."
-            value={policyMailboxAddress}
-            onChange={(e) => setPolicyMailboxAddress(e.target.value)}
-          />
+          <Disclosure
+            key={policyAgent?.id ?? "policy-mailbox"}
+            label="Dedicated mailbox"
+            summary={policyMailboxAddress.trim() || "None"}
+            defaultOpen={Boolean(policyMailboxAddress.trim())}
+          >
+            <Input
+              label="Dedicated mailbox address"
+              type="email"
+              placeholder="agent@flycockpit.app"
+              hint="Optional existing Tower mailbox bound to this agent. Clear the field to unbind."
+              value={policyMailboxAddress}
+              onChange={(e) => setPolicyMailboxAddress(e.target.value)}
+            />
+          </Disclosure>
         </form>
       </Modal>
     </div>

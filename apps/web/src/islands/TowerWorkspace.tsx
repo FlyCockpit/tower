@@ -2346,10 +2346,12 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paused }),
     });
-    if (res.ok) {
-      await refreshAgentsSlice();
-      notify(paused ? "Agent kill-switch engaged (paused)." : "Agent resumed.");
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errData?.error ?? "Couldn't update agent status. Refresh and try again.");
     }
+    await refreshAgentsSlice();
+    notify(paused ? "Agent paused." : "Agent resumed.");
   }
 
   async function handleCreateAgent(input: {
@@ -2363,10 +2365,15 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     });
-    if (res.ok) {
-      await refreshAgentsSlice();
-      notify(`Created @${input.handle}. Add it to a channel to grant access.`);
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(
+        errData?.error ??
+          "Couldn't create agent identity. Check that the handle is unique and try again.",
+      );
     }
+    await refreshAgentsSlice();
+    notify(`Created @${input.handle}. Add it to a channel to grant access.`);
   }
 
   async function handleCreateMeeting(title: string, channelId?: string) {
@@ -3108,6 +3115,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       agents={workspace.agents}
                       onTogglePause={handleToggleAgentPause}
                       onCreateAgent={handleCreateAgent}
+                      onNotify={notify}
                     />
                   ) : section === "calendar" || section === "meetings" ? (
                     <CalendarMeetingsView

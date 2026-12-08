@@ -189,20 +189,21 @@ export function PrincipalAutocomplete({
               setOpen(false);
             }
           }}
-          className="min-h-11 w-full rounded-lg border border-input bg-background py-2 pr-9 pl-9 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm"
+          className="min-h-11 w-full rounded-lg border border-input bg-background py-2 pr-11 pl-9 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm"
         />
         {(query || value) && !disabled ? (
           <button
             type="button"
             aria-label="Clear selection"
+            title="Clear selection"
             onMouseDown={(e) => {
               e.preventDefault();
               handleClear();
             }}
             onClick={handleClear}
-            className="absolute right-1 inline-flex min-h-9 min-w-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            className="absolute right-0 inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
-            <X className="size-3.5" aria-hidden="true" />
+            <X className="size-4" aria-hidden="true" />
           </button>
         ) : null}
       </div>
