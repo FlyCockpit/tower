@@ -317,11 +317,15 @@ async function waitForBodyText(needle, label = `body text "${needle}"`) {
 }
 
 async function switchWorkspaceSection(sectionTitle) {
-  ab([
-    "click",
-    `aside[aria-label="Primary navigation"] a[title="${sectionTitle}"], aside[aria-label="Primary navigation"] button[title="${sectionTitle}"]`,
-  ]);
-  await sleep(150);
+  const selector = `aside[aria-label="Primary navigation"] a[title="${sectionTitle}"], aside[aria-label="Primary navigation"] button[title="${sectionTitle}"]`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    ab(["click", selector]);
+    await sleep(200);
+    const isCurrent = abEval(
+      `document.querySelector(${JSON.stringify(selector)})?.getAttribute("aria-current") === "page"`,
+    );
+    if (isCurrent) return;
+  }
 }
 
 async function startWranglerServer(port, inspectorPort, persistDir) {
@@ -510,11 +514,12 @@ async function runScenario1(baseUrl) {
   const loginUrl = ab(["get", "url"]);
   assert(loginUrl.includes("/login"), `Expected browser URL to include /login, got ${loginUrl}`);
 
-  // Wait for Astro island hydration before clicking Operator Bootstrap tab
+  // Wait for Astro island hydration and /api/v1/auth/status check before clicking Operator Bootstrap tab
   await waitForCondition('Boolean(document.querySelector("astro-island:not([ssr])"))', {
     timeoutMs: 10_000,
     label: "login island hydration",
   });
+  await waitForBodyText("Operator Bootstrap", "Operator Bootstrap tab after auth status check");
   ab(["find", "role", "tab", "click", "--name", "Operator Bootstrap"]);
   await waitForCondition('Boolean(document.querySelector("#bootstrap-secret"))', {
     label: "Operator Bootstrap form fields",

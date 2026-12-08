@@ -11,6 +11,7 @@ import {
   Fingerprint,
   Mail,
   Moon,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Sun,
@@ -104,6 +105,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
           message: "No invitation token was provided in this link.",
         },
   );
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -134,11 +136,14 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
     let cancelled = false;
 
     async function hydrateBrandingAndInvite() {
+      const trimmedToken = token.trim();
+      if (trimmedToken) {
+        setLoadState({ status: "loading" });
+      }
       const brandingPromise = fetch("/api/v1/branding", {
         headers: { Accept: "application/json" },
       }).catch(() => null);
 
-      const trimmedToken = token.trim();
       const invitePromise = trimmedToken
         ? fetch(`/api/v1/auth/invite/${encodeURIComponent(trimmedToken)}`, {
             headers: { Accept: "application/json" },
@@ -214,7 +219,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, reloadNonce]);
 
   function toggleTheme() {
     const next = !dark;
@@ -526,7 +531,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
   const cardLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/auth.webp";
 
   return (
-    <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
+    <div className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background">
       {/* Top minimal bar */}
       <header className="mx-auto flex w-full max-w-md items-center justify-between gap-3">
         <a
@@ -547,6 +552,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
           variant="ghost"
           size="icon-touch"
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
           onClick={toggleTheme}
         >
           {dark ? (
@@ -559,7 +565,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
 
       {/* Centered Invitation Acceptance Card */}
       <div className="mx-auto my-6 w-full max-w-md">
-        <Card className="p-6 shadow-md sm:p-7">
+        <Card className="p-6 shadow-xs sm:p-7 dark:shadow-none">
           {loadState.status === "loading" ? (
             <div className="space-y-3 py-6 text-center">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-accent text-primary">
@@ -589,10 +595,26 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                 </h1>
                 <p className="text-sm text-muted-foreground">{loadState.message}</p>
               </div>
-              <div className="pt-2">
+              <div className="flex flex-col gap-2 pt-2">
+                {loadState.code === "failed" ? (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="touch"
+                    className="w-full"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-4" aria-hidden="true" />
+                    <span>Try Again</span>
+                  </Button>
+                ) : null}
                 <a
                   href="/login"
-                  className="inline-flex min-h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-xs transition-colors duration-150 hover:opacity-92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  className={
+                    loadState.code === "failed"
+                      ? "inline-flex min-h-11 w-full items-center justify-center rounded-lg border border-input bg-background px-4 text-sm font-medium text-foreground no-underline transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      : "inline-flex min-h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground no-underline shadow-xs transition-colors duration-150 hover:opacity-92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:shadow-none"
+                  }
                 >
                   Go to Sign In
                 </a>
@@ -600,8 +622,13 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
             </div>
           ) : mfaEnrollStep ? (
             <div className="space-y-5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex min-w-0 items-start gap-3">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="warning" className="whitespace-nowrap">
+                    MFA Required
+                  </Badge>
+                </div>
+                <div className="flex items-start gap-3">
                   <div className="mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent text-primary">
                     <ShieldCheck className="size-5" aria-hidden="true" />
                   </div>
@@ -615,9 +642,6 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                     </p>
                   </div>
                 </div>
-                <Badge tone="warning" className="shrink-0 whitespace-nowrap">
-                  MFA Required
-                </Badge>
               </div>
 
               {errorMessage ? (
@@ -796,10 +820,10 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
 
                   <div className="border-t border-border pt-3 text-center">
                     <a
-                      href="/#settings"
+                      href="/settings/security"
                       className="inline-flex min-h-11 items-center justify-center rounded-lg px-3 text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                     >
-                      Or complete MFA setup in Security Settings
+                      Or complete two-factor setup in Security Settings
                     </a>
                   </div>
                 </div>
@@ -808,8 +832,18 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
           ) : (
             <div className="space-y-5">
               {/* Header */}
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex min-w-0 items-start gap-3">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="primary" className="whitespace-nowrap">
+                    {formatRoleLabel(loadState.invite.role)}
+                  </Badge>
+                  {loadState.invite.mfaRequired ? (
+                    <Badge tone="warning" className="whitespace-nowrap">
+                      MFA Required
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex items-start gap-3">
                   <img
                     src={cardLogoSrc}
                     alt=""
@@ -827,16 +861,6 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                     </p>
                   </div>
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Badge tone="primary" className="whitespace-nowrap">
-                    {formatRoleLabel(loadState.invite.role)}
-                  </Badge>
-                  {loadState.invite.mfaRequired ? (
-                    <Badge tone="warning" className="whitespace-nowrap">
-                      MFA Required
-                    </Badge>
-                  ) : null}
-                </div>
               </div>
 
               {/* Invitation Metadata */}
@@ -847,17 +871,6 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                     <p className="text-muted-foreground">Invited account email</p>
                     <p className="truncate font-mono text-sm font-medium text-foreground">
                       {loadState.invite.email}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <ShieldCheck className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-muted-foreground">
-                      Assigned role:{" "}
-                      <strong className="font-medium text-foreground">
-                        {formatRoleLabel(loadState.invite.role)}
-                      </strong>
                     </p>
                   </div>
                 </div>
@@ -928,6 +941,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                       variant="ghost"
                       size="icon-touch"
                       aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
                       className="absolute end-0 text-muted-foreground"
                       onClick={() => setShowPassword((v) => !v)}
                     >
@@ -939,8 +953,9 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                     </Button>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Use at least 12 characters. You can enroll a Passkey or Authenticator App after
-                    signing in.
+                    {loadState.invite.mfaRequired
+                      ? "Use at least 12 characters. You'll set up two-factor verification in the next step."
+                      : "Use at least 12 characters. You can add a passkey or authenticator app later in Security Settings."}
                   </p>
                 </div>
 
@@ -962,7 +977,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
                   value={recoveryEmail}
                   onChange={(e) => setRecoveryEmail(e.target.value)}
                   placeholder="you.backup@external-domain.com"
-                  hint="Optional external address for password resets and Email OTP 2FA (must differ from your workspace email)."
+                  hint="Used for password resets and email verification codes. Must differ from your workspace email."
                 />
 
                 <Button
@@ -983,7 +998,7 @@ export function InviteAcceptView({ token, appName = "Cockpit Tower" }: InviteAcc
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-md text-center text-xs text-muted-foreground">
-        <p>Invite-only workspace onboarding · Single-use SHA-256 hashed invitation token.</p>
+        <p>Invite-only workspace · One-time invitation link.</p>
       </footer>
     </div>
   );

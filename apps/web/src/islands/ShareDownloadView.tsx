@@ -1,16 +1,17 @@
 import type { FileSharePublicMetadataView } from "@tower/contracts";
-import { Badge, Button, Card, cn, Input } from "@tower/ui";
+import { Badge, Button, Card, cn, Disclosure } from "@tower/ui";
 import {
   Check,
-  ChevronDown,
   Clock,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   HardDrive,
   Lock,
   Moon,
-  ShieldCheck,
+  RefreshCw,
   Sun,
   XCircle,
 } from "lucide-react";
@@ -59,10 +60,11 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
         },
   );
   const [passcode, setPasscode] = useState("");
+  const [showPasscode, setShowPasscode] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [checksumOpen, setChecksumOpen] = useState(false);
   const [copiedChecksum, setCopiedChecksum] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
@@ -154,7 +156,7 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, reloadNonce]);
 
   function toggleTheme() {
     const next = !dark;
@@ -264,6 +266,7 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
           variant="ghost"
           size="icon-touch"
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
           onClick={toggleTheme}
         >
           {dark ? (
@@ -333,9 +336,24 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
                 <p className="text-xs text-muted-foreground">
                   {loadState.kind === "expired" || loadState.kind === "revoked"
                     ? "This file is no longer available and has been removed from storage. Ask the sender to share a new link if you still need it."
-                    : "Verify that you copied the full link from your email, or ask the sender for a new download link."}
+                    : loadState.kind === "error"
+                      ? "Check your connection and try loading this shared file again."
+                      : "Verify that you copied the full link from your email, or ask the sender for a new download link."}
                 </p>
               </div>
+              {loadState.kind === "error" ? (
+                <div className="pt-1">
+                  <Button
+                    variant="primary"
+                    size="touch"
+                    className="w-full"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-4" aria-hidden="true" />
+                    <span>Try Again</span>
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="space-y-5">
@@ -388,64 +406,105 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
                 </div>
 
                 {/* Collapsible SHA-256 integrity verification */}
-                <div className="border-t border-border pt-2">
-                  <button
-                    type="button"
-                    aria-expanded={checksumOpen}
-                    onClick={() => setChecksumOpen((prev) => !prev)}
-                    className="inline-flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <ShieldCheck className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                      <span>SHA-256 checksum</span>
-                    </span>
-                    <ChevronDown
-                      className={cn(
-                        "size-4 shrink-0 transition-transform duration-150",
-                        checksumOpen && "rotate-180",
-                      )}
-                      aria-hidden="true"
-                    />
-                  </button>
-                  {checksumOpen ? (
-                    <div className="mt-1.5 flex items-start justify-between gap-2 rounded-lg border border-border bg-card p-2.5">
-                      <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
-                        {loadState.share.sha256}
-                      </code>
-                      <Button
-                        variant="ghost"
-                        size="icon-touch"
-                        aria-label="Copy SHA-256 checksum"
-                        onClick={() => void handleCopyChecksum(loadState.share.sha256)}
-                      >
-                        {copiedChecksum ? (
+                <Disclosure
+                  label="File verification (SHA-256)"
+                  className="bg-background/60"
+                  contentClassName="space-y-2.5"
+                >
+                  <code className="block break-all select-all rounded-md border border-border/70 bg-card px-2.5 py-2 font-mono text-xs text-foreground">
+                    {loadState.share.sha256}
+                  </code>
+                  <div className="flex items-center justify-end">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="touch"
+                      aria-label={
+                        copiedChecksum ? "SHA-256 checksum copied" : "Copy SHA-256 checksum"
+                      }
+                      title={copiedChecksum ? "Copied" : "Copy SHA-256 checksum"}
+                      onClick={() => void handleCopyChecksum(loadState.share.sha256)}
+                    >
+                      {copiedChecksum ? (
+                        <>
                           <Check className="size-4 text-state-success" aria-hidden="true" />
-                        ) : (
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
                           <Copy className="size-4" aria-hidden="true" />
-                        )}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
+                          <span>Copy checksum</span>
+                        </>
+                      )}
+                    </Button>
+                    <span className="sr-only" aria-live="polite">
+                      {copiedChecksum ? "SHA-256 checksum copied to clipboard." : ""}
+                    </span>
+                  </div>
+                </Disclosure>
               </div>
 
               {/* Download Control */}
               {loadState.share.hasPasscode ? (
                 <form onSubmit={handlePasscodeDownload} className="space-y-3" noValidate>
-                  <Input
-                    label="Passcode"
-                    type="password"
-                    value={passcode}
-                    onChange={(e) => {
-                      setPasscode(e.target.value);
-                      if (downloadError) setDownloadError(null);
-                    }}
-                    placeholder="Enter passcode to unlock download"
-                    autoComplete="current-password"
-                    error={downloadError ?? undefined}
-                    disabled={downloading}
-                    className="text-base md:text-sm"
-                  />
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="share-passcode"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Passcode
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        id="share-passcode"
+                        type={showPasscode ? "text" : "password"}
+                        value={passcode}
+                        onChange={(e) => {
+                          setPasscode(e.target.value);
+                          if (downloadError) setDownloadError(null);
+                        }}
+                        placeholder="Enter passcode to unlock download"
+                        autoComplete="off"
+                        aria-invalid={downloadError ? true : undefined}
+                        aria-describedby={
+                          downloadError ? "share-passcode-error" : "share-passcode-hint"
+                        }
+                        disabled={downloading}
+                        className={cn(
+                          "min-h-11 w-full rounded-lg border border-input bg-background pe-12 ps-3 text-base text-foreground placeholder:text-muted-foreground transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
+                          downloadError && "border-destructive focus-visible:outline-destructive",
+                        )}
+                      />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-touch"
+                        aria-label={showPasscode ? "Hide passcode" : "Show passcode"}
+                        title={showPasscode ? "Hide passcode" : "Show passcode"}
+                        className="absolute end-0 min-h-11 min-w-11 text-muted-foreground"
+                        onClick={() => setShowPasscode((v) => !v)}
+                      >
+                        {showPasscode ? (
+                          <EyeOff className="size-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="size-4" aria-hidden="true" />
+                        )}
+                      </Button>
+                    </div>
+                    {downloadError ? (
+                      <p
+                        id="share-passcode-error"
+                        role="alert"
+                        className="text-xs font-medium text-destructive"
+                      >
+                        {downloadError}
+                      </p>
+                    ) : (
+                      <p id="share-passcode-hint" className="text-xs text-muted-foreground">
+                        Enter the passcode shared by the sender.
+                      </p>
+                    )}
+                  </div>
                   <Button
                     type="submit"
                     variant="primary"
@@ -467,10 +526,6 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
                   <span>Download File</span>
                 </a>
               )}
-
-              <p className="text-center text-xs text-muted-foreground">
-                Served securely by Cockpit Tower · Never auto-executed in browser.
-              </p>
             </div>
           )}
         </Card>
@@ -478,7 +533,7 @@ export function ShareDownloadView({ token, appName = "Cockpit Tower" }: ShareDow
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-lg text-center text-xs text-muted-foreground">
-        <p>Direct file download · No Cockpit Tower account required.</p>
+        <p>Direct download · Files save to your device without requiring an account.</p>
       </footer>
     </div>
   );

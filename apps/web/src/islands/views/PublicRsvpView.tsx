@@ -1,5 +1,5 @@
 import { type RsvpResponseInput, rsvpResponseSchema } from "@tower/contracts";
-import { Badge, Button, Card, cn, Textarea } from "@tower/ui";
+import { Badge, Button, Card, cn, Disclosure, Textarea } from "@tower/ui";
 import {
   AlertTriangle,
   Calendar,
@@ -9,6 +9,7 @@ import {
   HelpCircle,
   MapPin,
   Moon,
+  RefreshCw,
   ShieldCheck,
   Sun,
   User,
@@ -161,7 +162,9 @@ export function PublicRsvpView({
     return null;
   });
   const [loading, setLoading] = useState(!initialInvitation && token.trim().length > 0);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [note, setNote] = useState("");
+  const [noteOpen, setNoteOpen] = useState(false);
   const [submittingStatus, setSubmittingStatus] = useState<RsvpStatus | null>(null);
   const [confirmedStatus, setConfirmedStatus] = useState<RsvpStatus | null>(
     initialInvitation?.currentStatus ?? null,
@@ -269,7 +272,7 @@ export function PublicRsvpView({
     return () => {
       cancelled = true;
     };
-  }, [initialInvitation, token]);
+  }, [initialInvitation, token, reloadNonce]);
 
   function toggleTheme() {
     const next = !dark;
@@ -339,7 +342,7 @@ export function PublicRsvpView({
   const statusMeta = confirmedStatus ? getStatusMeta(confirmedStatus) : null;
 
   return (
-    <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
+    <div className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background">
       {/* Top minimal FlyCockpit bar */}
       <header className="mx-auto flex w-full max-w-lg items-center justify-between gap-3">
         <a
@@ -359,6 +362,7 @@ export function PublicRsvpView({
           variant="ghost"
           size="icon-touch"
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
           onClick={toggleTheme}
         >
           {dark ? (
@@ -371,7 +375,7 @@ export function PublicRsvpView({
 
       {/* Centered RSVP Card */}
       <div className="mx-auto my-6 w-full max-w-lg">
-        <Card className="p-5 shadow-md sm:p-7">
+        <Card className="p-5 shadow-xs sm:p-7 dark:shadow-none">
           {loading ? (
             <div className="space-y-4 py-4 text-center">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted text-primary">
@@ -419,30 +423,43 @@ export function PublicRsvpView({
                 <p className="text-xs text-muted-foreground">
                   {loadError?.kind === "expired"
                     ? "Ask the organizer to resend the invitation if you still need to respond."
-                    : "Check that you copied the full invitation link or ask the organizer for a new one."}
+                    : loadError?.kind === "error"
+                      ? "Check your connection and try loading the invitation again."
+                      : "Check that you copied the full invitation link or ask the organizer for a new one."}
                 </p>
               </div>
+              {loadError?.kind === "error" ? (
+                <div className="pt-1">
+                  <Button
+                    variant="primary"
+                    size="touch"
+                    className="w-full"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-4" aria-hidden="true" />
+                    <span>Try Again</span>
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-4">
               {/* Event Heading + Organizer Auth Status */}
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Badge tone="primary">
                     <Calendar className="size-3.5" aria-hidden="true" />
                     <span>Calendar Invitation</span>
                   </Badge>
                   {invitation.organizerAuthAligned ? (
-                    <Badge tone="success">
+                    <Badge
+                      tone="success"
+                      title="Verified via sender domain authentication (DMARC & DKIM)"
+                    >
                       <ShieldCheck className="size-3.5" aria-hidden="true" />
-                      <span>DMARC / DKIM Aligned</span>
+                      <span>Verified sender</span>
                     </Badge>
-                  ) : (
-                    <Badge tone="warning">
-                      <AlertTriangle className="size-3.5" aria-hidden="true" />
-                      <span>Organizer Unverified</span>
-                    </Badge>
-                  )}
+                  ) : null}
                 </div>
 
                 <div>
@@ -456,7 +473,7 @@ export function PublicRsvpView({
                 </div>
               </div>
 
-              {/* Explicit Unverified Organizer Warning */}
+              {/* Single Plain-English Unverified Sender Notice */}
               {!invitation.organizerAuthAligned ? (
                 <div
                   role="note"
@@ -467,19 +484,18 @@ export function PublicRsvpView({
                     aria-hidden="true"
                   />
                   <div className="min-w-0 space-y-0.5">
-                    <p className="font-semibold text-state-warning">
-                      Organizer identity is unverified
-                    </p>
+                    <p className="font-semibold text-state-warning">Sender could not be verified</p>
                     <p className="text-muted-foreground">
-                      Organizer identity is unverified unless DMARC and DKIM align with the sending
-                      domain. Verify the sender and any links before accepting.
+                      This invitation did not pass domain verification for the organizer&apos;s
+                      email address. Confirm you recognize the sender before accepting or opening
+                      links.
                     </p>
                   </div>
                 </div>
               ) : null}
 
               {/* Event Metadata Summary */}
-              <div className="space-y-3 rounded-xl border border-border bg-muted/35 p-4 text-sm">
+              <div className="space-y-2.5 rounded-xl border border-border bg-muted/35 p-3.5 text-sm">
                 <div className="flex items-start gap-3">
                   <Clock className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
                   <div className="min-w-0 flex-1">
@@ -514,8 +530,8 @@ export function PublicRsvpView({
                 ) : null}
 
                 {safeVideoHref ? (
-                  <div className="flex items-start gap-3">
-                    <Video className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <div className="flex items-center gap-3">
+                    <Video className="size-4 shrink-0 text-primary" aria-hidden="true" />
                     <div className="min-w-0 flex-1">
                       <a
                         href={safeVideoHref}
@@ -523,7 +539,7 @@ export function PublicRsvpView({
                         rel={isExternalVideo ? "noopener noreferrer" : undefined}
                         className="inline-flex min-h-11 items-center gap-1.5 break-all rounded-md text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                       >
-                        <span>Join Tower Video Meeting</span>
+                        <span>Join Video Meeting</span>
                         <ExternalLink className="size-3.5 shrink-0" aria-hidden="true" />
                       </a>
                     </div>
@@ -601,7 +617,7 @@ export function PublicRsvpView({
                         className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-primary px-3.5 text-sm font-medium text-primary-foreground shadow-xs transition-colors duration-150 hover:opacity-92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                       >
                         <Video className="size-4" aria-hidden="true" />
-                        <span>Open Video Room</span>
+                        <span>Join Video Meeting</span>
                       </a>
                     ) : null}
                     <Button
@@ -610,6 +626,7 @@ export function PublicRsvpView({
                       className="flex-1"
                       onClick={() => {
                         setNote(confirmedNote);
+                        setNoteOpen(confirmedNote.trim().length > 0);
                         setConfirmedStatus(null);
                       }}
                     >
@@ -618,24 +635,12 @@ export function PublicRsvpView({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <Textarea
-                      label="Optional note for the organizer"
-                      placeholder="e.g., Joining 5 minutes late, or requesting slides ahead of time."
-                      maxLength={500}
-                      value={note}
-                      onChange={(e) => setNote(e.target.value)}
-                      disabled={loading || submittingStatus !== null}
-                      hint={`${note.length} / 500 characters`}
-                    />
-                  </div>
-
+                <div className="space-y-3.5">
                   <fieldset className="space-y-2">
                     <legend className="text-xs font-medium text-foreground">
                       Will you attend?
                     </legend>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 sm:gap-2.5">
                       <Button
                         variant="primary"
                         size="touch"
@@ -668,6 +673,23 @@ export function PublicRsvpView({
                       </Button>
                     </div>
                   </fieldset>
+
+                  <Disclosure
+                    label="Add a note for the organizer"
+                    summary={note.trim() ? "Note added" : "Optional"}
+                    open={noteOpen}
+                    onOpenChange={setNoteOpen}
+                  >
+                    <Textarea
+                      label="Note for the organizer"
+                      placeholder="e.g., Joining 5 minutes late, or requesting slides ahead of time."
+                      maxLength={500}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      disabled={loading || submittingStatus !== null}
+                      hint={`${note.length} / 500 characters`}
+                    />
+                  </Disclosure>
                 </div>
               )}
             </div>
@@ -677,7 +699,7 @@ export function PublicRsvpView({
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-lg text-center text-xs text-muted-foreground">
-        <p>Session-less one-time RSVP page · No Cockpit Tower sign-in required.</p>
+        <p>One-time RSVP link · No account required.</p>
       </footer>
     </div>
   );

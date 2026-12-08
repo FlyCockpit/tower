@@ -5,7 +5,7 @@ import {
   type GuestMeetingState,
   transition,
 } from "@tower/contracts";
-import { Badge, Button, Card, cn, Input, Select } from "@tower/ui";
+import { Badge, Button, Card, cn, Disclosure, Input, Select } from "@tower/ui";
 import {
   AlertCircle,
   Clock,
@@ -921,7 +921,7 @@ export function GuestMeetingView({
 
   return (
     <div
-      className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8"
+      className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background"
       data-meeting-state={meetingState}
     >
       {/* Top minimal FlyCockpit bar */}
@@ -944,23 +944,19 @@ export function GuestMeetingView({
           />
           <span className="truncate">{appName}</span>
         </a>
-        <div className="flex items-center gap-2">
-          <Badge tone="info" className="hidden sm:inline-flex">
-            Cloudflare Realtime
-          </Badge>
-          <Button
-            variant="ghost"
-            size="icon-touch"
-            aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
-            onClick={toggleTheme}
-          >
-            {dark ? (
-              <Sun className="size-4" aria-hidden="true" />
-            ) : (
-              <Moon className="size-4" aria-hidden="true" />
-            )}
-          </Button>
-        </div>
+        <Button
+          variant="ghost"
+          size="icon-touch"
+          aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
+          onClick={toggleTheme}
+        >
+          {dark ? (
+            <Sun className="size-4" aria-hidden="true" />
+          ) : (
+            <Moon className="size-4" aria-hidden="true" />
+          )}
+        </Button>
       </header>
 
       {/* Main Meeting Card */}
@@ -972,7 +968,7 @@ export function GuestMeetingView({
       >
         {/* STATE: LOADING */}
         {meetingState === "loading" ? (
-          <Card className="mx-auto max-w-lg p-6 text-center shadow-md sm:p-8">
+          <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-4">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-border bg-muted/50 text-primary">
                 <Video className="size-7" aria-hidden="true" />
@@ -992,7 +988,7 @@ export function GuestMeetingView({
 
         {/* STATE: ERROR (recoverable metadata load failure) */}
         {meetingState === "error" ? (
-          <Card className="mx-auto max-w-lg p-6 text-center shadow-md sm:p-8">
+          <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-4">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-destructive/30 bg-destructive/10 text-destructive">
                 <AlertCircle className="size-7" aria-hidden="true" />
@@ -1012,7 +1008,7 @@ export function GuestMeetingView({
                 onClick={() => setReloadNonce((n) => n + 1)}
               >
                 <RefreshCw className="size-4" aria-hidden="true" />
-                <span>Retry</span>
+                <span>Try Again</span>
               </Button>
             </div>
           </Card>
@@ -1020,7 +1016,7 @@ export function GuestMeetingView({
 
         {/* STATE: GREENROOM / JOINING */}
         {meetingState === "greenroom" || meetingState === "joining" ? (
-          <Card className="p-5 shadow-md sm:p-7">
+          <Card className="p-5 shadow-xs sm:p-7 dark:shadow-none">
             <div className="space-y-5">
               {/* Room Header + Security Badges */}
               <div className="space-y-2.5 border-b border-border pb-4">
@@ -1072,10 +1068,6 @@ export function GuestMeetingView({
                       <span>Passcode required</span>
                     </Badge>
                   ) : null}
-                  <Badge tone="neutral">
-                    <Lock className="size-3.5" aria-hidden="true" />
-                    <span>Cloudflare Realtime · Managed TURN</span>
-                  </Badge>
                 </div>
               </div>
 
@@ -1117,7 +1109,7 @@ export function GuestMeetingView({
                 </div>
               ) : null}
 
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-12 md:gap-6">
                 {/* Camera Preview & Mute Controls */}
                 <div className="space-y-3 md:col-span-7">
                   <div className="relative flex aspect-video w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-border bg-muted/50 p-4 text-center">
@@ -1149,7 +1141,7 @@ export function GuestMeetingView({
                   </div>
 
                   {/* Quick Pre-Join Media Toggles */}
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="grid grid-cols-2 gap-2">
                     <Button
                       variant={micMuted ? "destructive" : "outline"}
                       size="touch"
@@ -1178,7 +1170,7 @@ export function GuestMeetingView({
                       ) : (
                         <Video className="size-4" aria-hidden="true" />
                       )}
-                      <span>{camMuted ? "Turn Camera On" : "Turn Camera Off"}</span>
+                      <span>{camMuted ? "Start Camera" : "Stop Camera"}</span>
                     </Button>
                   </div>
                 </div>
@@ -1224,44 +1216,50 @@ export function GuestMeetingView({
                       />
                     ) : null}
 
-                    <Select
-                      label="Microphone"
-                      disabled={busy}
-                      value={selectedMic}
-                      onChange={(e) => setSelectedMic(e.target.value)}
+                    <Disclosure
+                      label="Audio & video devices"
+                      summary={selectedMicLabel}
+                      contentClassName="space-y-3"
                     >
-                      {audioInputs.map((device) => (
-                        <option key={device.deviceId} value={device.deviceId}>
-                          {device.label}
-                        </option>
-                      ))}
-                    </Select>
+                      <Select
+                        label="Microphone"
+                        disabled={busy}
+                        value={selectedMic}
+                        onChange={(e) => setSelectedMic(e.target.value)}
+                      >
+                        {audioInputs.map((device) => (
+                          <option key={device.deviceId} value={device.deviceId}>
+                            {device.label}
+                          </option>
+                        ))}
+                      </Select>
 
-                    <Select
-                      label="Camera"
-                      disabled={busy}
-                      value={selectedCam}
-                      onChange={(e) => setSelectedCam(e.target.value)}
-                    >
-                      {videoInputs.map((device) => (
-                        <option key={device.deviceId} value={device.deviceId}>
-                          {device.label}
-                        </option>
-                      ))}
-                    </Select>
+                      <Select
+                        label="Camera"
+                        disabled={busy}
+                        value={selectedCam}
+                        onChange={(e) => setSelectedCam(e.target.value)}
+                      >
+                        {videoInputs.map((device) => (
+                          <option key={device.deviceId} value={device.deviceId}>
+                            {device.label}
+                          </option>
+                        ))}
+                      </Select>
 
-                    <Select
-                      label="Speaker output"
-                      disabled={busy}
-                      value={selectedSpeaker}
-                      onChange={(e) => setSelectedSpeaker(e.target.value)}
-                    >
-                      {audioOutputs.map((device) => (
-                        <option key={device.deviceId} value={device.deviceId}>
-                          {device.label}
-                        </option>
-                      ))}
-                    </Select>
+                      <Select
+                        label="Speaker output"
+                        disabled={busy}
+                        value={selectedSpeaker}
+                        onChange={(e) => setSelectedSpeaker(e.target.value)}
+                      >
+                        {audioOutputs.map((device) => (
+                          <option key={device.deviceId} value={device.deviceId}>
+                            {device.label}
+                          </option>
+                        ))}
+                      </Select>
+                    </Disclosure>
                   </div>
 
                   <div className="space-y-2 pt-1">
@@ -1282,7 +1280,7 @@ export function GuestMeetingView({
                       </span>
                     </Button>
                     <p className="text-center text-xs text-muted-foreground">
-                      No account required. Audio: {selectedMicLabel}.
+                      No account required. You can change devices before or during the call.
                     </p>
                   </div>
                 </form>
@@ -1293,7 +1291,7 @@ export function GuestMeetingView({
 
         {/* STATE: WAITING ROOM */}
         {meetingState === "waiting_room" ? (
-          <Card className="mx-auto max-w-lg p-6 shadow-md sm:p-8">
+          <Card className="mx-auto max-w-lg p-6 shadow-xs sm:p-8 dark:shadow-none">
             <div className="space-y-5 text-center">
               <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-primary/25 bg-accent text-primary">
                 <Clock className="size-7" aria-hidden="true" />
@@ -1349,7 +1347,7 @@ export function GuestMeetingView({
               {/* Adjust pre-join mute state while waiting */}
               <div className="rounded-xl border border-border bg-muted/35 p-4 text-left">
                 <p className="text-xs font-medium text-foreground">Your join preferences</p>
-                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="mt-3 grid grid-cols-2 gap-2">
                   <Button
                     variant={micMuted ? "destructive" : "outline"}
                     size="touch"
@@ -1362,7 +1360,7 @@ export function GuestMeetingView({
                     ) : (
                       <Mic className="size-4" aria-hidden="true" />
                     )}
-                    <span>{micMuted ? "Mic Muted" : "Mic On"}</span>
+                    <span>{micMuted ? "Unmute Mic" : "Mute Mic"}</span>
                   </Button>
                   <Button
                     variant={camMuted ? "destructive" : "outline"}
@@ -1376,7 +1374,7 @@ export function GuestMeetingView({
                     ) : (
                       <Video className="size-4" aria-hidden="true" />
                     )}
-                    <span>{camMuted ? "Camera Off" : "Camera On"}</span>
+                    <span>{camMuted ? "Start Camera" : "Stop Camera"}</span>
                   </Button>
                 </div>
               </div>
@@ -1398,9 +1396,9 @@ export function GuestMeetingView({
           </Card>
         ) : null}
 
-        {/* STATE: ADMITTED (Live Cloudflare RealtimeKit WebRTC or Honest Preview Fallback) */}
+        {/* STATE: ADMITTED (Live WebRTC or Local Preview Fallback) */}
         {meetingState === "admitted_preview" ? (
-          <Card className="overflow-hidden border-primary/35 shadow-md">
+          <Card className="overflow-hidden border-primary/35 shadow-xs dark:shadow-none">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-3 sm:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <Badge
@@ -1415,14 +1413,14 @@ export function GuestMeetingView({
                   }
                 >
                   {rtkConnected
-                    ? "Room Admitted · RealtimeKit Live"
+                    ? "Connected · Live"
                     : rtk.connectionState === "connecting"
-                      ? "Room Admitted · Connecting WebRTC…"
+                      ? "Connecting…"
                       : rtk.connectionState === "error"
-                        ? "Room Admitted · WebRTC Connection Error"
+                        ? "Connection interrupted"
                         : liveMediaToken
-                          ? "Room Admitted · Media Token Ready"
-                          : "Room Admitted · Local Preview Only (RealtimeKit credentials not configured)"}
+                          ? "Connecting to room…"
+                          : "Local Preview Mode"}
                 </Badge>
                 <h1 className="truncate text-sm font-semibold text-foreground">{room.title}</h1>
               </div>
@@ -1651,7 +1649,7 @@ export function GuestMeetingView({
                       <Badge tone="success">Connected</Badge>
                     </div>
                     <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
-                      Waiting for other participants to join the Cloudflare RealtimeKit room.
+                      Waiting for other participants to join.
                     </p>
                   </div>
                 )
@@ -1668,16 +1666,14 @@ export function GuestMeetingView({
                     <Badge tone="neutral">
                       <Volume2 className="size-3" aria-hidden="true" />
                       <span>
-                        {rtk.connectionState === "connecting"
-                          ? "Connecting WebRTC…"
-                          : "Preview mode"}
+                        {rtk.connectionState === "connecting" ? "Connecting…" : "Preview mode"}
                       </span>
                     </Badge>
                   </div>
                   <p className="mt-2 max-w-xs text-[11px] text-muted-foreground">
                     {rtk.connectionState === "connecting"
-                      ? "Establishing Cloudflare RealtimeKit WebRTC media transport…"
-                      : "Remote participant audio and video streams require Cloudflare RealtimeKit credentials on the Worker."}
+                      ? "Connecting to the meeting room…"
+                      : "Live audio and video are not enabled on this server yet. You are viewing a local camera preview."}
                   </p>
                 </div>
               )}
@@ -1703,7 +1699,7 @@ export function GuestMeetingView({
                 ) : (
                   <Mic className="size-4" aria-hidden="true" />
                 )}
-                <span>{effectiveMicMuted ? "Unmute" : "Mute"}</span>
+                <span>{effectiveMicMuted ? "Unmute Mic" : "Mute Mic"}</span>
               </Button>
               <Button
                 variant={effectiveCamMuted ? "destructive" : "outline"}
@@ -1724,7 +1720,7 @@ export function GuestMeetingView({
                 ) : (
                   <Video className="size-4" aria-hidden="true" />
                 )}
-                <span>{effectiveCamMuted ? "Camera Off" : "Camera On"}</span>
+                <span>{effectiveCamMuted ? "Start Camera" : "Stop Camera"}</span>
               </Button>
               <Button
                 variant={effectiveSharing ? "primary" : "outline"}
@@ -1751,7 +1747,7 @@ export function GuestMeetingView({
 
         {/* TERMINAL STATE: DENIED */}
         {meetingState === "denied" ? (
-          <Card className="mx-auto max-w-md border-destructive/30 p-6 text-center shadow-md sm:p-7">
+          <Card className="mx-auto max-w-md border-destructive/30 p-6 text-center shadow-xs sm:p-7 dark:shadow-none">
             <div role="alert" className="space-y-4">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-destructive/12 text-destructive">
                 <ShieldAlert className="size-6" aria-hidden="true" />
@@ -1771,7 +1767,7 @@ export function GuestMeetingView({
 
         {/* TERMINAL STATE: ENDED */}
         {meetingState === "ended" ? (
-          <Card className="mx-auto max-w-md p-6 text-center shadow-md sm:p-7">
+          <Card className="mx-auto max-w-md p-6 text-center shadow-xs sm:p-7 dark:shadow-none">
             <div role="status" className="space-y-4">
               <div className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted text-muted-foreground">
                 <PhoneOff className="size-6" aria-hidden="true" />
@@ -1792,10 +1788,7 @@ export function GuestMeetingView({
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-3xl text-center text-xs text-muted-foreground">
-        <p>
-          Powered by Cloudflare Realtime SFU &amp; Managed Anycast TURN · Short-lived guest tokens
-          scoped strictly to this room.
-        </p>
+        <p>Encrypted guest video room · Access expires when this meeting ends.</p>
       </footer>
     </div>
   );

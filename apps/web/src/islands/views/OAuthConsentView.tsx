@@ -14,6 +14,7 @@ import {
   Inbox,
   KeyRound,
   Lock,
+  LogIn,
   Moon,
   ShieldAlert,
   ShieldCheck,
@@ -74,63 +75,63 @@ const AUDIENCE_META: Record<
   { label: string; tone: "primary" | "info" | "success" | "warning"; summary: string }
 > = {
   mcp: {
-    label: "MCP",
+    label: "Remote MCP",
     tone: "primary",
-    summary: "Single-resource token bound exclusively to the Remote MCP Server (/mcp).",
+    summary: "Grants access only to approved Remote MCP tools.",
   },
   public_api: {
-    label: "Public API",
+    label: "Workspace API",
     tone: "info",
-    summary: "Single-resource token bound exclusively to the Versioned Public HTTP API (/api/v1).",
+    summary: "Grants access only to the selected workspace permissions.",
   },
   dav: {
-    label: "DAV",
+    label: "Calendar & Contacts sync",
     tone: "success",
-    summary: "Single-resource token bound exclusively to CalDAV / CardDAV synchronization (/dav).",
+    summary: "Grants access only to your selected calendars and address books.",
   },
   oidc: {
-    label: "OIDC",
+    label: "Sign-in only",
     tone: "warning",
-    summary: "Single-resource identity token bound exclusively to OpenID Connect sign-in.",
+    summary: "This app wants to verify your account identity and sign you in.",
   },
 };
 
 const SCOPE_DESCRIPTIONS: Record<string, { title: string; detail: string; optIn?: boolean }> = {
   openid: {
     title: "Verify your identity",
-    detail: "Share your immutable user identifier (sub) for OIDC sign-in.",
+    detail: "Confirm your unique account ID so you can sign in.",
   },
   profile: {
-    title: "Read profile details",
-    detail: "Share your display name and profile metadata.",
+    title: "View profile details",
+    detail: "See your display name and basic profile details.",
   },
   email: {
-    title: "Read primary email address",
-    detail: "Share your verified workspace email address.",
+    title: "View primary email address",
+    detail: "See your verified workspace email address.",
   },
   groups: {
-    title: "Read group memberships",
-    detail: "Share assigned workspace groups for downstream access policies.",
+    title: "View group memberships",
+    detail: "See which workspace groups you belong to.",
   },
   roles: {
-    title: "Read workspace roles",
-    detail: "Share your assigned RBAC roles.",
+    title: "View workspace roles",
+    detail: "See your assigned workspace role (for example, member or admin).",
   },
   offline_access: {
-    title: "Maintain offline session",
-    detail: "Issue single-use rotating refresh tokens with replay-family revocation.",
+    title: "Stay signed in",
+    detail: "Keep your session active without prompting you again until you revoke access.",
   },
   "mail:read": {
-    title: "Read mailbox messages",
-    detail: "List, search, and read messages inside explicitly allowed mailboxes.",
+    title: "Read emails",
+    detail: "List, search, and read messages in the mailboxes you allow.",
   },
   "mail:write": {
-    title: "Organize mailbox messages & drafts",
-    detail: "Update flags, folders, labels, and save drafts in allowed mailboxes.",
+    title: "Organize emails & drafts",
+    detail: "Update folders, labels, flags, and drafts in allowed mailboxes.",
   },
   "mail:send": {
     title: "Send outbound email",
-    detail: "Dispatch emails on behalf of allowed mailboxes (enforces DLP & idempotency).",
+    detail: "Send emails from the mailboxes you allow.",
   },
   "chat:read": {
     title: "Read team chat channels",
@@ -138,48 +139,48 @@ const SCOPE_DESCRIPTIONS: Record<string, { title: string; detail: string; optIn?
   },
   "chat:write": {
     title: "Post team chat messages",
-    detail: "Send replies and reactions in accessible channels.",
+    detail: "Send replies and reactions in channels you can access.",
   },
   "calendar:read": {
-    title: "Read granted calendars",
-    detail: "Inspect events and free/busy availability on explicitly granted calendars.",
+    title: "View granted calendars",
+    detail: "See events and availability on the calendars you allow.",
   },
   "calendar:write": {
-    title: "Create & update calendar events",
-    detail: "Modify events on explicitly granted calendars using ETag concurrency.",
+    title: "Create & edit calendar events",
+    detail: "Create, update, and delete events on the calendars you allow.",
   },
   "calendar:invite": {
-    title: "Send external calendar invitations (iMIP)",
-    detail: "Dispatch external email invitations and updates to attendees. Off by default.",
+    title: "Send external calendar invitations",
+    detail: "Email meeting invitations and updates to external attendees. Off by default.",
     optIn: true,
   },
   "contacts:read": {
-    title: "Read granted address books",
-    detail: "Search and read vCards from explicitly granted address books.",
+    title: "View granted address books",
+    detail: "Search and read contacts in the address books you allow.",
   },
   "contacts:write": {
-    title: "Modify granted address books",
-    detail: "Create, update, or delete vCards in granted address books.",
+    title: "Edit granted address books",
+    detail: "Create, update, or delete contacts in the address books you allow.",
   },
   "meetings:read": {
-    title: "Read video meeting metadata",
-    detail: "List scheduled and active Cloudflare Realtime meeting rooms.",
+    title: "View video meetings",
+    detail: "See scheduled and active video meeting rooms.",
   },
   "meetings:write": {
-    title: "Create video meeting rooms",
+    title: "Create video meetings",
     detail: "Create meeting links and attach them to calendar events.",
   },
   "mcp:access": {
-    title: "Access Remote MCP endpoint",
-    detail: "Connect over stateless Streamable HTTP to approved MCP tools.",
+    title: "Connect to Remote MCP tools",
+    detail: "Use approved Remote MCP tools on your behalf.",
   },
   "jmap:access": {
-    title: "Synchronize mail via JMAP",
-    detail: "Access explicitly allowed mailboxes over JMAP (RFC 8620 / RFC 8621).",
+    title: "Sync mail (JMAP)",
+    detail: "Synchronize messages in allowed mailboxes over JMAP.",
   },
   "dav:access": {
-    title: "Synchronize via CalDAV / CardDAV",
-    detail: "Access explicitly granted calendars and address books over DAV.",
+    title: "Sync calendars & contacts (CalDAV / CardDAV)",
+    detail: "Synchronize granted calendars and address books with compatible apps.",
   },
 };
 
@@ -377,9 +378,9 @@ export function OAuthConsentView({
     buildInitialSelectedScopes(resolvedParams.requestedScopes),
   );
 
-  // Real user mailboxes (primary mailbox pre-selected by default when loaded)
+  // Real user mailboxes (loaded and rendered only when a mail or JMAP scope is requested)
   const [mailboxes, setMailboxes] = useState<ReachableMailbox[]>([]);
-  const [mailboxesLoading, setMailboxesLoading] = useState(true);
+  const [mailboxesLoading, setMailboxesLoading] = useState(false);
   const [selectedMailboxIds, setSelectedMailboxIds] = useState<string[]>([]);
   const [allowAllReachableMailboxes, setAllowAllReachableMailboxes] = useState(false);
 
@@ -393,10 +394,16 @@ export function OAuthConsentView({
   const [outcome, setOutcome] = useState<ConsentOutcome>("pending");
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [signInHref, setSignInHref] = useState("/login?next=%2Foauth-consent");
   const [issuedRedirectUrl, setIssuedRedirectUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
+    if (typeof window !== "undefined") {
+      const nextTarget = `${window.location.pathname}${window.location.search}`;
+      setSignInHref(`/login?next=${encodeURIComponent(nextTarget)}`);
+    }
   }, []);
 
   // Safely reconcile with browser URL search params if client-navigated
@@ -546,8 +553,20 @@ export function OAuthConsentView({
     };
   }, [resolvedParams.clientId]);
 
-  // Load user's real reachable mailboxes from /api/v1/mail/mailboxes
+  const wantsMailAccess = resolvedParams.requestedScopes.some(
+    (s) => s === "mail:read" || s === "mail:write" || s === "mail:send" || s === "jmap:access",
+  );
+
+  // Load user's real reachable mailboxes strictly when a mail/JMAP scope is requested
   useEffect(() => {
+    if (!wantsMailAccess) {
+      setMailboxes([]);
+      setSelectedMailboxIds([]);
+      setAllowAllReachableMailboxes(false);
+      setMailboxesLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setMailboxesLoading(true);
 
@@ -597,7 +616,7 @@ export function OAuthConsentView({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [wantsMailAccess]);
 
   const wantsCalendarCollections = resolvedParams.requestedScopes.some(
     (s) =>
@@ -764,6 +783,7 @@ export function OAuthConsentView({
 
   async function handleApprove() {
     setErrorMessage(null);
+    setAuthRequired(false);
     if (!resolvedParams.clientId) {
       setErrorMessage(
         "Missing OAuth client_id. Start authorization from a registered application.",
@@ -783,9 +803,11 @@ export function OAuthConsentView({
       return;
     }
 
-    const mailboxAllowlist = allowAllReachableMailboxes
-      ? mailboxes.map((mbx) => mbx.id)
-      : selectedMailboxIds;
+    const mailboxAllowlist = !wantsMailAccess
+      ? []
+      : allowAllReachableMailboxes
+        ? mailboxes.map((mbx) => mbx.id)
+        : selectedMailboxIds;
     const activeCollectionGrants: Record<string, "read" | "write"> = {};
     for (const col of collections) {
       const level = collectionGrants[col.id];
@@ -849,13 +871,14 @@ export function OAuthConsentView({
       });
 
       if (!res.ok) {
-        const fallbackMsg =
-          res.status === 401
-            ? "Sign in to your Cockpit Tower session first before authorizing this app."
-            : `Authorization request was rejected by the server (HTTP ${res.status}).`;
+        const isUnauthorized = res.status === 401;
+        setAuthRequired(isUnauthorized);
+        const fallbackMsg = isUnauthorized
+          ? "Your session has expired. Sign in to review and approve this request."
+          : `Authorization request was rejected by the server (HTTP ${res.status}).`;
         const serverError = await readConsentErrorMessage(res, fallbackMsg);
         setErrorMessage(
-          res.status === 401 && serverError === "login_required" ? fallbackMsg : serverError,
+          isUnauthorized && serverError === "login_required" ? fallbackMsg : serverError,
         );
         return;
       }
@@ -884,6 +907,7 @@ export function OAuthConsentView({
 
   function handleDeny() {
     setErrorMessage(null);
+    setAuthRequired(false);
     const denyUrl = originCheck.valid
       ? buildSafeCallbackUrl(resolvedParams.redirectUri, {
           error: "access_denied",
@@ -906,7 +930,7 @@ export function OAuthConsentView({
   }).length;
 
   return (
-    <div className="flex min-h-full flex-col justify-between px-4 py-6 sm:px-6 lg:px-8">
+    <div className="flex min-h-full flex-col justify-between bg-muted/25 px-4 py-6 sm:px-6 lg:px-8 dark:bg-background">
       {/* Top minimal FlyCockpit bar */}
       <header className="mx-auto flex w-full max-w-xl items-center justify-between gap-3">
         <a
@@ -926,6 +950,7 @@ export function OAuthConsentView({
           variant="ghost"
           size="icon-touch"
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
           onClick={toggleTheme}
         >
           {dark ? (
@@ -938,7 +963,7 @@ export function OAuthConsentView({
 
       {/* Centered Consent Card */}
       <div className="mx-auto my-6 w-full max-w-xl">
-        <Card className="p-5 shadow-md sm:p-7">
+        <Card className="p-5 shadow-xs sm:p-7 dark:shadow-none">
           {outcome === "pending" ? (
             <div className="space-y-5">
               {/* Header: App Name + Audience Badge */}
@@ -946,11 +971,11 @@ export function OAuthConsentView({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Badge tone="neutral">
                     <KeyRound className="size-3.5" aria-hidden="true" />
-                    <span>OAuth 2.1 Consent</span>
+                    <span>Authorize Application</span>
                   </Badge>
                   <Badge tone={audienceInfo.tone}>
                     <Lock className="size-3.5" aria-hidden="true" />
-                    <span>Audience: {audienceInfo.label}</span>
+                    <span>{audienceInfo.label}</span>
                   </Badge>
                 </div>
 
@@ -973,10 +998,20 @@ export function OAuthConsentView({
                             : `Authorize ${displayClientName}`}
                     </h1>
                     {resolvedParams.clientId ? (
-                      <p className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
-                        Client ID: {resolvedParams.clientId}
-                        {verifiedClient.status === "verified" ? " · Server-verified" : ""}
-                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                        <span>
+                          Client ID:{" "}
+                          <code className="break-all font-mono text-foreground/80">
+                            {resolvedParams.clientId}
+                          </code>
+                        </span>
+                        {verifiedClient.status === "verified" ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-state-success">
+                            <ShieldCheck className="size-3" aria-hidden="true" />
+                            <span>Verified app</span>
+                          </span>
+                        ) : null}
+                      </div>
                     ) : null}
                     <p className="mt-1 text-xs text-muted-foreground">{audienceInfo.summary}</p>
                   </div>
@@ -1033,11 +1068,11 @@ export function OAuthConsentView({
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium">
-                        {originCheck.valid ? "Verified redirect origin" : "Unverified redirect URI"}
+                        {originCheck.valid ? "Redirects back to" : "Unverified redirect URL"}
                       </span>
                       {originCheck.valid ? (
                         <Badge tone={originCheck.isLoopback ? "info" : "success"}>
-                          {originCheck.isLoopback ? "RFC 8252 Loopback" : "HTTPS Origin"}
+                          {originCheck.isLoopback ? "Local app" : "Verified HTTPS"}
                         </Badge>
                       ) : null}
                     </div>
@@ -1078,7 +1113,18 @@ export function OAuthConsentView({
                   className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
                 >
                   <XCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                  <span>{errorMessage}</span>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <p>{errorMessage}</p>
+                    {authRequired ? (
+                      <a
+                        href={signInHref}
+                        className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-primary-foreground no-underline shadow-xs transition-opacity duration-150 hover:opacity-92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:shadow-none"
+                      >
+                        <LogIn className="size-3.5" aria-hidden="true" />
+                        <span>Sign in to continue</span>
+                      </a>
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
 
@@ -1136,95 +1182,101 @@ export function OAuthConsentView({
                 </div>
               </fieldset>
 
-              {/* Mailbox Allowlist Selector */}
-              <fieldset className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Inbox className="size-4 text-primary" aria-hidden="true" />
-                    <legend className="text-sm font-semibold text-foreground">
-                      Mailbox allowlist
-                    </legend>
-                  </div>
-                  <Badge
-                    tone={
-                      allowAllReachableMailboxes
-                        ? "warning"
-                        : selectedMailboxIds.length === 0
-                          ? "neutral"
-                          : "primary"
-                    }
-                  >
-                    {mailboxSummaryLabel}
-                  </Badge>
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  Choose which accessible mailboxes this application may access. Your primary
-                  mailbox is pre-selected; uncheck any mailbox to withhold access.
-                </p>
-
-                <div className="border-t border-border pt-3">
-                  <Switch
-                    checked={allowAllReachableMailboxes}
-                    onCheckedChange={(next) => {
-                      setAllowAllReachableMailboxes(next);
-                      if (next) {
-                        setSelectedMailboxIds([]);
+              {/* Mailbox Allowlist Selector (strictly gated on mail/JMAP scopes) */}
+              {wantsMailAccess ? (
+                <fieldset className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Inbox className="size-4 text-primary" aria-hidden="true" />
+                      <legend className="text-sm font-semibold text-foreground">
+                        Mailbox allowlist
+                      </legend>
+                    </div>
+                    <Badge
+                      tone={
+                        allowAllReachableMailboxes
+                          ? "warning"
+                          : selectedMailboxIds.length === 0
+                            ? "neutral"
+                            : "primary"
                       }
-                    }}
-                    label="All reachable mailboxes"
-                    description="Includes any personal or delegated mailboxes your account can access."
-                  />
-                </div>
-
-                {!allowAllReachableMailboxes ? (
-                  <div className="space-y-2 pt-1">
-                    {mailboxesLoading ? (
-                      <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
-                        Loading your accessible mailboxes…
-                      </p>
-                    ) : mailboxes.length === 0 ? (
-                      <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
-                        No mailboxes found for the current session. Sign in first if this app needs
-                        mailbox access.
-                      </p>
-                    ) : (
-                      mailboxes.map((mbx) => {
-                        const checked = selectedMailboxIds.includes(mbx.id);
-                        return (
-                          <label
-                            key={mbx.id}
-                            className={cn(
-                              "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150",
-                              checked
-                                ? "border-primary/40 bg-card"
-                                : "border-border bg-background hover:bg-muted/40",
-                            )}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleMailbox(mbx.id)}
-                              className="size-4.5 shrink-0 cursor-pointer accent-primary"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium text-foreground">
-                                {mbx.displayName}
-                              </p>
-                              <p className="break-all font-mono text-xs text-muted-foreground">
-                                {mbx.address}
-                              </p>
-                            </div>
-                            <Badge tone="neutral" className="shrink-0">
-                              {mbx.kind}
-                            </Badge>
-                          </label>
-                        );
-                      })
-                    )}
+                    >
+                      {mailboxSummaryLabel}
+                    </Badge>
                   </div>
-                ) : null}
-              </fieldset>
+
+                  <p className="text-xs text-muted-foreground">
+                    Your primary mailbox is selected by default. Uncheck any mailbox you want to
+                    keep private.
+                  </p>
+
+                  <div className="border-t border-border pt-3">
+                    <Switch
+                      checked={allowAllReachableMailboxes}
+                      onCheckedChange={(next) => {
+                        setAllowAllReachableMailboxes(next);
+                        if (!next && selectedMailboxIds.length === 0 && mailboxes.length > 0) {
+                          const primary =
+                            mailboxes.find((m) => m.kind === "personal") ?? mailboxes[0];
+                          if (primary) {
+                            setSelectedMailboxIds([primary.id]);
+                          }
+                        }
+                      }}
+                      label="All reachable mailboxes"
+                      description="Includes any personal or delegated mailboxes your account can access."
+                    />
+                  </div>
+
+                  {!allowAllReachableMailboxes ? (
+                    <div className="space-y-2 pt-1">
+                      {mailboxesLoading ? (
+                        <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                          Loading your accessible mailboxes…
+                        </p>
+                      ) : mailboxes.length === 0 ? (
+                        <p className="rounded-lg border border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                          No mailboxes found for the current session. Sign in first if this app
+                          needs mailbox access.
+                        </p>
+                      ) : (
+                        mailboxes.map((mbx) => {
+                          const checked = selectedMailboxIds.includes(mbx.id);
+                          return (
+                            <label
+                              key={mbx.id}
+                              className={cn(
+                                "flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150",
+                                checked
+                                  ? "border-primary/40 bg-card"
+                                  : "border-border bg-background hover:bg-muted/40",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleMailbox(mbx.id)}
+                                className="size-4.5 shrink-0 cursor-pointer accent-primary"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-sm font-medium text-foreground">
+                                  {mbx.displayName}
+                                </p>
+                                <p className="break-all font-mono text-xs text-muted-foreground">
+                                  {mbx.address}
+                                </p>
+                              </div>
+                              <Badge tone="neutral" className="shrink-0">
+                                {mbx.kind}
+                              </Badge>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : null}
+                </fieldset>
+              ) : null}
 
               {/* Calendar & Address Book Collection Grants */}
               {wantsAnyCollections ? (
@@ -1310,7 +1362,7 @@ export function OAuthConsentView({
                 </fieldset>
               ) : null}
 
-              {/* Approve / Deny Actions */}
+              {/* Allow / Deny Actions */}
               <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2">
                 <Button
                   variant="outline"
@@ -1320,7 +1372,7 @@ export function OAuthConsentView({
                   onClick={handleDeny}
                 >
                   <XCircle className="size-4" aria-hidden="true" />
-                  <span>Deny</span>
+                  <span>Deny Access</span>
                 </Button>
                 <Button
                   variant="primary"
@@ -1330,7 +1382,7 @@ export function OAuthConsentView({
                   onClick={() => void handleApprove()}
                 >
                   <CheckCircle2 className="size-4" aria-hidden="true" />
-                  <span>{busy ? "Authorizing…" : "Approve"}</span>
+                  <span>{busy ? "Allowing access…" : "Allow Access"}</span>
                 </Button>
               </div>
             </div>
@@ -1343,22 +1395,24 @@ export function OAuthConsentView({
                 <div className="min-w-0 flex-1">
                   <h1 className="text-lg font-semibold text-foreground">Authorization approved</h1>
                   <p className="mt-0.5 break-words text-xs text-muted-foreground">
-                    Granted narrowed access to{" "}
-                    <strong className="font-medium text-foreground">{displayClientName}</strong> for
-                    audience <strong className="text-foreground">{audienceInfo.label}</strong>.
+                    Granted access to{" "}
+                    <strong className="font-medium text-foreground">{displayClientName}</strong> (
+                    <strong className="text-foreground">{audienceInfo.label}</strong>).
                   </p>
                 </div>
               </div>
 
               <div className="space-y-2.5 rounded-xl border border-border bg-muted/35 p-4 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Resource audience</span>
+                  <span className="text-muted-foreground">Access type</span>
                   <Badge tone={audienceInfo.tone}>{audienceInfo.label}</Badge>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Mailbox grant</span>
-                  <span className="font-medium text-foreground">{mailboxSummaryLabel}</span>
-                </div>
+                {wantsMailAccess ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Mailbox grant</span>
+                    <span className="font-medium text-foreground">{mailboxSummaryLabel}</span>
+                  </div>
+                ) : null}
                 {wantsAnyCollections ? (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-muted-foreground">Collection grants</span>
@@ -1417,7 +1471,7 @@ export function OAuthConsentView({
                 <div className="min-w-0 flex-1">
                   <h1 className="text-lg font-semibold text-foreground">Authorization denied</h1>
                   <p className="mt-0.5 break-words text-xs text-muted-foreground">
-                    No tokens, scopes, or mailbox grants were issued to{" "}
+                    No access or permissions were granted to{" "}
                     <strong className="font-medium text-foreground">{displayClientName}</strong>.
                   </p>
                 </div>
@@ -1449,10 +1503,7 @@ export function OAuthConsentView({
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-xl text-center text-xs text-muted-foreground">
-        <p>
-          OAuth 2.1 with mandatory PKCE (S256), single-resource audience binding, and revocable
-          least-privilege grants.
-        </p>
+        <p>You can review or revoke this app&apos;s access anytime in Security Settings.</p>
       </footer>
     </div>
   );

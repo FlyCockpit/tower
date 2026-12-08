@@ -221,7 +221,7 @@ export function AuthSecurityView({
   const [totpCode, setTotpCode] = useState("");
   const [useRecoveryCode, setUseRecoveryCode] = useState(false);
   const [emailOtpCode, setEmailOtpCode] = useState("");
-  const [maskedRecoveryEmail, setMaskedRecoveryEmail] = useState("r***@recovery.example");
+  const [maskedRecoveryEmail, setMaskedRecoveryEmail] = useState("");
   const [emailOtpSent, setEmailOtpSent] = useState(false);
   const [emailOtpCooldown, setEmailOtpCooldown] = useState(0);
   const [rememberDevice, setRememberDevice] = useState(false);
@@ -528,9 +528,7 @@ export function AuthSecurityView({
         setAvailableMethods(methods);
         setMfaMethod(methods[0] ?? "totp");
         const displayRecovery = data.maskedRecoveryEmail ?? data.targetEmail;
-        if (displayRecovery) {
-          setMaskedRecoveryEmail(displayRecovery);
-        }
+        setMaskedRecoveryEmail(displayRecovery ?? "");
         setTotpCode("");
         setEmailOtpCode("");
         setEmailOtpSent(false);
@@ -1146,7 +1144,8 @@ export function AuthSecurityView({
     }
   }
 
-  const showBootstrapTab = bootstrappedState !== true || bootstrapCompleted;
+  const showBootstrapTab =
+    bootstrappedState === false || mode === "bootstrap" || bootstrapCompleted;
   const topLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/tower.webp";
   const cardLogoSrc = !logoLoadFailed && customLogoUrl ? customLogoUrl : "/logos/auth.webp";
 
@@ -1172,6 +1171,7 @@ export function AuthSecurityView({
           variant="ghost"
           size="icon-touch"
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          title={dark ? "Switch to light mode" : "Switch to dark mode"}
           onClick={toggleTheme}
         >
           {dark ? (
@@ -1204,16 +1204,15 @@ export function AuthSecurityView({
                     <p className="mt-1 text-xs text-muted-foreground">
                       {mode === "bootstrap"
                         ? "Initialize the first super-admin for this self-hosted deployment."
-                        : "Unified Mail, Messaging, Video & Identity Provider workspace."}
+                        : "Mail, messaging, calendar, and video workspace."}
                     </p>
                   </div>
                 </div>
-                <Badge
-                  tone={mode === "bootstrap" ? "warning" : "primary"}
-                  className="shrink-0 whitespace-nowrap"
-                >
-                  {mode === "bootstrap" ? "First Run" : "SSO Hub"}
-                </Badge>
+                {mode === "bootstrap" ? (
+                  <Badge tone="warning" className="shrink-0 whitespace-nowrap">
+                    First Run
+                  </Badge>
+                ) : null}
               </div>
 
               {showBootstrapTab ? (
@@ -1436,6 +1435,9 @@ export function AuthSecurityView({
                       aria-label={
                         showBootstrapSecret ? "Hide bootstrap secret" : "Show bootstrap secret"
                       }
+                      title={
+                        showBootstrapSecret ? "Hide bootstrap secret" : "Show bootstrap secret"
+                      }
                       className="absolute end-0 text-muted-foreground"
                       onClick={() => setShowBootstrapSecret((v) => !v)}
                     >
@@ -1556,6 +1558,7 @@ export function AuthSecurityView({
                       variant="ghost"
                       size="icon-touch"
                       aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
                       className="absolute end-0 text-muted-foreground"
                       onClick={() => setShowPassword((v) => !v)}
                     >
@@ -1583,7 +1586,7 @@ export function AuthSecurityView({
               <div className="relative flex items-center py-1">
                 <div className="flex-1 border-t border-border" />
                 <span className="px-3 text-xs font-medium text-muted-foreground">
-                  {liveSsoProviders.length > 0 ? "or passwordless / SSO" : "or passwordless"}
+                  or continue with
                 </span>
                 <div className="flex-1 border-t border-border" />
               </div>
@@ -1596,14 +1599,12 @@ export function AuthSecurityView({
                 onClick={() => void handlePasskeyFlow("signin")}
               >
                 <Fingerprint className="size-4 text-primary" aria-hidden="true" />
-                <span>Sign in with Passkey (WebAuthn)</span>
+                <span>Sign in with Passkey</span>
               </Button>
 
               {liveSsoProviders.length > 0 ? (
                 <div className="space-y-2 pt-1">
-                  <p className="text-xs font-medium text-muted-foreground">
-                    Upstream Enterprise SSO
-                  </p>
+                  <p className="text-xs font-medium text-muted-foreground">Single sign-on</p>
                   <div className="grid grid-cols-1 gap-2">
                     {liveSsoProviders.map((provider) => (
                       <a
@@ -1741,6 +1742,7 @@ export function AuthSecurityView({
                     variant="ghost"
                     size="icon-touch"
                     aria-label={showResetPassword ? "Hide new password" : "Show new password"}
+                    title={showResetPassword ? "Hide new password" : "Show new password"}
                     className="absolute end-0 text-muted-foreground"
                     onClick={() => setShowResetPassword((v) => !v)}
                   >
@@ -1933,10 +1935,10 @@ export function AuthSecurityView({
 
                 <div className="border-t border-border pt-3 text-center">
                   <a
-                    href="/#settings"
+                    href="/settings/security"
                     className="inline-flex min-h-11 items-center justify-center rounded-lg px-3 text-xs font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
-                    Or finish MFA setup in Security Settings
+                    Or finish two-factor setup in Security Settings
                   </a>
                 </div>
               </div>
@@ -2067,9 +2069,15 @@ export function AuthSecurityView({
               {mfaMethod === "email_otp" ? (
                 <div className="space-y-3.5">
                   <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
-                    Verification codes are sent strictly to your verified secondary recovery email (
-                    <strong className="font-mono text-foreground">{maskedRecoveryEmail}</strong>),
-                    never to the locked mailbox you are signing into.
+                    {maskedRecoveryEmail ? (
+                      <>
+                        Verification codes are sent to your verified recovery email (
+                        <strong className="font-mono text-foreground">{maskedRecoveryEmail}</strong>
+                        ), never to the mailbox you are signing into.
+                      </>
+                    ) : (
+                      "Verification codes are sent to your verified recovery email, never to the mailbox you are signing into."
+                    )}
                   </div>
 
                   <Button
@@ -2129,10 +2137,7 @@ export function AuthSecurityView({
 
       {/* Footer */}
       <footer className="mx-auto w-full max-w-md text-center text-xs text-muted-foreground">
-        <p>
-          Protected by HttpOnly cookie sessions, constant-work anti-enumeration &amp;
-          phishing-resistant WebAuthn.
-        </p>
+        <p>Protected with encrypted sessions and passkey sign-in.</p>
       </footer>
     </div>
   );
