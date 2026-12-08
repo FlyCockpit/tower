@@ -2313,20 +2313,31 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ agentId, visibility }),
     });
-    if (res.ok) {
-      await Promise.all([refreshChatSlice([channelId]), refreshAgentsSlice()]);
-      notify(`Agent added to room (${visibility}).`);
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(
+        errData?.error ??
+          "Couldn't add the agent to this channel. Check your connection and try again.",
+      );
     }
+    await Promise.all([refreshChatSlice([channelId]), refreshAgentsSlice()]);
+    notify(
+      visibility === "all-messages"
+        ? "Added agent to channel (all messages)."
+        : "Added agent to channel (mentions only).",
+    );
   }
 
   async function handleRemoveAgent(channelId: string, agentId: string) {
     const res = await fetch(`/api/v1/chat/channels/${channelId}/agents/${agentId}`, {
       method: "DELETE",
     });
-    if (res.ok) {
-      await Promise.all([refreshChatSlice([channelId]), refreshAgentsSlice()]);
-      notify("Agent removed — access revoked immediately.");
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errData?.error ?? "Couldn't remove the agent from this channel. Try again.");
     }
+    await Promise.all([refreshChatSlice([channelId]), refreshAgentsSlice()]);
+    notify("Agent removed from channel — access revoked immediately.");
   }
 
   async function handleToggleAgentPause(agentId: string, paused: boolean) {
@@ -2354,7 +2365,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     });
     if (res.ok) {
       await refreshAgentsSlice();
-      notify(`Created @${input.handle} with default-deny room access.`);
+      notify(`Created @${input.handle}. Add it to a channel to grant access.`);
     }
   }
 
@@ -2370,7 +2381,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
       setActiveCallId(data.meeting.id);
       setCallDocked(false);
       navigateWorkspace({ section: "meetings" });
-      notify(`Started Cloudflare Realtime room: ${data.meeting.title}`);
+      notify(`Started video huddle: ${data.meeting.title}`);
     }
   }
 
@@ -3069,14 +3080,22 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                         onSendMessage={handleSendChat}
                         onInviteAgent={handleInviteAgent}
                         onRemoveAgent={handleRemoveAgent}
-                        onStartHuddle={(ch) => handleCreateMeeting(`#${ch.name} Huddle`, ch.id)}
+                        onStartHuddle={(ch) =>
+                          handleCreateMeeting(
+                            ch.kind === "dm" ? `${ch.name} Huddle` : `#${ch.name} Huddle`,
+                            ch.id,
+                          )
+                        }
                         onJoinMeeting={(id) => {
                           setActiveCallId(id);
                           setCallDocked(false);
                           navigateWorkspace({ section: "meetings" });
                         }}
+                        onOpenAgents={() => navigateWorkspace({ section: "agents" })}
                         onChannelMessagesLoaded={handleChannelMessagesLoaded}
                         onNotify={notify}
+                        currentUserId={workspace.user.id}
+                        currentUserRole={workspace.user.role}
                       />
                     </div>
                   ) : section === "contacts" ? (
@@ -3168,7 +3187,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
         {(
           [
             { id: "mail", label: "Mail", icon: Mail },
-            { id: "chat", label: "Chat", icon: MessageSquare },
+            { id: "chat", label: "Messages", icon: MessageSquare },
             { id: "calendar", label: "Calendar", icon: Calendar },
             { id: "meetings", label: "Calls", icon: Video },
           ] as const

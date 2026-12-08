@@ -72,6 +72,32 @@ export async function probeImageDimensions(
   });
 }
 
+function formatMimeLabel(mimeType: string): string {
+  const lower = mimeType.trim().toLowerCase();
+  if (!lower) return "";
+  if (lower === "application/pdf") return "PDF";
+  if (lower.includes("wordprocessingml") || lower === "application/msword") return "Word document";
+  if (lower.includes("spreadsheetml") || lower === "application/vnd.ms-excel") return "Spreadsheet";
+  if (lower.includes("presentationml") || lower === "application/vnd.ms-powerpoint") {
+    return "Presentation";
+  }
+  if (lower === "text/csv") return "CSV";
+  if (lower === "application/json") return "JSON";
+  if (lower === "text/markdown") return "Markdown";
+  if (lower === "text/plain") return "Text";
+  if (
+    lower === "application/zip" ||
+    lower === "application/gzip" ||
+    lower === "application/x-tar" ||
+    lower === "application/x-7z-compressed"
+  ) {
+    return "Archive";
+  }
+  const subtype = lower.split("/")[1]?.split(";")[0]?.replace(/^x-/, "") ?? "";
+  if (!subtype || subtype.length > 18) return "File";
+  return subtype.toUpperCase();
+}
+
 function getStagedMediaIcon(mimeType: string) {
   if (mimeType.startsWith("video/")) {
     return <Film className="size-4 text-muted-foreground" aria-hidden="true" />;
@@ -115,14 +141,20 @@ export function StagedAttachmentTray({ items, onRemove, onRetry }: StagedAttachm
                 />
                 {isUploading && (
                   <div className="absolute inset-0 flex items-center justify-center bg-black/25">
-                    <Loader2 className="size-4 animate-spin text-white" aria-hidden="true" />
+                    <Loader2
+                      className="size-4 animate-spin text-white motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
                   </div>
                 )}
               </div>
             ) : (
               <div className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border bg-background">
                 {isUploading ? (
-                  <Loader2 className="size-4 animate-spin text-primary" aria-hidden="true" />
+                  <Loader2
+                    className="size-4 animate-spin text-primary motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
                 ) : isError ? (
                   <AlertCircle className="size-4 text-destructive" aria-hidden="true" />
                 ) : (
@@ -146,6 +178,7 @@ export function StagedAttachmentTray({ items, onRemove, onRetry }: StagedAttachm
               <button
                 type="button"
                 aria-label={`Retry uploading ${item.filename}`}
+                title={`Retry uploading ${item.filename}`}
                 onClick={() => onRetry(item.localId)}
                 className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-destructive transition-colors duration-150 hover:bg-destructive/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-8 sm:min-w-8"
               >
@@ -156,6 +189,7 @@ export function StagedAttachmentTray({ items, onRemove, onRetry }: StagedAttachm
             <button
               type="button"
               aria-label={`Remove ${item.filename}`}
+              title={`Remove ${item.filename}`}
               onClick={() => onRemove(item.localId)}
               className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-8 sm:min-w-8"
             >
@@ -283,7 +317,7 @@ export function MessageAttachments({ attachments, onOpenLightbox }: MessageAttac
                 <p className="truncate text-sm font-medium text-foreground">{att.filename}</p>
                 <p className="truncate text-xs tabular-nums text-muted-foreground">
                   {formatBytes(att.sizeBytes)}
-                  {att.mimeType ? ` · ${att.mimeType}` : ""}
+                  {att.mimeType ? ` · ${formatMimeLabel(att.mimeType)}` : ""}
                 </p>
               </div>
             </div>
@@ -344,7 +378,7 @@ export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProp
       }
     >
       {attachment && (
-        <div className="flex flex-col items-center justify-center gap-2">
+        <div className="flex flex-col items-center justify-center">
           <img
             src={attachment.url}
             alt={attachment.filename}
@@ -352,9 +386,6 @@ export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProp
             height={attachment.height ?? undefined}
             className="max-h-[68svh] max-w-full rounded-lg border border-border bg-muted/20 object-contain"
           />
-          <p className="text-xs tabular-nums text-muted-foreground">
-            {attachment.filename} · {formatBytes(attachment.sizeBytes)}
-          </p>
         </div>
       )}
     </Modal>

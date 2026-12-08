@@ -7,7 +7,7 @@ import {
   type ChatChannelView,
   type ChatMessageView,
 } from "@tower/contracts";
-import { Badge, Button, cn, Input, Modal, Select, Switch, Textarea } from "@tower/ui";
+import { Badge, Button, cn, Disclosure, Input, Modal, Select, Switch, Textarea } from "@tower/ui";
 import {
   Archive,
   ArrowDown,
@@ -17,14 +17,17 @@ import {
   Edit3,
   Hash,
   Headphones,
+  Loader2,
   Lock,
   MessageSquare,
+  MoreHorizontal,
   Paperclip,
   Pin,
   Plus,
   Radio,
   Send,
   Settings2,
+  ShieldCheck,
   SmilePlus,
   Trash2,
   Upload,
@@ -36,6 +39,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   lazy,
+  type ReactNode,
   Suspense,
   type SyntheticEvent,
   useCallback,
@@ -116,6 +120,51 @@ interface DirectoryUserOption {
 interface CurrentUserIdentity {
   id: string;
   role: string;
+}
+
+type PendingDestructiveAction =
+  | { kind: "delete-message"; msg: ChatMessageExtended }
+  | { kind: "delete-reply"; msg: ChatMessageExtended }
+  | { kind: "remove-member"; member: ChannelMemberItem }
+  | {
+      kind: "remove-agent";
+      channelId: string;
+      channelLabel: string;
+      agentId: string;
+      handle: string;
+    };
+
+function formatChannelLabel(channel: Pick<ChatChannelView, "name" | "kind">): string {
+  return channel.kind === "dm" ? channel.name : `#${channel.name}`;
+}
+
+function formatAgentVisibility(visibility: AgentVisibilityMode): string {
+  return visibility === "all-messages" ? "all messages" : "mentions only";
+}
+
+function ChatSidePanel({
+  isOverlay,
+  label,
+  children,
+}: {
+  isOverlay: boolean;
+  label: string;
+  children: ReactNode;
+}) {
+  const className =
+    "relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none";
+  if (isOverlay) {
+    return (
+      <div role="dialog" aria-modal="true" aria-label={label} className={className}>
+        {children}
+      </div>
+    );
+  }
+  return (
+    <aside aria-label={label} className={className}>
+      {children}
+    </aside>
+  );
 }
 
 function revokePreviewUrls(items: StagedChatAttachment[]) {
@@ -229,6 +278,7 @@ interface ChatViewProps {
   onRemoveAgent: (channelId: string, agentId: string) => Promise<void>;
   onStartHuddle: (channel: ChatChannelView) => Promise<void>;
   onJoinMeeting: (meetingId: string) => void;
+  onOpenAgents?: () => void;
   onChannelMessagesLoaded?: (channelId: string, messages: ChatMessageView[]) => void;
   onNotify?: (message: string, tone?: "success" | "error" | "info" | "warning") => void;
   currentUserId?: string;
@@ -246,6 +296,7 @@ export function ChatView({
   onRemoveAgent,
   onStartHuddle,
   onJoinMeeting,
+  onOpenAgents,
   onChannelMessagesLoaded,
   onNotify,
   currentUserId,
@@ -275,9 +326,19 @@ export function ChatView({
   });
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [startingHuddle, setStartingHuddle] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "");
   const [visibility, setVisibility] = useState<AgentVisibilityMode>("mention-only");
+  const [invitingAgent, setInvitingAgent] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [openMoreMenuMsgId, setOpenMoreMenuMsgId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveAction | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [isXlViewport, setIsXlViewport] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1280px)").matches : true,
+  );
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [scrolledUp, setScrolledUp] = useState(false);
@@ -332,6 +393,7 @@ export function ChatView({
       setMembersOpen(false);
       setMembersError(null);
       setPickerMessageId(null);
+      setOpenMoreMenuMsgId(null);
       setShowPinnedOnly(false);
       setIsDragActive(false);
       dragDepthRef.current = 0;
@@ -342,16 +404,20 @@ export function ChatView({
     }
   }, [activeChannelSlug, mergedChannels, activeChannelId]);
 
-  // Keep selectedAgentId synchronized when agents list loads or changes
+  // Track >= xl viewport so side panels expose modal dialog semantics only when overlaid (< xl)
   useEffect(() => {
-    setSelectedAgentId((prev) => {
-      if (prev && agents.some((a) => a.id === prev)) return prev;
-      return agents[0]?.id ?? "";
-    });
-  }, [agents]);
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1280px)");
+    const sync = () => setIsXlViewport(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
 
   // Human Channel Members drawer state
   const [membersOpen, setMembersOpen] = useState(false);
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const membersInitChannelRef = useRef<string | null>(null);
   const [channelMembers, setChannelMembers] = useState<ChannelMemberItem[]>([]);
   const [membersLoading, setMembersLoading] = useState(false);
   const [membersError, setMembersError] = useState<string | null>(null);
@@ -364,6 +430,7 @@ export function ChatView({
 
   // Channel Settings / Edit & Archive modal state
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsAdvancedOpen, setSettingsAdvancedOpen] = useState(false);
   const [settingsName, setSettingsName] = useState("");
   const [settingsTopic, setSettingsTopic] = useState("");
   const [settingsDescription, setSettingsDescription] = useState("");
@@ -384,6 +451,7 @@ export function ChatView({
 
   // Create Channel Modal state
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [createAdvancedOpen, setCreateAdvancedOpen] = useState(false);
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelSlug, setNewChannelSlug] = useState("");
   const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
@@ -459,6 +527,66 @@ export function ChatView({
   const hasWorkspaceChannelMessages =
     activeChannelKey !== null && Object.hasOwn(messagesByChannel, activeChannelKey);
 
+  const regularChannels = useMemo(
+    () => mergedChannels.filter((c) => c.kind !== "dm"),
+    [mergedChannels],
+  );
+  const dmChannels = useMemo(() => mergedChannels.filter((c) => c.kind === "dm"), [mergedChannels]);
+
+  // Filter out agents already added to the active channel
+  const availableAgents = useMemo(() => {
+    if (!activeChannel) return agents;
+    const activeIds = new Set(activeChannel.agents.map((a) => a.agentId));
+    return agents.filter((a) => !activeIds.has(a.id));
+  }, [agents, activeChannel]);
+
+  // Keep selectedAgentId synchronized with available agents
+  useEffect(() => {
+    setSelectedAgentId((prev) => {
+      if (prev && availableAgents.some((a) => a.id === prev)) return prev;
+      return availableAgents[0]?.id ?? "";
+    });
+  }, [availableAgents]);
+
+  const hasAnyModalOpen =
+    settingsOpen ||
+    inviteOpen ||
+    createChannelOpen ||
+    pendingConfirm !== null ||
+    lightboxAttachment !== null;
+
+  // Escape closes mobile message menu, Thread drawer, or Members drawer when no modal/picker/inline-edit sits above it
+  useEffect(() => {
+    if (!activeThreadRootId && !membersOpen && !openMoreMenuMsgId) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (hasAnyModalOpen || pickerMessageId !== null || editingMessageId !== null) return;
+      if (openMoreMenuMsgId) {
+        e.preventDefault();
+        setOpenMoreMenuMsgId(null);
+        return;
+      }
+      if (activeThreadRootId) {
+        e.preventDefault();
+        setActiveThreadRootId(null);
+        return;
+      }
+      if (membersOpen) {
+        e.preventDefault();
+        setMembersOpen(false);
+      }
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [
+    activeThreadRootId,
+    membersOpen,
+    openMoreMenuMsgId,
+    hasAnyModalOpen,
+    pickerMessageId,
+    editingMessageId,
+  ]);
+
   // ---- Channel Human Members Loaders & Mutations ----
   const loadChannelMembers = useCallback(async (channelId: string) => {
     setMembersLoading(true);
@@ -472,13 +600,18 @@ export function ChatView({
         error?: string;
       } | null;
       if (!res.ok) {
-        setMembersError(data?.error ?? "Unable to load channel members.");
+        setMembersError(data?.error ?? "Couldn't load channel members. Try reopening the panel.");
         setChannelMembers([]);
         return;
       }
-      setChannelMembers(Array.isArray(data?.members) ? data.members : []);
+      const list = Array.isArray(data?.members) ? data.members : [];
+      setChannelMembers(list);
+      if (membersInitChannelRef.current !== channelId) {
+        membersInitChannelRef.current = channelId;
+        setAddMemberOpen(list.length === 0);
+      }
     } catch {
-      setMembersError("Network error while loading channel members.");
+      setMembersError("Network error while loading channel members. Check your connection.");
     } finally {
       setMembersLoading(false);
     }
@@ -514,7 +647,10 @@ export function ChatView({
   }, [directoryUsers, channelMembers]);
 
   useEffect(() => {
-    if (!membersOpen || !activeChannelKey) return;
+    if (!membersOpen || !activeChannelKey) {
+      membersInitChannelRef.current = null;
+      return;
+    }
     void loadChannelMembers(activeChannelKey);
     if (directoryUsers.length === 0) {
       void loadDirectoryUsers();
@@ -992,8 +1128,9 @@ export function ChatView({
       return;
     }
     if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(slug)) {
+      setCreateAdvancedOpen(true);
       setCreateChannelError(
-        "Slug must be at least 2 characters, lowercase letters, numbers, and hyphens.",
+        "URL slug must be at least 2 characters using lowercase letters, numbers, and hyphens.",
       );
       return;
     }
@@ -1019,7 +1156,9 @@ export function ChatView({
         } | null;
 
         if (!res.ok) {
-          setCreateChannelError(data?.error ?? "Unable to create channel.");
+          setCreateChannelError(
+            data?.error ?? "Couldn't create the channel. Check the details and try again.",
+          );
           return;
         }
         created = data?.channel;
@@ -1040,14 +1179,23 @@ export function ChatView({
         handleSelectChannel(channelToAdd.id, channelToAdd.slug);
       }
       setCreateChannelOpen(false);
+      setCreateAdvancedOpen(false);
       setNewChannelName("");
       setNewChannelSlug("");
       setSlugManuallyEdited(false);
       setNewChannelKind("public");
       setNewChannelTopic("");
-      onNotify?.(`Created channel #${slug}.`, "success");
+      onNotify?.(
+        newChannelKind === "dm" ? `Created direct message ${name}.` : `Created channel #${slug}.`,
+        "success",
+      );
     } catch (err) {
-      setCreateChannelError(getOrpcErrorMessage(err, "Unable to create channel."));
+      setCreateChannelError(
+        getOrpcErrorMessage(
+          err,
+          "Couldn't create the channel. Check your connection and try again.",
+        ),
+      );
     } finally {
       setCreatingChannel(false);
     }
@@ -1088,7 +1236,7 @@ export function ChatView({
       } | null;
 
       if (!res.ok) {
-        onNotify?.(data?.error ?? "Unable to edit message.", "error");
+        onNotify?.(data?.error ?? "Couldn't save your edit. Try again.", "error");
         return;
       }
 
@@ -1100,14 +1248,14 @@ export function ChatView({
       cancelEditMessage();
       onNotify?.("Message updated.", "success");
     } catch {
-      onNotify?.("Network error while editing message.", "error");
+      onNotify?.("Couldn't save your edit. Check your connection and try again.", "error");
     } finally {
       setEditingSaving(false);
     }
   }
 
-  async function handleDeleteMessage(msg: ChatMessageView) {
-    if (!activeChannel || deletingMessageId === msg.id) return;
+  async function handleDeleteMessage(msg: ChatMessageView): Promise<boolean> {
+    if (!activeChannel || deletingMessageId === msg.id) return false;
     setDeletingMessageId(msg.id);
     try {
       const res = await fetch(
@@ -1116,8 +1264,10 @@ export function ChatView({
       );
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        onNotify?.(err?.error ?? "Unable to delete message.", "error");
-        return;
+        const errMsg = err?.error ?? "Couldn't delete this message. Try again.";
+        setConfirmError(errMsg);
+        onNotify?.(errMsg, "error");
+        return false;
       }
 
       setDeletedMessageIds((prev) => new Set(prev).add(msg.id));
@@ -1127,9 +1277,13 @@ export function ChatView({
       if (editingMessageId === msg.id) {
         cancelEditMessage();
       }
-      onNotify?.("Message deleted.", "success");
+      onNotify?.(msg.threadRootId ? "Reply deleted." : "Message deleted.", "success");
+      return true;
     } catch {
-      onNotify?.("Network error while deleting message.", "error");
+      const errMsg = "Couldn't delete this message. Check your connection and try again.";
+      setConfirmError(errMsg);
+      onNotify?.(errMsg, "error");
+      return false;
     } finally {
       setDeletingMessageId(null);
     }
@@ -1237,6 +1391,7 @@ export function ChatView({
     setMembersOpen(false);
     setMembersError(null);
     setPickerMessageId(null);
+    setOpenMoreMenuMsgId(null);
     setShowPinnedOnly(false);
     setIsDragActive(false);
     dragDepthRef.current = 0;
@@ -1509,8 +1664,8 @@ export function ChatView({
     }
   }
 
-  async function handleRemoveChannelMember(userId: string) {
-    if (!activeChannel || removingMemberId) return;
+  async function handleRemoveChannelMember(userId: string): Promise<boolean> {
+    if (!activeChannel || removingMemberId) return false;
     setRemovingMemberId(userId);
     setMembersError(null);
     try {
@@ -1520,15 +1675,82 @@ export function ChatView({
       );
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { error?: string } | null;
-        setMembersError(err?.error ?? "Unable to remove channel member.");
-        return;
+        const errMsg = err?.error ?? "Couldn't remove this member. Try again.";
+        setMembersError(errMsg);
+        setConfirmError(errMsg);
+        return false;
       }
       setChannelMembers((prev) => prev.filter((m) => m.userId !== userId));
       onNotify?.(`Removed member from #${activeChannel.name}.`, "success");
+      return true;
     } catch {
-      setMembersError("Network error while removing channel member.");
+      const errMsg = "Couldn't remove this member. Check your connection and try again.";
+      setMembersError(errMsg);
+      setConfirmError(errMsg);
+      return false;
     } finally {
       setRemovingMemberId(null);
+    }
+  }
+
+  async function handleConfirmDestructive() {
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      if (pendingConfirm.kind === "delete-message" || pendingConfirm.kind === "delete-reply") {
+        const ok = await handleDeleteMessage(pendingConfirm.msg);
+        if (ok) setPendingConfirm(null);
+      } else if (pendingConfirm.kind === "remove-member") {
+        const ok = await handleRemoveChannelMember(pendingConfirm.member.userId);
+        if (ok) setPendingConfirm(null);
+      } else if (pendingConfirm.kind === "remove-agent") {
+        await onRemoveAgent(pendingConfirm.channelId, pendingConfirm.agentId);
+        setPendingConfirm(null);
+      }
+    } catch (err) {
+      setConfirmError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Couldn't complete this action. Check your connection and try again.",
+      );
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
+
+  async function handleInviteAgentSubmit() {
+    if (!activeChannel || !selectedAgentId || invitingAgent) return;
+    setInvitingAgent(true);
+    setInviteError(null);
+    try {
+      await onInviteAgent(activeChannel.id, selectedAgentId, visibility);
+      setInviteOpen(false);
+    } catch (err) {
+      setInviteError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Couldn't add the agent to this channel. Check your connection and try again.",
+      );
+    } finally {
+      setInvitingAgent(false);
+    }
+  }
+
+  async function handleStartHuddleClick(channel: ChatChannelView) {
+    if (startingHuddle) return;
+    setStartingHuddle(true);
+    try {
+      await onStartHuddle(channel);
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error && err.message
+          ? err.message
+          : "Couldn't start a video huddle. Check your connection and try again.",
+        "error",
+      );
+    } finally {
+      setStartingHuddle(false);
     }
   }
 
@@ -1539,6 +1761,7 @@ export function ChatView({
     setSettingsArchived(Boolean(channel.archived));
     setSettingsPostingPolicy(channel.postingPolicy ?? "all");
     setSettingsError(null);
+    setSettingsAdvancedOpen(false);
     setSettingsOpen(true);
   }
 
@@ -1570,7 +1793,7 @@ export function ChatView({
         error?: string;
       } | null;
       if (!res.ok) {
-        setSettingsError(data?.error ?? "Unable to update channel settings.");
+        setSettingsError(data?.error ?? "Couldn't update channel settings. Try again.");
         return;
       }
 
@@ -1594,7 +1817,7 @@ export function ChatView({
         "success",
       );
     } catch {
-      setSettingsError("Network error while updating channel settings.");
+      setSettingsError("Couldn't update channel settings. Check your connection and try again.");
     } finally {
       setSettingsSaving(false);
     }
@@ -1683,7 +1906,13 @@ export function ChatView({
           // Fall through to notification
         }
       }
-      onNotify?.(getOrpcErrorMessage(err, "Unable to send message."), "error");
+      onNotify?.(
+        getOrpcErrorMessage(
+          err,
+          "Couldn't send your message. Check your connection and try again.",
+        ),
+        "error",
+      );
     } finally {
       setSending(false);
     }
@@ -1691,7 +1920,15 @@ export function ChatView({
 
   async function handleThreadSubmit(e: SyntheticEvent) {
     e.preventDefault();
-    if (!activeChannel || !activeThreadRoot || threadSending || hasThreadUploading) return;
+    if (
+      !activeChannel ||
+      activeChannel.archived ||
+      !activeThreadRoot ||
+      threadSending ||
+      hasThreadUploading
+    ) {
+      return;
+    }
     const body = threadDraft.trim();
     const attachmentIds = readyThreadAttachments.map((item) => item.attachment.id);
     const attachments = readyThreadAttachments.map((item) => item.attachment);
@@ -1719,8 +1956,6 @@ export function ChatView({
 
     setThreadDraft("");
     setThreadAlsoSendToChannel(false);
-    revokePreviewUrls(threadStagedAttachmentsRef.current);
-    setThreadStagedAttachments([]);
     setThreadSending(true);
     setThreadRepliesByRoot((prev) => ({
       ...prev,
@@ -1743,6 +1978,8 @@ export function ChatView({
         alsoSendToChannel: alsoSend,
         ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
       });
+      revokePreviewUrls(threadStagedAttachmentsRef.current);
+      setThreadStagedAttachments([]);
       const persisted = data.message as unknown as ChatMessageExtended | undefined;
       if (persisted && typeof persisted.id === "string") {
         setThreadRepliesByRoot((prev) => {
@@ -1783,8 +2020,28 @@ export function ChatView({
           );
         }
       }
-    } catch {
-      // Optimistic local reply remains visible cleanly
+    } catch (err) {
+      setThreadRepliesByRoot((prev) => ({
+        ...prev,
+        [rootId]: (prev[rootId] ?? []).filter((item) => item.id !== optimisticId),
+      }));
+      if (alsoSend) {
+        setLoadedMessagesByChannel((prev) => ({
+          ...prev,
+          [channelId]: (prev[channelId] ?? []).filter((item) => item.id !== optimisticId),
+        }));
+      }
+      setThreadDraft((current) => (current.trim().length === 0 ? body : current));
+      if (alsoSend) {
+        setThreadAlsoSendToChannel(true);
+      }
+      onNotify?.(
+        getOrpcErrorMessage(
+          err,
+          "Couldn't send your reply — your draft was restored. Check your connection and try again.",
+        ),
+        "error",
+      );
     } finally {
       setThreadSending(false);
     }
@@ -1844,6 +2101,32 @@ export function ChatView({
     setScrolledUp(distanceFromBottom > 180);
   }, []);
 
+  const createPreviewSlug = (
+    newChannelSlug.trim() || slugifyChannelName(newChannelName)
+  ).toLowerCase();
+  const createChannelTypeHint =
+    newChannelKind === "public"
+      ? "Anyone in the workspace can view and join this channel."
+      : newChannelKind === "private"
+        ? "Only invited members and workspace admins can view this channel."
+        : "Creates a private 1:1 or agent direct message room. Invite participants after creating.";
+
+  const settingsAdvancedSummary = [
+    settingsPostingPolicy === "moderators" ? "Moderators only" : "All members",
+    settingsDescription.trim() ? "Description set" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const activeWasArchived = Boolean(activeChannel?.archived);
+  const settingsSubmitLabel = settingsSaving
+    ? "Saving…"
+    : !activeWasArchived && settingsArchived
+      ? "Archive Channel"
+      : activeWasArchived && !settingsArchived
+        ? "Unarchive & Save"
+        : "Save Channel";
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card lg:grid lg:grid-cols-[240px_1fr]">
       {/* Channel & DM Sidebar */}
@@ -1860,6 +2143,7 @@ export function ChatView({
             title="Create channel"
             onClick={() => {
               setCreateChannelError(null);
+              setCreateAdvancedOpen(false);
               setCreateChannelOpen(true);
             }}
           >
@@ -1868,49 +2152,118 @@ export function ChatView({
         </div>
 
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] lg:flex-none lg:flex-col lg:items-stretch lg:gap-1 lg:overflow-x-visible [&::-webkit-scrollbar]:hidden">
-          {mergedChannels
-            .filter((c) => c.kind !== "dm")
-            .map((ch) => {
-              const channelSlug = ch.slug || ch.id;
-              const channelHref = buildWorkspacePath({
-                section: "chat",
-                chatChannel: channelSlug,
-              });
-              const isActive = ch.id === activeChannel?.id;
-              return (
-                <a
-                  key={ch.id}
-                  href={channelHref}
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={(e) => {
-                    if (isModifiedLinkClick(e)) return;
-                    e.preventDefault();
-                    handleSelectChannel(ch.id, channelSlug);
-                  }}
-                  className={cn(
-                    "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-colors duration-150 lg:border-transparent",
-                    isActive
-                      ? "border-primary/30 bg-sidebar-accent text-primary lg:border-transparent"
-                      : "border-border/70 bg-card/80 text-muted-foreground hover:bg-muted hover:text-foreground lg:bg-transparent",
+          {regularChannels.map((ch) => {
+            const channelSlug = ch.slug || ch.id;
+            const channelHref = buildWorkspacePath({
+              section: "chat",
+              chatChannel: channelSlug,
+            });
+            const isActive = ch.id === activeChannel?.id;
+            return (
+              <a
+                key={ch.id}
+                href={channelHref}
+                aria-current={isActive ? "page" : undefined}
+                title={ch.archived ? `${ch.name} (archived)` : ch.name}
+                onClick={(e) => {
+                  if (isModifiedLinkClick(e)) return;
+                  e.preventDefault();
+                  handleSelectChannel(ch.id, channelSlug);
+                }}
+                className={cn(
+                  "flex min-h-11 shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-colors duration-150 lg:border-transparent",
+                  isActive
+                    ? "border-primary/30 bg-sidebar-accent text-primary lg:border-transparent"
+                    : "border-border/70 bg-card/80 text-muted-foreground hover:bg-muted hover:text-foreground lg:bg-transparent",
+                  ch.archived && !isActive && "opacity-75",
+                )}
+              >
+                <span className="flex items-center gap-1.5 truncate lg:gap-2">
+                  {ch.kind === "private" ? (
+                    <Lock className="size-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Hash className="size-3.5 shrink-0" aria-hidden="true" />
                   )}
-                >
-                  <span className="flex items-center gap-1.5 truncate lg:gap-2">
-                    {ch.kind === "private" ? (
-                      <Lock className="size-3.5 shrink-0" aria-hidden="true" />
-                    ) : (
-                      <Hash className="size-3.5 shrink-0" aria-hidden="true" />
-                    )}
-                    <span className="truncate">{ch.name}</span>
-                  </span>
+                  <span className="truncate">{ch.name}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  {ch.archived && (
+                    <Archive className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  )}
+                  {ch.unreadCount > 0 && !isActive && (
+                    <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
+                      {ch.unreadCount > 99 ? "99+" : ch.unreadCount}
+                      <span className="sr-only"> unread</span>
+                    </span>
+                  )}
                   {ch.activeHuddleId && (
                     <Headphones
                       className="size-3.5 shrink-0 text-state-success"
                       aria-label="Active huddle"
                     />
                   )}
-                </a>
-              );
-            })}
+                </span>
+              </a>
+            );
+          })}
+
+          {/* Mobile & Tablet (< lg) Agent DMs in horizontal strip */}
+          {dmChannels.length > 0 && (
+            <>
+              {regularChannels.length > 0 && (
+                <span className="h-5 w-px shrink-0 bg-border lg:hidden" aria-hidden="true" />
+              )}
+              {dmChannels.map((ch) => {
+                const channelSlug = ch.slug || ch.id;
+                const channelHref = buildWorkspacePath({
+                  section: "chat",
+                  chatChannel: channelSlug,
+                });
+                const isActive = ch.id === activeChannel?.id;
+                return (
+                  <a
+                    key={`mobile-dm-${ch.id}`}
+                    href={channelHref}
+                    aria-current={isActive ? "page" : undefined}
+                    title={ch.archived ? `${ch.name} (archived)` : `${ch.name} (direct message)`}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      e.preventDefault();
+                      handleSelectChannel(ch.id, channelSlug);
+                    }}
+                    className={cn(
+                      "flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-colors duration-150 lg:hidden",
+                      isActive
+                        ? "border-primary/30 bg-sidebar-accent text-primary"
+                        : "border-border/70 bg-card/80 text-muted-foreground hover:bg-muted hover:text-foreground",
+                      ch.archived && !isActive && "opacity-75",
+                    )}
+                  >
+                    <Bot className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate">{ch.name}</span>
+                    {ch.archived && (
+                      <Archive
+                        className="size-3 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {ch.unreadCount > 0 && !isActive && (
+                      <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
+                        {ch.unreadCount > 99 ? "99+" : ch.unreadCount}
+                        <span className="sr-only"> unread</span>
+                      </span>
+                    )}
+                    {ch.activeHuddleId && (
+                      <Headphones
+                        className="size-3.5 shrink-0 text-state-success"
+                        aria-label="Active huddle"
+                      />
+                    )}
+                  </a>
+                );
+              })}
+            </>
+          )}
         </div>
 
         <Button
@@ -1921,52 +2274,110 @@ export function ChatView({
           title="Create channel"
           onClick={() => {
             setCreateChannelError(null);
+            setCreateAdvancedOpen(false);
             setCreateChannelOpen(true);
           }}
         >
           <Plus className="size-4" aria-hidden="true" />
         </Button>
 
-        <p className="mt-4 hidden px-2 pb-1.5 text-xs font-medium text-muted-foreground lg:block">
-          Agent DMs
-        </p>
-        <div className="mt-1 hidden flex-col gap-1 lg:flex">
-          {mergedChannels
-            .filter((c) => c.kind === "dm")
-            .map((ch) => {
-              const channelSlug = ch.slug || ch.id;
-              const channelHref = buildWorkspacePath({
-                section: "chat",
-                chatChannel: channelSlug,
-              });
-              const isActive = ch.id === activeChannel?.id;
-              return (
-                <a
-                  key={ch.id}
-                  href={channelHref}
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={(e) => {
-                    if (isModifiedLinkClick(e)) return;
-                    e.preventDefault();
-                    handleSelectChannel(ch.id, channelSlug);
-                  }}
-                  className={cn(
-                    "flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-sm font-medium no-underline transition-colors duration-150",
-                    isActive
-                      ? "bg-sidebar-accent text-primary"
-                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                  )}
-                >
-                  <Bot className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  <span className="truncate">{ch.name}</span>
-                </a>
-              );
-            })}
-        </div>
+        {dmChannels.length > 0 && (
+          <>
+            <p className="mt-4 hidden px-2 pb-1.5 text-xs font-medium text-muted-foreground lg:block">
+              Agent DMs
+            </p>
+            <div className="mt-1 hidden flex-col gap-1 lg:flex">
+              {dmChannels.map((ch) => {
+                const channelSlug = ch.slug || ch.id;
+                const channelHref = buildWorkspacePath({
+                  section: "chat",
+                  chatChannel: channelSlug,
+                });
+                const isActive = ch.id === activeChannel?.id;
+                return (
+                  <a
+                    key={ch.id}
+                    href={channelHref}
+                    aria-current={isActive ? "page" : undefined}
+                    title={ch.archived ? `${ch.name} (archived)` : ch.name}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      e.preventDefault();
+                      handleSelectChannel(ch.id, channelSlug);
+                    }}
+                    className={cn(
+                      "flex min-h-11 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium no-underline transition-colors duration-150",
+                      isActive
+                        ? "bg-sidebar-accent text-primary"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      ch.archived && !isActive && "opacity-75",
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Bot className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                      <span className="truncate">{ch.name}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {ch.archived && (
+                        <Archive
+                          className="size-3 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      )}
+                      {ch.unreadCount > 0 && !isActive && (
+                        <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
+                          {ch.unreadCount > 99 ? "99+" : ch.unreadCount}
+                          <span className="sr-only"> unread</span>
+                        </span>
+                      )}
+                      {ch.activeHuddleId && (
+                        <Headphones
+                          className="size-3.5 shrink-0 text-state-success"
+                          aria-label="Active huddle"
+                        />
+                      )}
+                    </span>
+                  </a>
+                );
+              })}
+            </div>
+          </>
+        )}
       </aside>
 
-      {/* Active Conversation Stream + Optional Right Thread Panel */}
-      {activeChannel && (
+      {/* Active Conversation Stream + Optional Right Thread Panel, or Zero-Channels Empty State */}
+      {!activeChannel ? (
+        <section
+          aria-label="Conversation"
+          className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
+        >
+          <img
+            src="/logos/chat.webp"
+            alt=""
+            width={56}
+            height={56}
+            className="size-14 object-contain opacity-90"
+          />
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-foreground">No channels yet</h2>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              Create your first channel to message teammates or invite an AI agent.
+            </p>
+          </div>
+          <Button
+            variant="primary"
+            size="touch"
+            onClick={() => {
+              setCreateChannelError(null);
+              setCreateAdvancedOpen(false);
+              setCreateChannelOpen(true);
+            }}
+          >
+            <Plus className="size-4" aria-hidden="true" />
+            <span>Create Channel</span>
+          </Button>
+        </section>
+      ) : (
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <section
             aria-label="Conversation"
@@ -1982,8 +2393,7 @@ export function ChatView({
                   <Upload className="size-6" aria-hidden="true" />
                 </div>
                 <p className="text-sm font-semibold text-foreground">
-                  Drop files to upload to{" "}
-                  {activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}
+                  Drop files to upload to {formatChannelLabel(activeChannel)}
                 </p>
                 <p className="text-xs tabular-nums text-muted-foreground">
                   Up to {formatBytes(CHAT_MEDIA_LIMITS.maxAttachmentBytes)} each · Max{" "}
@@ -1991,12 +2401,12 @@ export function ChatView({
                 </p>
               </div>
             )}
-            {/* Room Header */}
+            {/* Channel Header */}
             <div className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                   <h2 className="truncate text-base font-semibold text-foreground">
-                    {activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}
+                    {formatChannelLabel(activeChannel)}
                   </h2>
                   {activeChannel.kind === "private" && <Badge tone="neutral">Private</Badge>}
                   {activeChannel.archived && (
@@ -2011,13 +2421,19 @@ export function ChatView({
                       Live
                     </Badge>
                   )}
+                  {activeChannel.agents.length === 0 && (
+                    <Badge tone="neutral" title="No AI agents have access to this channel">
+                      <ShieldCheck className="size-3" aria-hidden="true" />
+                      Humans only
+                    </Badge>
+                  )}
                   {pinnedCount > 0 && (
                     <Button
                       variant={showPinnedOnly ? "secondary" : "ghost"}
                       size="sm"
                       onClick={() => setShowPinnedOnly((v) => !v)}
                       className={cn(
-                        "h-auto min-h-11 shrink-0 whitespace-nowrap tabular-nums sm:min-h-9",
+                        "h-auto min-h-11 shrink-0 whitespace-nowrap tabular-nums lg:min-h-9",
                         showPinnedOnly
                           ? "text-primary"
                           : "text-muted-foreground hover:text-foreground",
@@ -2032,20 +2448,23 @@ export function ChatView({
                     </Button>
                   )}
                 </div>
-                <p className="truncate text-xs text-muted-foreground">{activeChannel.topic}</p>
+                {activeChannel.topic && (
+                  <p className="truncate text-xs text-muted-foreground">{activeChannel.topic}</p>
+                )}
                 {activeChannel.description && (
                   <p className="truncate text-[11px] text-muted-foreground/85">
                     {activeChannel.description}
                   </p>
                 )}
               </div>
-              <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] sm:w-auto sm:flex-wrap sm:gap-2 sm:overflow-visible [&::-webkit-scrollbar]:hidden">
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 sm:w-auto sm:gap-2">
                 {activeChannel.kind !== "dm" && (
                   <Button
                     variant={membersOpen ? "secondary" : "ghost"}
                     size="sm"
+                    title="Channel members"
                     className={cn(
-                      "h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9",
+                      "h-auto min-h-11 shrink-0 whitespace-nowrap lg:min-h-9",
                       !membersOpen && "text-muted-foreground hover:text-foreground",
                     )}
                     onClick={() => {
@@ -2064,8 +2483,9 @@ export function ChatView({
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground sm:min-h-9"
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground lg:min-h-9"
                     aria-label="Channel settings"
+                    title="Channel settings"
                     onClick={() => openChannelSettingsModal(activeChannel)}
                   >
                     <Settings2 className="size-3.5" aria-hidden="true" />
@@ -2075,8 +2495,12 @@ export function ChatView({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground sm:min-h-9"
-                  onClick={() => setInviteOpen(true)}
+                  title="Add agent to channel"
+                  className="h-auto min-h-11 shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground lg:min-h-9"
+                  onClick={() => {
+                    setInviteError(null);
+                    setInviteOpen(true);
+                  }}
                 >
                   <UserPlus className="size-3.5" aria-hidden="true" />
                   <span>Add Agent</span>
@@ -2085,7 +2509,7 @@ export function ChatView({
                   <Button
                     variant="primary"
                     size="sm"
-                    className="h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9"
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap lg:min-h-9"
                     onClick={() => {
                       if (activeChannel.activeHuddleId) {
                         onJoinMeeting(activeChannel.activeHuddleId);
@@ -2099,48 +2523,68 @@ export function ChatView({
                   <Button
                     variant="secondary"
                     size="sm"
-                    className="h-auto min-h-11 shrink-0 whitespace-nowrap sm:min-h-9"
-                    onClick={() => void onStartHuddle(activeChannel)}
+                    disabled={startingHuddle}
+                    className="h-auto min-h-11 shrink-0 whitespace-nowrap lg:min-h-9"
+                    onClick={() => void handleStartHuddleClick(activeChannel)}
                   >
-                    <Headphones className="size-3.5" aria-hidden="true" />
-                    <span>Start Huddle</span>
+                    {startingHuddle ? (
+                      <Loader2
+                        className="size-3.5 animate-spin motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Headphones className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>{startingHuddle ? "Starting…" : "Start Huddle"}</span>
                   </Button>
                 )}
               </div>
             </div>
 
-            {/* Explicit Agent Presence Disclosure Bar */}
-            <div className="flex shrink-0 min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-muted/40 px-3 py-1.5 text-xs [scrollbar-width:none] sm:flex-wrap sm:px-4 [&::-webkit-scrollbar]:hidden">
-              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-muted-foreground">
-                <Bot className="size-3.5 text-primary" aria-hidden="true" />
-                Agents in room:
-              </span>
-              {activeChannel.agents.length === 0 ? (
-                <span className="shrink-0 whitespace-nowrap text-muted-foreground">
-                  None (default-deny — humans only)
+            {/* Explicit Agent Presence Disclosure Bar — Layer 1 whenever >= 1 agent has access */}
+            {activeChannel.agents.length > 0 && (
+              <div className="flex shrink-0 min-w-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-xs sm:px-4">
+                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-muted-foreground">
+                  <Bot className="size-3.5 text-primary" aria-hidden="true" />
+                  {activeChannel.kind === "dm" ? "Agents here:" : "Agents in channel:"}
                 </span>
-              ) : (
-                activeChannel.agents.map((ag) => (
-                  <span
-                    key={ag.agentId}
-                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-primary/25 bg-accent px-2 py-0.5 text-xs font-medium text-foreground"
-                  >
-                    <span>@{ag.handle}</span>
-                    <span className="text-[10px] text-muted-foreground">
-                      ({ag.paused ? "paused" : ag.visibility})
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`Remove @${ag.handle} from room`}
-                      onClick={() => void onRemoveAgent(activeChannel.id, ag.agentId)}
-                      className="cursor-pointer rounded text-muted-foreground hover:text-destructive"
+                {activeChannel.agents.map((ag) => {
+                  const removeLabel =
+                    activeChannel.kind === "dm"
+                      ? `Remove @${ag.handle} from direct message`
+                      : `Remove @${ag.handle} from channel`;
+                  return (
+                    <span
+                      key={ag.agentId}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-primary/25 bg-accent ps-2 pe-1 py-0 text-xs font-medium text-foreground sm:py-0.5"
                     >
-                      <X className="size-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))
-              )}
-            </div>
+                      <span>@{ag.handle}</span>
+                      <span className="text-[10px] text-muted-foreground">
+                        ({ag.paused ? "paused" : formatAgentVisibility(ag.visibility)})
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={removeLabel}
+                        title={removeLabel}
+                        onClick={() => {
+                          setConfirmError(null);
+                          setPendingConfirm({
+                            kind: "remove-agent",
+                            channelId: activeChannel.id,
+                            channelLabel: formatChannelLabel(activeChannel),
+                            agentId: ag.agentId,
+                            handle: ag.handle,
+                          });
+                        }}
+                        className="inline-flex -me-1 min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-7 sm:min-w-7"
+                      >
+                        <X className="size-3.5 sm:size-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Messages + Floating Jump-to-Latest Overlay */}
             <div className="relative flex min-h-0 flex-1 flex-col">
@@ -2193,12 +2637,17 @@ export function ChatView({
                     </p>
                     {!showPinnedOnly && (
                       <p className="max-w-sm text-xs text-muted-foreground">
-                        Start the conversation below — mention an agent with @handle once added to
-                        this room.
+                        Send a message below to start the conversation. Mention any added agent with
+                        @handle.
                       </p>
                     )}
                     {showPinnedOnly && (
-                      <Button variant="outline" size="sm" onClick={() => setShowPinnedOnly(false)}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-auto min-h-11 sm:min-h-9"
+                        onClick={() => setShowPinnedOnly(false)}
+                      >
                         Show all messages
                       </Button>
                     )}
@@ -2211,6 +2660,7 @@ export function ChatView({
                     const isThreadOpen = activeThreadRootId === (msg.threadRootId ?? msg.id);
                     const isPickerOpen = pickerMessageId === msg.id;
                     const isEditing = editingMessageId === msg.id;
+                    const isMoreOpen = openMoreMenuMsgId === msg.id;
                     const allowEdit = canEditMessage(msg);
                     const allowDelete = canDeleteMessage(msg);
                     const broadcastThreadRootId =
@@ -2328,23 +2778,27 @@ export function ChatView({
                                   type="button"
                                   variant="primary"
                                   size="sm"
-                                  className="min-h-11"
+                                  className="h-auto min-h-11 sm:min-h-8"
                                   disabled={editingSaving || !editingDraft.trim()}
                                   onClick={() => void saveEditMessage(msg)}
                                 >
                                   <Check className="size-3.5" aria-hidden="true" />
-                                  <span>{editingSaving ? "Saving…" : "Save"}</span>
+                                  <span>{editingSaving ? "Saving…" : "Save Edit"}</span>
                                 </Button>
                                 <Button
                                   type="button"
                                   variant="outline"
                                   size="sm"
-                                  className="min-h-11"
+                                  className="h-auto min-h-11 sm:min-h-8"
                                   disabled={editingSaving}
                                   onClick={cancelEditMessage}
                                 >
                                   Cancel
                                 </Button>
+                                <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                                  <kbd className="font-mono">Enter</kbd> to save ·{" "}
+                                  <kbd className="font-mono">Esc</kbd> to cancel
+                                </span>
                               </div>
                             </div>
                           ) : (
@@ -2377,7 +2831,7 @@ export function ChatView({
                                   aria-label={`Toggle ${r.emoji} reaction (${r.count})`}
                                   onClick={() => void handleToggleReaction(msg, r.emoji)}
                                   className={cn(
-                                    "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                                    "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors duration-150 sm:min-h-7",
                                     r.reactedByMe
                                       ? "border-primary/40 bg-accent text-primary"
                                       : "border-border bg-muted/60 text-foreground hover:bg-muted",
@@ -2390,8 +2844,11 @@ export function ChatView({
                               {replyCount > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() => setActiveThreadRootId(msg.id)}
-                                  className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent"
+                                  onClick={() => {
+                                    setMembersOpen(false);
+                                    setActiveThreadRootId(msg.id);
+                                  }}
+                                  className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors duration-150 hover:bg-accent sm:min-h-7"
                                 >
                                   <MessageSquare className="size-3.5" aria-hidden="true" />
                                   <span className="tabular-nums">
@@ -2402,43 +2859,52 @@ export function ChatView({
                             </div>
                           )}
 
-                          {/* Message Quick Actions: quiet ghost row below body on mobile, floating hover pill top-right on sm+ */}
+                          {/* Message Quick Actions: React/Reply/Pin + More menu on < sm mobile; floating hover pill on sm+ */}
                           <div
                             className={cn(
                               "mt-1 flex flex-wrap items-center gap-0.5 sm:absolute sm:end-2 sm:top-1.5 sm:z-10 sm:mt-0 sm:flex-nowrap sm:rounded-lg sm:border sm:border-border sm:bg-card/95 sm:p-0.5 sm:shadow-xs sm:opacity-0 sm:transition-opacity sm:duration-100 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
-                              isPickerOpen && "sm:opacity-100",
+                              (isPickerOpen || isMoreOpen) && "sm:opacity-100",
                             )}
                           >
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                setOpenMoreMenuMsgId(null);
                                 setPickerMessageId((current) =>
                                   current === msg.id ? null : msg.id,
-                                )
-                              }
+                                );
+                              }}
                               aria-label="Add reaction"
+                              title="Add reaction"
                               aria-expanded={isPickerOpen}
                               className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
                             >
                               <SmilePlus className="size-3.5" aria-hidden="true" />
-                              <span>+ React</span>
+                              <span>React</span>
                             </button>
                             <button
                               type="button"
+                              title="Reply in thread"
                               onClick={() => {
+                                setOpenMoreMenuMsgId(null);
                                 setMembersOpen(false);
                                 setActiveThreadRootId(msg.threadRootId ?? msg.id);
                               }}
                               className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
                             >
                               <MessageSquare className="size-3.5" aria-hidden="true" />
-                              <span>Reply in thread</span>
+                              <span className="sm:hidden">Reply</span>
+                              <span className="hidden sm:inline">Reply in thread</span>
                             </button>
                             <button
                               type="button"
                               aria-pressed={isPinned}
                               aria-label={isPinned ? "Unpin message" : "Pin message"}
-                              onClick={() => void handleTogglePin(msg)}
+                              title={isPinned ? "Unpin message" : "Pin message"}
+                              onClick={() => {
+                                setOpenMoreMenuMsgId(null);
+                                void handleTogglePin(msg);
+                              }}
                               className={cn(
                                 "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors duration-150 sm:min-h-8",
                                 isPinned
@@ -2449,12 +2915,32 @@ export function ChatView({
                               <Pin className="size-3.5" aria-hidden="true" />
                               <span>{isPinned ? "Pinned" : "Pin"}</span>
                             </button>
+                            {(allowEdit || allowDelete) && (
+                              <button
+                                type="button"
+                                aria-label="More message actions"
+                                title="More message actions"
+                                aria-expanded={isMoreOpen}
+                                onClick={() =>
+                                  setOpenMoreMenuMsgId((current) =>
+                                    current === msg.id ? null : msg.id,
+                                  )
+                                }
+                                className={cn(
+                                  "inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:hidden",
+                                  isMoreOpen && "bg-accent text-foreground",
+                                )}
+                              >
+                                <MoreHorizontal className="size-4" aria-hidden="true" />
+                              </button>
+                            )}
                             {allowEdit && (
                               <button
                                 type="button"
                                 aria-label="Edit message"
+                                title="Edit message"
                                 onClick={() => startEditMessage(msg)}
-                                className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:min-h-8"
+                                className="hidden min-h-8 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:inline-flex"
                               >
                                 <Edit3 className="size-3.5" aria-hidden="true" />
                                 <span>Edit</span>
@@ -2464,15 +2950,57 @@ export function ChatView({
                               <button
                                 type="button"
                                 aria-label="Delete message"
+                                title="Delete message"
                                 disabled={deletingMessageId === msg.id}
-                                onClick={() => void handleDeleteMessage(msg)}
-                                className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50 sm:min-h-8"
+                                onClick={() => {
+                                  setConfirmError(null);
+                                  setPendingConfirm({ kind: "delete-message", msg });
+                                }}
+                                className="hidden min-h-8 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50 sm:inline-flex"
                               >
                                 <Trash2 className="size-3.5" aria-hidden="true" />
                                 <span>Delete</span>
                               </button>
                             )}
                           </div>
+
+                          {/* Mobile (< sm) expanded Edit / Delete row */}
+                          {isMoreOpen && (allowEdit || allowDelete) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-muted/40 p-1 sm:hidden">
+                              {allowEdit && (
+                                <button
+                                  type="button"
+                                  aria-label="Edit message"
+                                  title="Edit message"
+                                  onClick={() => {
+                                    setOpenMoreMenuMsgId(null);
+                                    startEditMessage(msg);
+                                  }}
+                                  className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-accent"
+                                >
+                                  <Edit3 className="size-3.5" aria-hidden="true" />
+                                  <span>Edit</span>
+                                </button>
+                              )}
+                              {allowDelete && (
+                                <button
+                                  type="button"
+                                  aria-label="Delete message"
+                                  title="Delete message"
+                                  disabled={deletingMessageId === msg.id}
+                                  onClick={() => {
+                                    setOpenMoreMenuMsgId(null);
+                                    setConfirmError(null);
+                                    setPendingConfirm({ kind: "delete-message", msg });
+                                  }}
+                                  className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-destructive transition-colors duration-150 hover:bg-destructive/10 disabled:opacity-50"
+                                >
+                                  <Trash2 className="size-3.5" aria-hidden="true" />
+                                  <span>Delete</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </article>
                     );
@@ -2486,7 +3014,7 @@ export function ChatView({
                   <button
                     type="button"
                     onClick={() => scrollToLatest("smooth")}
-                    className="pointer-events-auto inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/95 px-3 text-xs font-medium text-foreground shadow-sm backdrop-blur-xs transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    className="pointer-events-auto inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/95 px-3 text-xs font-medium text-foreground shadow-sm backdrop-blur-xs transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8"
                   >
                     <ArrowDown className="size-3.5 text-primary" aria-hidden="true" />
                     <span>Jump to latest</span>
@@ -2501,13 +3029,24 @@ export function ChatView({
               className="shrink-0 border-t border-border bg-card p-2.5 sm:p-3"
             >
               {activeChannel.archived ? (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
                   <span className="flex items-center gap-2">
                     <Archive className="size-4 shrink-0" aria-hidden="true" />
                     <span>
                       This channel is archived. Unarchive it in Settings to post messages.
                     </span>
                   </span>
+                  {activeChannel.kind !== "dm" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-auto min-h-11 shrink-0 lg:min-h-9"
+                      onClick={() => openChannelSettingsModal(activeChannel)}
+                    >
+                      Open Settings
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <div>
@@ -2555,7 +3094,7 @@ export function ChatView({
                           e.currentTarget.form?.requestSubmit();
                         }
                       }}
-                      placeholder={`Message ${activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}…`}
+                      placeholder={`Message ${formatChannelLabel(activeChannel)}…`}
                       aria-label="Message input"
                       className="min-h-11 max-h-36 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-3.5 py-2.5 text-base leading-snug text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none md:text-sm"
                     />
@@ -2566,10 +3105,20 @@ export function ChatView({
                       className="shrink-0"
                       disabled={!canSubmitMain}
                     >
-                      <Send className="size-4" aria-hidden="true" />
-                      <span>Send</span>
+                      {sending ? (
+                        <Loader2
+                          className="size-4 animate-spin motion-reduce:animate-none"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Send className="size-4" aria-hidden="true" />
+                      )}
+                      <span>{sending ? "Sending…" : "Send"}</span>
                     </Button>
                   </div>
+                  <p className="mt-1 text-[11px] text-muted-foreground sm:hidden">
+                    Markdown and file attachments supported
+                  </p>
                   <p className="mt-1 hidden text-[11px] text-muted-foreground sm:block">
                     Markdown supported · Paste or drop files ·{" "}
                     <kbd className="font-mono">Enter</kbd> to send ·{" "}
@@ -2582,28 +3131,27 @@ export function ChatView({
 
           {/* Threaded Replies Side-Panel (overlay drawer < xl, side column on xl:) */}
           {activeThreadRoot && (
-            <div className="fixed inset-0 z-40 flex justify-end xl:static xl:z-auto xl:w-96 xl:shrink-0">
+            <div className="fixed inset-0 z-40 flex justify-end xl:static xl:z-auto xl:w-88 xl:shrink-0">
               <button
                 type="button"
                 aria-label="Close thread panel"
+                title="Close thread panel"
                 onClick={() => setActiveThreadRootId(null)}
                 className="fixed inset-0 cursor-default bg-black/45 xl:hidden"
               />
-              <aside
-                aria-label="Thread replies"
-                className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none"
-              >
+              <ChatSidePanel isOverlay={!isXlViewport} label="Thread replies">
                 <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-semibold text-foreground">Thread</h3>
                     <p className="truncate text-xs text-muted-foreground">
-                      {activeChannel.kind === "dm" ? activeChannel.name : `#${activeChannel.name}`}
+                      {formatChannelLabel(activeChannel)}
                     </p>
                   </div>
                   <Button
                     variant="ghost"
                     size="icon-touch"
                     aria-label="Close thread panel"
+                    title="Close thread panel"
                     onClick={() => setActiveThreadRootId(null)}
                   >
                     <X className="size-4" aria-hidden="true" />
@@ -2701,6 +3249,7 @@ export function ChatView({
                                   <button
                                     type="button"
                                     aria-label="Add reaction to reply"
+                                    title="Add reaction"
                                     aria-expanded={isReplyPickerOpen}
                                     onClick={() =>
                                       setPickerMessageId((current) =>
@@ -2715,6 +3264,7 @@ export function ChatView({
                                     <button
                                       type="button"
                                       aria-label="Edit thread reply"
+                                      title="Edit thread reply"
                                       onClick={() => startEditMessage(reply)}
                                       className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground sm:min-h-7 sm:min-w-7"
                                     >
@@ -2725,8 +3275,12 @@ export function ChatView({
                                     <button
                                       type="button"
                                       aria-label="Delete thread reply"
+                                      title="Delete thread reply"
                                       disabled={deletingMessageId === reply.id}
-                                      onClick={() => void handleDeleteMessage(reply)}
+                                      onClick={() => {
+                                        setConfirmError(null);
+                                        setPendingConfirm({ kind: "delete-reply", msg: reply });
+                                      }}
                                       className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded text-destructive transition-colors duration-150 hover:bg-destructive/10 sm:min-h-7 sm:min-w-7"
                                     >
                                       <Trash2 className="size-3" aria-hidden="true" />
@@ -2758,25 +3312,33 @@ export function ChatView({
                                     }}
                                     className="min-h-11 max-h-36 w-full resize-none rounded-lg border border-input bg-background px-2.5 py-2 text-base leading-relaxed text-foreground md:text-sm"
                                   />
-                                  <div className="flex gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <Button
                                       type="button"
                                       variant="primary"
                                       size="sm"
+                                      className="h-auto min-h-11 sm:min-h-8"
                                       disabled={editingSaving || !editingDraft.trim()}
                                       onClick={() => void saveEditMessage(reply)}
                                     >
-                                      Save
+                                      <Check className="size-3.5" aria-hidden="true" />
+                                      <span>{editingSaving ? "Saving…" : "Save Edit"}</span>
                                     </Button>
                                     <Button
                                       type="button"
                                       variant="outline"
                                       size="sm"
+                                      className="h-auto min-h-11 sm:min-h-8"
+                                      disabled={editingSaving}
                                       onClick={cancelEditMessage}
                                     >
                                       Cancel
                                     </Button>
                                   </div>
+                                  <p className="hidden text-[11px] text-muted-foreground sm:block">
+                                    <kbd className="font-mono">Enter</kbd> to save ·{" "}
+                                    <kbd className="font-mono">Esc</kbd> to cancel
+                                  </p>
                                 </div>
                               ) : (
                                 reply.body.trim().length > 0 && (
@@ -2805,12 +3367,13 @@ export function ChatView({
                                       key={r.emoji}
                                       type="button"
                                       aria-pressed={r.reactedByMe}
+                                      aria-label={`Toggle ${r.emoji} reaction (${r.count})`}
                                       onClick={() => void handleToggleReaction(reply, r.emoji)}
                                       className={cn(
-                                        "inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-xs transition-colors duration-150 sm:min-h-8",
+                                        "inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors duration-150 sm:min-h-7 sm:px-1.5",
                                         r.reactedByMe
                                           ? "border-primary/40 bg-accent text-primary"
-                                          : "border-border bg-muted/60 text-foreground",
+                                          : "border-border bg-muted/60 text-foreground hover:bg-muted",
                                       )}
                                     >
                                       <span>{r.emoji}</span>
@@ -2831,103 +3394,130 @@ export function ChatView({
                   onSubmit={handleThreadSubmit}
                   className="shrink-0 border-t border-border bg-card p-3"
                 >
-                  <StagedAttachmentTray
-                    items={threadStagedAttachments}
-                    onRemove={(localId) => handleRemoveStaged("thread", localId)}
-                    onRetry={(localId) => handleRetryStaged("thread", localId)}
-                  />
-                  <input
-                    ref={threadFileInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      const files = Array.from(e.target.files ?? []);
-                      e.target.value = "";
-                      if (files.length > 0) {
-                        uploadChatFiles(files, "thread");
-                      }
-                    }}
-                  />
-                  <div className="flex items-end gap-2">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-touch"
-                      aria-label="Attach files to thread reply"
-                      title="Attach files"
-                      onClick={() => threadFileInputRef.current?.click()}
-                    >
-                      <Paperclip className="size-4" aria-hidden="true" />
-                    </Button>
-                    <textarea
-                      ref={threadComposerRef}
-                      rows={1}
-                      value={threadDraft}
-                      onChange={(e) => {
-                        setThreadDraft(e.target.value);
-                        resizeAutoTextarea(e.currentTarget, 120);
-                      }}
-                      onPaste={(e) => handleComposerPaste(e, "thread")}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          e.currentTarget.form?.requestSubmit();
-                        }
-                      }}
-                      placeholder="Reply in thread…"
-                      aria-label="Thread reply input"
-                      className="min-h-11 max-h-32 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-3 py-2.5 text-base leading-snug text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none md:text-sm"
-                    />
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      size="touch"
-                      className="shrink-0"
-                      disabled={!canSubmitThread}
-                    >
-                      <Send className="size-4" aria-hidden="true" />
-                      <span>Reply</span>
-                    </Button>
-                  </div>
-                  <label className="mt-1.5 inline-flex min-h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none hover:text-foreground sm:min-h-8">
-                    <input
-                      type="checkbox"
-                      checked={threadAlsoSendToChannel}
-                      onChange={(e) => setThreadAlsoSendToChannel(e.target.checked)}
-                      className="size-4 rounded border-input accent-primary"
-                    />
-                    <span>
-                      {activeChannel.kind === "dm"
-                        ? "Also send to conversation"
-                        : `Also send to #${activeChannel.name}`}
-                    </span>
-                  </label>
+                  {activeChannel.archived ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+                      <span className="flex items-center gap-2">
+                        <Archive className="size-4 shrink-0" aria-hidden="true" />
+                        <span>This channel is archived. Unarchive it in Settings to reply.</span>
+                      </span>
+                      {activeChannel.kind !== "dm" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-auto min-h-11 shrink-0 lg:min-h-9"
+                          onClick={() => openChannelSettingsModal(activeChannel)}
+                        >
+                          Open Settings
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <StagedAttachmentTray
+                        items={threadStagedAttachments}
+                        onRemove={(localId) => handleRemoveStaged("thread", localId)}
+                        onRetry={(localId) => handleRetryStaged("thread", localId)}
+                      />
+                      <input
+                        ref={threadFileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files ?? []);
+                          e.target.value = "";
+                          if (files.length > 0) {
+                            uploadChatFiles(files, "thread");
+                          }
+                        }}
+                      />
+                      <div className="flex items-end gap-2">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-touch"
+                          aria-label="Attach files to thread reply"
+                          title="Attach files"
+                          onClick={() => threadFileInputRef.current?.click()}
+                        >
+                          <Paperclip className="size-4" aria-hidden="true" />
+                        </Button>
+                        <textarea
+                          ref={threadComposerRef}
+                          rows={1}
+                          value={threadDraft}
+                          onChange={(e) => {
+                            setThreadDraft(e.target.value);
+                            resizeAutoTextarea(e.currentTarget, 120);
+                          }}
+                          onPaste={(e) => handleComposerPaste(e, "thread")}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              e.currentTarget.form?.requestSubmit();
+                            }
+                          }}
+                          placeholder="Reply in thread…"
+                          aria-label="Thread reply input"
+                          className="min-h-11 max-h-32 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-3 py-2.5 text-base leading-snug text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none md:text-sm"
+                        />
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="touch"
+                          className="shrink-0"
+                          disabled={!canSubmitThread}
+                        >
+                          {threadSending ? (
+                            <Loader2
+                              className="size-4 animate-spin motion-reduce:animate-none"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Send className="size-4" aria-hidden="true" />
+                          )}
+                          <span>{threadSending ? "Sending…" : "Send Reply"}</span>
+                        </Button>
+                      </div>
+                      <label className="mt-1.5 inline-flex min-h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none hover:text-foreground lg:min-h-8">
+                        <input
+                          type="checkbox"
+                          checked={threadAlsoSendToChannel}
+                          onChange={(e) => setThreadAlsoSendToChannel(e.target.checked)}
+                          className="size-4 rounded border-input accent-primary"
+                        />
+                        <span>
+                          {activeChannel.kind === "dm"
+                            ? "Also send to direct message"
+                            : `Also send to #${activeChannel.name}`}
+                        </span>
+                      </label>
+                    </>
+                  )}
                 </form>
-              </aside>
+              </ChatSidePanel>
             </div>
           )}
 
-          {/* Human Channel Members Side-Panel */}
+          {/* Channel Members Side-Panel */}
           {membersOpen && activeChannel.kind !== "dm" && (
-            <div className="fixed inset-0 z-40 flex justify-end xl:static xl:z-auto xl:w-96 xl:shrink-0">
+            <div className="fixed inset-0 z-40 flex justify-end xl:static xl:z-auto xl:w-88 xl:shrink-0">
               <button
                 type="button"
                 aria-label="Close members panel"
+                title="Close members panel"
                 onClick={() => setMembersOpen(false)}
                 className="fixed inset-0 cursor-default bg-black/45 xl:hidden"
               />
-              <aside
-                aria-label="Channel members"
-                className="relative z-10 flex h-full w-full max-w-md flex-col border-s border-border bg-card shadow-xl xl:max-w-none xl:shadow-none"
-              >
+              <ChatSidePanel isOverlay={!isXlViewport} label="Channel members">
                 <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-semibold text-foreground">
                       Channel Members
                     </h3>
                     <p className="truncate text-xs text-muted-foreground">
-                      #{activeChannel.name} · {channelMembers.length} human{" "}
+                      #{activeChannel.name} · {channelMembers.length}{" "}
                       {channelMembers.length === 1 ? "member" : "members"}
                     </p>
                   </div>
@@ -2935,6 +3525,7 @@ export function ChatView({
                     variant="ghost"
                     size="icon-touch"
                     aria-label="Close members panel"
+                    title="Close members panel"
                     onClick={() => setMembersOpen(false)}
                   >
                     <X className="size-4" aria-hidden="true" />
@@ -2951,47 +3542,7 @@ export function ChatView({
                     </div>
                   )}
 
-                  <form
-                    onSubmit={handleAddChannelMember}
-                    className="space-y-3 rounded-xl border border-border bg-muted/35 p-3"
-                  >
-                    <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      Add Human Member
-                    </p>
-                    <PrincipalAutocomplete
-                      label="Workspace user"
-                      placeholder="Search users by name or email…"
-                      options={availableMemberOptions}
-                      value={newMemberUserId}
-                      onChange={setNewMemberUserId}
-                      loading={directoryUsersLoading}
-                      emptyMessage="No available workspace users to add."
-                      required
-                    />
-                    <Select
-                      label="Channel role"
-                      value={newMemberRole}
-                      onChange={(e) =>
-                        setNewMemberRole(e.target.value as "member" | "moderator" | "owner")
-                      }
-                    >
-                      <option value="member">Member</option>
-                      <option value="moderator">Moderator</option>
-                      <option value="owner">Owner</option>
-                    </Select>
-                    <div className="flex justify-end">
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        size="touch"
-                        disabled={addingMember || !newMemberUserId.trim()}
-                      >
-                        <UserPlus className="size-4" aria-hidden="true" />
-                        <span>{addingMember ? "Adding…" : "Add Member"}</span>
-                      </Button>
-                    </div>
-                  </form>
-
+                  {/* Layer 1: Existing Channel Members List */}
                   <div className="space-y-2">
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                       Members
@@ -3000,7 +3551,7 @@ export function ChatView({
                       <p className="text-xs text-muted-foreground">Loading channel members…</p>
                     ) : channelMembers.length === 0 ? (
                       <p className="text-xs text-muted-foreground">
-                        No explicit members listed yet.
+                        No members added yet. Add a workspace member below to grant access.
                       </p>
                     ) : (
                       <div className="space-y-2">
@@ -3030,10 +3581,13 @@ export function ChatView({
                             <Button
                               variant="ghost"
                               size="sm"
-                              className="min-h-11 shrink-0 text-destructive"
+                              className="h-auto min-h-11 shrink-0 text-destructive lg:min-h-9"
                               aria-label={`Remove ${member.displayName} from channel`}
                               disabled={removingMemberId === member.userId}
-                              onClick={() => void handleRemoveChannelMember(member.userId)}
+                              onClick={() => {
+                                setConfirmError(null);
+                                setPendingConfirm({ kind: "remove-member", member });
+                              }}
                             >
                               <Trash2 className="size-3.5" aria-hidden="true" />
                               <span>
@@ -3045,8 +3599,56 @@ export function ChatView({
                       </div>
                     )}
                   </div>
+
+                  {/* Layer 2: Add Workspace Member Disclosure */}
+                  <Disclosure
+                    label="Add workspace member"
+                    summary={
+                      directoryUsersLoading
+                        ? "Loading…"
+                        : `${availableMemberOptions.length} available`
+                    }
+                    open={addMemberOpen}
+                    onOpenChange={setAddMemberOpen}
+                  >
+                    <form onSubmit={handleAddChannelMember} className="space-y-3">
+                      <PrincipalAutocomplete
+                        label="Workspace user"
+                        placeholder="Search users by name or email…"
+                        options={availableMemberOptions}
+                        value={newMemberUserId}
+                        onChange={setNewMemberUserId}
+                        loading={directoryUsersLoading}
+                        emptyMessage="No available workspace users to add."
+                        required
+                      />
+                      <Select
+                        label="Channel role"
+                        hint="Members post and read. Moderators can post in moderator-only channels. Owners manage members and settings."
+                        value={newMemberRole}
+                        onChange={(e) =>
+                          setNewMemberRole(e.target.value as "member" | "moderator" | "owner")
+                        }
+                      >
+                        <option value="member">Member</option>
+                        <option value="moderator">Moderator</option>
+                        <option value="owner">Owner</option>
+                      </Select>
+                      <div className="flex justify-end">
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="touch"
+                          disabled={addingMember || !newMemberUserId.trim()}
+                        >
+                          <UserPlus className="size-4" aria-hidden="true" />
+                          <span>{addingMember ? "Adding…" : "Add Member"}</span>
+                        </Button>
+                      </div>
+                    </form>
+                  </Disclosure>
                 </div>
-              </aside>
+              </ChatSidePanel>
             </div>
           )}
 
@@ -3055,7 +3657,7 @@ export function ChatView({
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
             title={`Channel Settings · #${activeChannel.name}`}
-            description="Update channel name, topic, description, posting permissions, or archive state."
+            description="Update channel details, posting permissions, or archive state."
             size="sm"
             footer={
               <>
@@ -3074,7 +3676,7 @@ export function ChatView({
                   size="touch"
                   disabled={settingsSaving}
                 >
-                  <span>{settingsSaving ? "Saving…" : "Save Settings"}</span>
+                  <span>{settingsSubmitLabel}</span>
                 </Button>
               </>
             }
@@ -3107,29 +3709,49 @@ export function ChatView({
                 onChange={(e) => setSettingsTopic(e.target.value)}
               />
 
-              <Textarea
-                label="Description"
-                rows={3}
-                placeholder="Detailed purpose, guidelines, or escalation instructions…"
-                value={settingsDescription}
-                onChange={(e) => setSettingsDescription(e.target.value)}
-              />
-
-              <Select
-                label="Posting policy"
-                value={settingsPostingPolicy}
-                onChange={(e) => setSettingsPostingPolicy(e.target.value as "all" | "moderators")}
+              <Disclosure
+                label="Description & posting permissions"
+                summary={settingsAdvancedSummary}
+                open={settingsAdvancedOpen}
+                onOpenChange={setSettingsAdvancedOpen}
               >
-                <option value="all">All channel members can post</option>
-                <option value="moderators">Moderators and admins only</option>
-              </Select>
+                <div className="space-y-3">
+                  <Textarea
+                    label="Description"
+                    rows={3}
+                    placeholder="Detailed purpose, guidelines, or escalation instructions…"
+                    value={settingsDescription}
+                    onChange={(e) => setSettingsDescription(e.target.value)}
+                  />
 
-              <div className="rounded-lg border border-border bg-muted/35 p-3">
+                  <Select
+                    label="Posting policy"
+                    hint="Choose who can send new messages. Limit to moderators and admins for announcement channels."
+                    value={settingsPostingPolicy}
+                    onChange={(e) =>
+                      setSettingsPostingPolicy(e.target.value as "all" | "moderators")
+                    }
+                  >
+                    <option value="all">All channel members can post</option>
+                    <option value="moderators">Moderators and admins only</option>
+                  </Select>
+                </div>
+              </Disclosure>
+
+              {/* High-stakes Archive toggle stays on Layer 1 */}
+              <div
+                className={cn(
+                  "rounded-lg border p-3 transition-colors duration-150",
+                  settingsArchived
+                    ? "border-state-warning/40 bg-state-warning/10"
+                    : "border-border bg-muted/35",
+                )}
+              >
                 <Switch
                   checked={settingsArchived}
                   onCheckedChange={setSettingsArchived}
                   label="Archive channel"
-                  description="Archived channels remain readable in history but prevent new messages."
+                  description="Locks this channel to read-only for everyone. Past messages stay readable and you can unarchive anytime."
                 />
               </div>
             </form>
@@ -3138,51 +3760,134 @@ export function ChatView({
           {/* Add Agent Modal */}
           <Modal
             open={inviteOpen}
-            onClose={() => setInviteOpen(false)}
-            title={`Add Agent to #${activeChannel.name}`}
-            description="Agents have zero ambient access. Choose which agent identity joins this room and whether it reads only @mentions or all messages."
+            onClose={() => {
+              if (!invitingAgent) setInviteOpen(false);
+            }}
+            title={`Add Agent to ${formatChannelLabel(activeChannel)}`}
+            description="Agents can only read channels you add them to. Choose an agent and decide which messages it can see."
             size="sm"
             footer={
               <>
-                <Button variant="outline" size="touch" onClick={() => setInviteOpen(false)}>
+                <Button
+                  variant="outline"
+                  size="touch"
+                  disabled={invitingAgent}
+                  onClick={() => setInviteOpen(false)}
+                >
                   Cancel
                 </Button>
-                <Button
-                  variant="primary"
-                  size="touch"
-                  disabled={!selectedAgentId}
-                  onClick={async () => {
-                    await onInviteAgent(activeChannel.id, selectedAgentId, visibility);
-                    setInviteOpen(false);
-                  }}
-                >
-                  <Plus className="size-4" aria-hidden="true" />
-                  <span>Grant Access</span>
-                </Button>
+                {availableAgents.length > 0 && (
+                  <Button
+                    variant="primary"
+                    size="touch"
+                    disabled={!selectedAgentId || invitingAgent}
+                    onClick={() => void handleInviteAgentSubmit()}
+                  >
+                    {invitingAgent ? (
+                      <Loader2
+                        className="size-4 animate-spin motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Plus className="size-4" aria-hidden="true" />
+                    )}
+                    <span>{invitingAgent ? "Adding…" : "Add Agent"}</span>
+                  </Button>
+                )}
               </>
             }
           >
             <div className="space-y-3">
-              <Select
-                label="Agent identity"
-                value={selectedAgentId}
-                onChange={(e) => setSelectedAgentId(e.target.value)}
-              >
-                {agents.map((ag) => (
-                  <option key={ag.id} value={ag.id}>
-                    {ag.displayName} (@{ag.handle})
-                  </option>
-                ))}
-              </Select>
+              {inviteError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+                >
+                  {inviteError}
+                </div>
+              )}
 
-              <Select
-                label="Visibility mode"
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value as AgentVisibilityMode)}
-              >
-                <option value="mention-only">Mention-only (wakes only on @handle)</option>
-                <option value="all-messages">All messages in this room</option>
-              </Select>
+              {agents.length === 0 ? (
+                <div className="space-y-3 rounded-lg border border-dashed border-border bg-muted/30 p-4 text-center">
+                  <div className="mx-auto flex size-10 items-center justify-center rounded-xl bg-accent text-primary">
+                    <Bot className="size-5" aria-hidden="true" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-foreground">No workspace agents yet</p>
+                    <p className="text-xs text-muted-foreground">
+                      Create an AI agent first before adding one to this channel.
+                    </p>
+                  </div>
+                  <a
+                    href={buildWorkspacePath({ section: "agents" })}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      e.preventDefault();
+                      setInviteOpen(false);
+                      onOpenAgents?.();
+                    }}
+                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-border bg-card px-3.5 text-sm font-medium text-foreground no-underline shadow-2xs transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:shadow-none"
+                  >
+                    <Bot className="size-4" aria-hidden="true" />
+                    <span>Open Agents</span>
+                  </a>
+                </div>
+              ) : availableAgents.length === 0 ? (
+                <div className="space-y-3 rounded-lg border border-dashed border-border bg-muted/30 p-4 text-center">
+                  <div className="mx-auto flex size-10 items-center justify-center rounded-xl bg-accent text-primary">
+                    <Bot className="size-5" aria-hidden="true" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-foreground">
+                      All workspace agents are already here
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Every agent in this workspace is already in{" "}
+                      {formatChannelLabel(activeChannel)}. Create another agent or remove an
+                      existing one from the channel bar.
+                    </p>
+                  </div>
+                  <a
+                    href={buildWorkspacePath({ section: "agents" })}
+                    onClick={(e) => {
+                      if (isModifiedLinkClick(e)) return;
+                      e.preventDefault();
+                      setInviteOpen(false);
+                      onOpenAgents?.();
+                    }}
+                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-border bg-card px-3.5 text-sm font-medium text-foreground no-underline shadow-2xs transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring dark:shadow-none"
+                  >
+                    <Bot className="size-4" aria-hidden="true" />
+                    <span>Open Agents</span>
+                  </a>
+                </div>
+              ) : (
+                <>
+                  <Select
+                    label="Agent"
+                    value={selectedAgentId}
+                    onChange={(e) => setSelectedAgentId(e.target.value)}
+                    disabled={invitingAgent}
+                  >
+                    {availableAgents.map((ag) => (
+                      <option key={ag.id} value={ag.id}>
+                        {ag.displayName} (@{ag.handle})
+                      </option>
+                    ))}
+                  </Select>
+
+                  <Select
+                    label="Message access"
+                    hint="Recommended: start with Mentions only so the agent replies only when @mentioned. You can remove an agent anytime from the channel bar."
+                    value={visibility}
+                    onChange={(e) => setVisibility(e.target.value as AgentVisibilityMode)}
+                    disabled={invitingAgent}
+                  >
+                    <option value="mention-only">Mentions only (replies when @mentioned)</option>
+                    <option value="all-messages">All messages in this channel</option>
+                  </Select>
+                </>
+              )}
             </div>
           </Modal>
         </div>
@@ -3193,7 +3898,7 @@ export function ChatView({
         open={createChannelOpen}
         onClose={() => setCreateChannelOpen(false)}
         title="Create Channel"
-        description="Start a new public channel, private room, or direct message space."
+        description="Create a public channel, invite-only private channel, or direct message room."
         size="sm"
         footer={
           <>
@@ -3242,35 +3947,169 @@ export function ChatView({
             }}
           />
 
-          <Input
-            label="Slug"
-            required
-            placeholder="incident-response"
-            hint="Lowercase letters, numbers, and hyphens only."
-            value={newChannelSlug}
-            onChange={(e) => {
-              setSlugManuallyEdited(true);
-              setNewChannelSlug(e.target.value.toLowerCase());
-            }}
-          />
-
           <Select
             label="Channel type"
+            hint={createChannelTypeHint}
             value={newChannelKind}
             onChange={(e) => setNewChannelKind(e.target.value as ChatChannelKind)}
           >
-            <option value="public">Public channel (workspace members can join)</option>
-            <option value="private">Private channel (invite only)</option>
-            <option value="dm">Direct message</option>
+            <option value="public">Public channel</option>
+            <option value="private">Private channel</option>
+            <option value="dm">Direct message room</option>
           </Select>
 
-          <Input
-            label="Topic"
-            placeholder="Optional channel purpose or guidelines…"
-            value={newChannelTopic}
-            onChange={(e) => setNewChannelTopic(e.target.value)}
-          />
+          <Disclosure
+            label="URL slug & topic"
+            summary={
+              createPreviewSlug
+                ? newChannelTopic.trim()
+                  ? `/chat/${createPreviewSlug} · Topic set`
+                  : `/chat/${createPreviewSlug}`
+                : "Auto-generated from name"
+            }
+            open={createAdvancedOpen}
+            onOpenChange={setCreateAdvancedOpen}
+          >
+            <div className="space-y-3">
+              <Input
+                label="URL slug"
+                required
+                placeholder="incident-response"
+                hint="Used in links like /chat/incident-response. Lowercase letters, numbers, and hyphens only."
+                value={newChannelSlug}
+                onChange={(e) => {
+                  setSlugManuallyEdited(true);
+                  setNewChannelSlug(e.target.value.toLowerCase());
+                }}
+              />
+
+              <Input
+                label="Topic"
+                placeholder="Optional channel purpose or guidelines…"
+                value={newChannelTopic}
+                onChange={(e) => setNewChannelTopic(e.target.value)}
+              />
+            </div>
+          </Disclosure>
         </form>
+      </Modal>
+
+      {/* Shared Destructive Confirmation Modal */}
+      <Modal
+        open={pendingConfirm !== null}
+        onClose={() => {
+          if (!confirmBusy) {
+            setPendingConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+        title={
+          pendingConfirm?.kind === "delete-message"
+            ? "Delete message?"
+            : pendingConfirm?.kind === "delete-reply"
+              ? "Delete thread reply?"
+              : pendingConfirm?.kind === "remove-member"
+                ? `Remove ${pendingConfirm.member.displayName} from ${activeChannel ? formatChannelLabel(activeChannel) : "channel"}?`
+                : pendingConfirm?.kind === "remove-agent"
+                  ? `Remove @${pendingConfirm.handle} from ${pendingConfirm.channelLabel}?`
+                  : "Confirm action"
+        }
+        description={
+          pendingConfirm?.kind === "delete-message"
+            ? "This permanently removes the message for everyone in this channel."
+            : pendingConfirm?.kind === "delete-reply"
+              ? "This permanently removes this reply from the thread for everyone."
+              : pendingConfirm?.kind === "remove-member"
+                ? "They will lose access to this channel until re-added."
+                : pendingConfirm?.kind === "remove-agent"
+                  ? "This agent will immediately stop reading and replying here until re-added."
+                  : undefined
+        }
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="touch"
+              disabled={confirmBusy}
+              onClick={() => {
+                setPendingConfirm(null);
+                setConfirmError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              size="touch"
+              disabled={confirmBusy}
+              onClick={() => void handleConfirmDestructive()}
+            >
+              {confirmBusy && (
+                <Loader2
+                  className="size-4 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+              )}
+              <span>
+                {pendingConfirm?.kind === "delete-message"
+                  ? confirmBusy
+                    ? "Deleting…"
+                    : "Delete Message"
+                  : pendingConfirm?.kind === "delete-reply"
+                    ? confirmBusy
+                      ? "Deleting…"
+                      : "Delete Reply"
+                    : pendingConfirm?.kind === "remove-member"
+                      ? confirmBusy
+                        ? "Removing…"
+                        : "Remove Member"
+                      : pendingConfirm?.kind === "remove-agent"
+                        ? confirmBusy
+                          ? "Removing…"
+                          : "Remove Agent"
+                        : "Confirm"}
+              </span>
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {confirmError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {confirmError}
+            </div>
+          )}
+
+          {(pendingConfirm?.kind === "delete-message" ||
+            pendingConfirm?.kind === "delete-reply") && (
+            <div className="rounded-lg border border-border bg-muted/35 p-3 text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">{pendingConfirm.msg.authorName}</p>
+              <p className="mt-1 line-clamp-3 break-words">
+                {getMessagePreviewSnippet(pendingConfirm.msg)}
+              </p>
+            </div>
+          )}
+
+          {pendingConfirm?.kind === "remove-member" && (
+            <div className="rounded-lg border border-border bg-muted/35 p-3 text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">{pendingConfirm.member.displayName}</p>
+              <p className="mt-0.5 truncate">{pendingConfirm.member.email}</p>
+            </div>
+          )}
+
+          {pendingConfirm?.kind === "remove-agent" && (
+            <div className="rounded-lg border border-border bg-muted/35 p-3 text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">@{pendingConfirm.handle}</p>
+              <p className="mt-0.5">
+                Access will be revoked immediately for {pendingConfirm.channelLabel}.
+              </p>
+            </div>
+          )}
+        </div>
       </Modal>
 
       {/* Image Lightbox Modal */}

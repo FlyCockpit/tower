@@ -208,7 +208,8 @@ function ChatCodeBlock({ code, language }: { code: string; language: string | nu
           type="button"
           onClick={handleCopy}
           aria-label={copied ? "Copied code" : "Copy code"}
-          className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:bg-background/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          title={copied ? "Copied code" : "Copy code"}
+          className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:bg-background/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8"
         >
           {copied ? (
             <>

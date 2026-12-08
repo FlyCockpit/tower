@@ -268,10 +268,14 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
     return token.slice(0, 64);
   }, [hasRawEmoji, trimmedQuery]);
 
+  const activeCategoryMeta = useMemo(
+    () => EMOJI_CATEGORIES.find((c) => c.id === activeCategory) ?? EMOJI_CATEGORIES[0],
+    [activeCategory],
+  );
+
   const filteredItems = useMemo(() => {
     if (!trimmedQuery) {
-      const cat = EMOJI_CATEGORIES.find((c) => c.id === activeCategory) ?? EMOJI_CATEGORIES[0];
-      return cat?.items ?? [];
+      return activeCategoryMeta?.items ?? [];
     }
     const lower = trimmedQuery.toLowerCase();
     const seen = new Set<string>();
@@ -288,7 +292,7 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
       }
     }
     return matches;
-  }, [trimmedQuery, activeCategory]);
+  }, [trimmedQuery, activeCategoryMeta]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -330,6 +334,7 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
               key={emoji}
               type="button"
               aria-label={`React with ${emoji}`}
+              title={`React with ${emoji}`}
               onClick={() => onSelect(emoji)}
               className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-base transition-colors duration-150 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
@@ -340,6 +345,7 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
         <button
           type="button"
           aria-label="Close emoji picker"
+          title="Close emoji picker"
           onClick={onClose}
           className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:min-h-9 sm:min-w-9"
         >
@@ -415,6 +421,11 @@ export function EmojiPickerPopover({ onSelect, onClose }: EmojiPickerPopoverProp
 
       {/* Emoji grid */}
       <div className="mt-1.5 max-h-48 overflow-y-auto overscroll-contain">
+        {!trimmedQuery && activeCategoryMeta && (
+          <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+            {activeCategoryMeta.label}
+          </p>
+        )}
         {filteredItems.length === 0 ? (
           <p className="px-2 py-4 text-center text-xs text-muted-foreground">
             {customEmojiValue
