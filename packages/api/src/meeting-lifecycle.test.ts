@@ -1,6 +1,7 @@
 import { registerHooks } from "node:module";
-import { WHISPER_TRANSCRIPTION_MODEL } from "@tower/core";
+import { hashPassword, WHISPER_TRANSCRIPTION_MODEL } from "@tower/core";
 import {
+  AuthRepository,
   CalendarMeetingRepository,
   createLocalD1Database,
   MemoryR2Bucket,
@@ -831,5 +832,374 @@ describe("Meeting lifecycle: recordings, opt-in Whisper transcription, webhooks,
       }),
     );
     expect(events.some((e) => e.meetingId === activeRoom.id)).toBe(false);
+  });
+});
+
+describe("Persistent meeting chat (lazy channels, admitted guests, 1:1 DM reuse & privacy guard)", () => {
+  it("registers GET and POST /api/v1/meetings/:id/messages in ROUTE_POLICY_MANIFEST", () => {
+    const byKey = new Map(ROUTE_POLICY_MANIFEST.map((r) => [`${r.method} ${r.path}`, r]));
+    expect(byKey.get("GET /api/v1/meetings/:id/messages")?.action).toBe("meetings.messages.list");
+    expect(byKey.get("POST /api/v1/meetings/:id/messages")?.action).toBe("meetings.messages.post");
+  });
+
+  it("lazily creates a private meeting channel on first message and gates guest access strictly to admitted live calls", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const { hub: meetingHub, events: meetingEvents } = makeMockMeetingHub();
+    const env: TestMeetingEnv = {
+      TOWER_DB: db,
+      TOWER_KEK_PRIMARY: TEST_KEK,
+      TOWER_BOOTSTRAP_SECRET: TEST_BOOTSTRAP_SECRET,
+      MEETING_ROOM_HUB: meetingHub,
+    };
+    const api = createTowerApi(() => env, { db, seedDemo: false });
+    const host = await bootstrapAdmin(api);
+
+    // 1. Create a meeting room with waiting room enabled
+    const createRes = await api.request("https://tower.example.com/api/v1/meetings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: host.cookie,
+        Origin: "https://tower.example.com",
+      },
+      body: JSON.stringify({
+        title: "Customer Onboarding Sync",
+        waitingRoomEnabled: true,
+        allowGuests: true,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { meeting: { id: string } };
+    const roomId = created.meeting.id;
+
+    // 2. Reading chat before first message does NOT create a channel (lazy creation)
+    const emptyRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        headers: { Cookie: host.cookie },
+      },
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyJson = (await emptyRes.json()) as { channel: unknown; messages: unknown[] };
+    expect(emptyJson.channel).toBeNull();
+    expect(emptyJson.messages).toEqual([]);
+
+    // 3. Guest joins waiting room -> cannot read or post messages yet (403)
+    const guestJoinRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/guest-join`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayName: "External Alex" }),
+      },
+    );
+    expect(guestJoinRes.status).toBe(200);
+    const guestJoin = (await guestJoinRes.json()) as {
+      status: string;
+      participantId: string;
+      guestToken: string;
+    };
+    expect(guestJoin.status).toBe("waiting");
+
+    const waitingReadRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      { headers: { "X-Tower-Guest-Token": guestJoin.guestToken } },
+    );
+    expect(waitingReadRes.status).toBe(403);
+
+    const waitingPostRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Tower-Guest-Token": guestJoin.guestToken,
+        },
+        body: JSON.stringify({ body: "Can anyone hear me?" }),
+      },
+    );
+    expect(waitingPostRes.status).toBe(403);
+
+    // 4. Host admits guest -> guest sends first message -> lazily creates private meeting channel with authorType="guest"
+    const admitRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/participants/${guestJoin.participantId}/admit`,
+      {
+        method: "POST",
+        headers: { Cookie: host.cookie, Origin: "https://tower.example.com" },
+      },
+    );
+    expect(admitRes.status).toBe(200);
+
+    const guestMsgRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Tower-Guest-Token": guestJoin.guestToken,
+        },
+        body: JSON.stringify({ body: "Here is the deck link!" }),
+      },
+    );
+    expect(guestMsgRes.status).toBe(201);
+    const guestMsgJson = (await guestMsgRes.json()) as {
+      channel: { id: string; slug: string; kind: string };
+      message: { id: string; authorType: string; authorName: string; body: string };
+    };
+    expect(guestMsgJson.channel.kind).toBe("private");
+    expect(guestMsgJson.message.authorType).toBe("guest");
+    expect(guestMsgJson.message.authorName).toBe("External Alex");
+    expect(guestMsgJson.message.body).toBe("Here is the deck link!");
+    expect(
+      meetingEvents.some((e) => e.meetingId === roomId && e.body?.type === "meeting.chat.message"),
+    ).toBe(true);
+
+    // 5. Host replies; guest sees both messages while still admitted
+    const hostMsgRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: host.cookie,
+          Origin: "https://tower.example.com",
+        },
+        body: JSON.stringify({ body: "Thanks Alex, got it!" }),
+      },
+    );
+    expect(hostMsgRes.status).toBe(201);
+
+    const guestListRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      { headers: { "X-Tower-Guest-Token": guestJoin.guestToken } },
+    );
+    expect(guestListRes.status).toBe(200);
+    const guestListJson = (await guestListRes.json()) as {
+      messages: Array<{ body: string; authorType: string }>;
+    };
+    expect(guestListJson.messages.map((m) => m.body)).toEqual([
+      "Here is the deck link!",
+      "Thanks Alex, got it!",
+    ]);
+
+    // 6. Guest leaves -> guest can no longer read or send messages (403)
+    const leaveRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/leave`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guestToken: guestJoin.guestToken }),
+      },
+    );
+    expect(leaveRes.status).toBe(200);
+
+    const afterLeaveGuestRead = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      { headers: { "X-Tower-Guest-Token": guestJoin.guestToken } },
+    );
+    expect(afterLeaveGuestRead.status).toBe(403);
+
+    // 7. Host ends meeting -> host still sees full history in Messages AND can send post-meeting follow-ups
+    const endRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/moderate`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: host.cookie,
+          Origin: "https://tower.example.com",
+        },
+        body: JSON.stringify({ action: "end_meeting" }),
+      },
+    );
+    expect(endRes.status).toBe(200);
+
+    const postMeetingChannelMsgs = await api.request(
+      `https://tower.example.com/api/v1/chat/channels/${guestMsgJson.channel.id}/messages`,
+      { headers: { Cookie: host.cookie } },
+    );
+    expect(postMeetingChannelMsgs.status).toBe(200);
+    const postMeetingJson = (await postMeetingChannelMsgs.json()) as {
+      messages: Array<{ body: string; authorType: string }>;
+    };
+    expect(postMeetingJson.messages).toHaveLength(2);
+    expect(postMeetingJson.messages[0]?.authorType).toBe("guest");
+  });
+
+  it("reuses an existing 1:1 DM for 2 workspace users and switches to a private meeting channel without leaking DM history if a guest joins", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const env: TestMeetingEnv = {
+      TOWER_DB: db,
+      TOWER_KEK_PRIMARY: TEST_KEK,
+      TOWER_BOOTSTRAP_SECRET: TEST_BOOTSTRAP_SECRET,
+    };
+    const api = createTowerApi(() => env, { db, seedDemo: false });
+    const host = await bootstrapAdmin(api);
+
+    // Create a second workspace user (Bob) and sign in
+    const authRepo = new AuthRepository(db);
+    const bobUser = await authRepo.createUser({
+      email: "bob@tower.example.com",
+      displayName: "Bob Teammate",
+      passwordHash: await hashPassword("BobPassword!2026"),
+      role: "user",
+    });
+
+    const bobLoginRes = await api.request("https://tower.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "bob@tower.example.com", password: "BobPassword!2026" }),
+    });
+    expect(bobLoginRes.status).toBe(200);
+    const bobCookie = extractSessionCookie(bobLoginRes);
+
+    // Create an existing 1:1 DM between Host and Bob with a private message
+    const dmRes = await api.request("https://tower.example.com/api/v1/chat/channels", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: host.cookie,
+        Origin: "https://tower.example.com",
+      },
+      body: JSON.stringify({
+        name: "Host & Bob",
+        slug: "dm-host-bob",
+        kind: "dm",
+        memberUserIds: [bobUser.id],
+      }),
+    });
+    expect(dmRes.status).toBe(201);
+    const dmChannel = ((await dmRes.json()) as { channel: { id: string; slug: string } }).channel;
+
+    const secretDmMsgRes = await api.request(
+      `https://tower.example.com/api/v1/chat/channels/${dmChannel.id}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: host.cookie,
+          Origin: "https://tower.example.com",
+        },
+        body: JSON.stringify({ body: "TOP SECRET 1:1 DM NOTE" }),
+      },
+    );
+    expect(secretDmMsgRes.status).toBe(201);
+
+    // Create a standalone 1:1 meeting (no waiting room) and have Host + Bob join
+    const mtgRes = await api.request("https://tower.example.com/api/v1/meetings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: host.cookie,
+        Origin: "https://tower.example.com",
+      },
+      body: JSON.stringify({
+        title: "Host + Bob 1:1",
+        waitingRoomEnabled: false,
+        allowGuests: true,
+      }),
+    });
+    expect(mtgRes.status).toBe(201);
+    const roomId = ((await mtgRes.json()) as { meeting: { id: string } }).meeting.id;
+
+    expect(
+      (
+        await api.request(`https://tower.example.com/api/v1/meetings/${roomId}/token`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: host.cookie,
+            Origin: "https://tower.example.com",
+          },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api.request(`https://tower.example.com/api/v1/meetings/${roomId}/token`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: bobCookie,
+            Origin: "https://tower.example.com",
+          },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(200);
+
+    // First message in the 1:1 meeting reuses the existing 1:1 DM!
+    const firstMsgRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: bobCookie,
+          Origin: "https://tower.example.com",
+        },
+        body: JSON.stringify({ body: "Meeting note in our 1:1 DM" }),
+      },
+    );
+    expect(firstMsgRes.status).toBe(201);
+    const firstMsg = (await firstMsgRes.json()) as { channel: { id: string; kind: string } };
+    expect(firstMsg.channel.id).toBe(dmChannel.id);
+    expect(firstMsg.channel.kind).toBe("dm");
+
+    // Now an external guest joins the meeting
+    const guestJoinRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/guest-join`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayName: "Late Guest" }),
+      },
+    );
+    expect(guestJoinRes.status).toBe(200);
+    const guest = (await guestJoinRes.json()) as { status: string; guestToken: string };
+    expect(guest.status).toBe("admitted");
+
+    // DM privacy guard: guest reading chat MUST NOT see prior 1:1 DM messages
+    const guestReadRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      { headers: { "X-Tower-Guest-Token": guest.guestToken } },
+    );
+    expect(guestReadRes.status).toBe(200);
+    const guestReadJson = (await guestReadRes.json()) as {
+      channel: unknown;
+      messages: Array<{ body: string }>;
+    };
+    expect(guestReadJson.channel).toBeNull();
+    expect(guestReadJson.messages).toEqual([]);
+
+    // Guest sending a message cleanly forks to a dedicated private meeting channel (original DM untouched)
+    const guestSendRes = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Tower-Guest-Token": guest.guestToken,
+        },
+        body: JSON.stringify({ body: "Hi everyone!" }),
+      },
+    );
+    expect(guestSendRes.status).toBe(201);
+    const guestSendJson = (await guestSendRes.json()) as {
+      channel: { id: string; kind: string };
+    };
+    expect(guestSendJson.channel.id).not.toBe(dmChannel.id);
+    expect(guestSendJson.channel.kind).toBe("private");
+
+    // Verify guest only sees messages in the new private channel, never the secret DM note
+    const guestReadAfterSend = await api.request(
+      `https://tower.example.com/api/v1/meetings/${roomId}/messages`,
+      { headers: { "X-Tower-Guest-Token": guest.guestToken } },
+    );
+    const guestAfterJson = (await guestReadAfterSend.json()) as {
+      messages: Array<{ body: string }>;
+    };
+    expect(guestAfterJson.messages.map((m) => m.body)).toEqual(["Hi everyone!"]);
   });
 });

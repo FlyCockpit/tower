@@ -3136,6 +3136,12 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       }}
                       onMinimizeCall={() => setCallDocked(true)}
                       onCreateInstantMeeting={(title) => handleCreateMeeting(title)}
+                      onOpenChatChannel={(slug) => {
+                        if (activeCallId) {
+                          setCallDocked(true);
+                        }
+                        navigateWorkspace({ section: "chat", chatChannel: slug });
+                      }}
                     />
                   ) : section === "settings" ? (
                     <SettingsConnectionsView

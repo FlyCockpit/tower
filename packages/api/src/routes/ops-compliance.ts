@@ -1184,6 +1184,291 @@ async function broadcastMeetingHubEvent(
   }
 }
 
+async function broadcastChatHubEvent(
+  env: TowerEnvBindings,
+  channelId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const hub = (env as Record<string, unknown>).CHAT_ROOM_HUB as DurableObjectNamespace | undefined;
+  if (!hub || typeof hub.idFromName !== "function" || typeof hub.get !== "function") {
+    return;
+  }
+  try {
+    const stub = hub.get(hub.idFromName(channelId));
+    await stub.fetch("https://chat-room-hub.internal/broadcast", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Best-effort realtime broadcast; D1 state is already persisted
+  }
+}
+
+const postMeetingMessageBodySchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  guestToken: z.string().trim().min(16).max(256).optional(),
+});
+
+function summarizeMeetingChatChannel(channel: {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "public" | "private" | "dm";
+}) {
+  return {
+    id: channel.id,
+    slug: channel.slug,
+    name: channel.name,
+    kind: channel.kind,
+  };
+}
+
+function collectMeetingChatScope(
+  room: MeetingRoomWithParticipants,
+  extraWorkspaceUserId?: string | null,
+  callerIsGuest = false,
+): { workspaceUserIds: string[]; hasGuest: boolean } {
+  const workspaceSet = new Set<string>();
+  if (room.hostUserId) {
+    workspaceSet.add(room.hostUserId);
+  }
+  let hasGuest = callerIsGuest;
+  for (const participant of room.participants) {
+    if (participant.admissionState !== "admitted" && participant.admissionState !== "left") {
+      continue;
+    }
+    if (participant.userId) {
+      workspaceSet.add(participant.userId);
+    } else if (participant.role === "guest") {
+      hasGuest = true;
+    }
+  }
+  if (extraWorkspaceUserId) {
+    workspaceSet.add(extraWorkspaceUserId);
+  }
+  return {
+    workspaceUserIds: [...workspaceSet],
+    hasGuest,
+  };
+}
+
+async function isDmChannelSafeForMeeting(
+  repos: TowerRepositories,
+  channelId: string,
+  workspaceUserIds: string[],
+  hasGuest: boolean,
+): Promise<boolean> {
+  if (hasGuest) return false;
+  const memberIds = new Set(await repos.chat.listChannelMemberUserIds(channelId));
+  if (memberIds.size !== 2) return false;
+  return workspaceUserIds.every((uid) => memberIds.has(uid));
+}
+
+async function createDedicatedMeetingChatChannel(
+  repos: TowerRepositories,
+  room: MeetingRoomWithParticipants,
+  workspaceUserIds: string[],
+) {
+  const baseSlugPart =
+    room.id
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 36) || "room";
+  let slug = `meeting-${baseSlugPart}`;
+  if (await repos.chat.getChannelBySlug(slug)) {
+    const suffix = generateOpaqueToken("m", 4)
+      .replace(/[^a-z0-9]/gi, "")
+      .slice(0, 6)
+      .toLowerCase();
+    slug = `meeting-${baseSlugPart}-${suffix}`;
+  }
+  const channelName = room.title.trim().slice(0, 80) || "Meeting Chat";
+  const created = await repos.chat.createChannel({
+    slug,
+    name: channelName,
+    kind: "private",
+    topic: `Meeting chat · ${channelName}`,
+    description: `Persistent conversation for meeting "${channelName}".`,
+    createdBy: room.hostUserId,
+  });
+  for (const uid of workspaceUserIds) {
+    if (uid === room.hostUserId) continue;
+    await repos.chat.addChannelMember(created.id, uid, "member");
+  }
+  return created;
+}
+
+async function findOrCreateDirectMessageForMeeting(
+  repos: TowerRepositories,
+  room: MeetingRoomWithParticipants,
+  userAId: string,
+  userBId: string,
+) {
+  const existing = await repos.chat.findDirectMessageChannelBetween(userAId, userBId);
+  if (existing) return existing;
+
+  const [userA, userB] = await Promise.all([
+    repos.auth.getUserById(userAId),
+    repos.auth.getUserById(userBId),
+  ]);
+  const sortedIds = [userAId, userBId].sort();
+  const pairHash = (await sha256Hex(`${sortedIds[0]}:${sortedIds[1]}`)).slice(0, 12);
+  let slug = `dm-${pairHash}`;
+  if (await repos.chat.getChannelBySlug(slug)) {
+    const suffix = generateOpaqueToken("d", 4)
+      .replace(/[^a-z0-9]/gi, "")
+      .slice(0, 6)
+      .toLowerCase();
+    slug = `dm-${pairHash}-${suffix}`;
+  }
+  const dmName =
+    `${userA?.displayName?.trim() || "Member"} & ${userB?.displayName?.trim() || "Member"}`.slice(
+      0,
+      80,
+    );
+  const created = await repos.chat.createChannel({
+    slug,
+    name: dmName,
+    kind: "dm",
+    topic: "",
+    description: "",
+    createdBy: room.hostUserId,
+  });
+  for (const uid of sortedIds) {
+    if (uid === room.hostUserId) continue;
+    await repos.chat.addChannelMember(created.id, uid, "member");
+  }
+  return created;
+}
+
+async function syncMeetingChannelMemberForAdmittedUser(
+  repos: TowerRepositories,
+  room: Pick<MeetingRoomRecord, "channelId" | "hostUserId">,
+  userId: string | null | undefined,
+): Promise<void> {
+  if (!room.channelId || !userId) return;
+  const channel = await repos.chat.getChannelById(room.channelId);
+  if (!channel || channel.archived) return;
+  // Auto-add admitted workspace participants only to dedicated private meeting channels (never mutate DMs)
+  if (channel.kind === "private" && channel.slug.startsWith("meeting-")) {
+    await repos.chat.addChannelMember(
+      channel.id,
+      userId,
+      userId === room.hostUserId ? "owner" : "member",
+    );
+  }
+}
+
+async function ensureMeetingChatChannel(
+  repos: TowerRepositories,
+  room: MeetingRoomWithParticipants,
+  extraWorkspaceUserId?: string | null,
+  callerIsGuest = false,
+) {
+  const { workspaceUserIds, hasGuest } = collectMeetingChatScope(
+    room,
+    extraWorkspaceUserId,
+    callerIsGuest,
+  );
+
+  if (room.channelId) {
+    const existing = await repos.chat.getChannelById(room.channelId);
+    if (existing && !existing.archived) {
+      if (existing.kind === "dm") {
+        const dmSafe = await isDmChannelSafeForMeeting(
+          repos,
+          existing.id,
+          workspaceUserIds,
+          hasGuest,
+        );
+        if (dmSafe) {
+          return existing;
+        }
+        // DM privacy guard: a 3rd workspace user or external guest is now part of this meeting.
+        // Never leak prior DM history — switch this meeting to a dedicated private meeting channel.
+        const dedicated = await createDedicatedMeetingChatChannel(repos, room, workspaceUserIds);
+        const swapped = await repos.cal.setMeetingRoomChannelId(room.id, dedicated.id, {
+          onlyIfCurrentChannelId: existing.id,
+        });
+        if (!swapped.updated && swapped.channelId && swapped.channelId !== dedicated.id) {
+          const winner = await repos.chat.getChannelById(swapped.channelId);
+          if (winner && winner.kind !== "dm") {
+            if (winner.kind === "private" && winner.slug.startsWith("meeting-")) {
+              for (const uid of workspaceUserIds) {
+                await repos.chat.addChannelMember(
+                  winner.id,
+                  uid,
+                  uid === room.hostUserId ? "owner" : "member",
+                );
+              }
+            }
+            return winner;
+          }
+        }
+        return dedicated;
+      }
+
+      if (existing.kind === "private" && existing.slug.startsWith("meeting-")) {
+        for (const uid of workspaceUserIds) {
+          await repos.chat.addChannelMember(
+            existing.id,
+            uid,
+            uid === room.hostUserId ? "owner" : "member",
+          );
+        }
+      }
+      return existing;
+    }
+  }
+
+  // Lazy creation on first message: reuse/create 1:1 DM for 2-user workspace-only meetings;
+  // otherwise create a dedicated private meeting channel.
+  let candidate =
+    !hasGuest && workspaceUserIds.length === 2 && workspaceUserIds[0] && workspaceUserIds[1]
+      ? await findOrCreateDirectMessageForMeeting(
+          repos,
+          room,
+          workspaceUserIds[0],
+          workspaceUserIds[1],
+        )
+      : await createDedicatedMeetingChatChannel(repos, room, workspaceUserIds);
+
+  const claimed = await repos.cal.setMeetingRoomChannelId(room.id, candidate.id, {
+    onlyIfCurrentChannelId: room.channelId ?? null,
+  });
+  if (!claimed.updated && claimed.channelId && claimed.channelId !== candidate.id) {
+    const winner = await repos.chat.getChannelById(claimed.channelId);
+    if (winner && !winner.archived) {
+      if (winner.kind === "dm") {
+        const winnerSafe = await isDmChannelSafeForMeeting(
+          repos,
+          winner.id,
+          workspaceUserIds,
+          hasGuest,
+        );
+        if (winnerSafe) {
+          candidate = winner;
+        }
+      } else {
+        if (winner.kind === "private" && winner.slug.startsWith("meeting-")) {
+          for (const uid of workspaceUserIds) {
+            await repos.chat.addChannelMember(
+              winner.id,
+              uid,
+              uid === room.hostUserId ? "owner" : "member",
+            );
+          }
+        }
+        candidate = winner;
+      }
+    }
+  }
+
+  return candidate;
+}
+
 async function loadOutboundTransportById(
   repos: TowerRepositories,
   id: string,
@@ -10531,6 +10816,10 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     const realtimeConfig = buildRealtimeKitProviderConfig(env, runtime.getRealtimeFetch());
     const realtimeConfigured = Boolean(realtimeConfig);
 
+    if (canIssueParticipantMediaToken(admission.admissionState)) {
+      await syncMeetingChannelMemberForAdmittedUser(repos, room, actor.user.id);
+    }
+
     await broadcastMeetingHubEvent(env, room.id, {
       type: "meeting.participant.joined",
       participantId: admission.participantId,
@@ -10726,6 +11015,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       scheduledStart: linkedEvent?.startsAt ?? room.createdAt,
     };
 
+    c.header("Cache-Control", "no-store");
     return c.json({
       ...publicRoom,
       room: publicRoom,
@@ -10973,6 +11263,10 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           );
           providerRevoked = kickRes.revoked;
         }
+      }
+
+      if (targetStatus === "admitted" && updated.userId) {
+        await syncMeetingChannelMemberForAdmittedUser(repos, room, updated.userId);
       }
 
       if (targetStatus === "denied" && updated.userId) {
@@ -11374,6 +11668,265 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           }
         : null,
     });
+  });
+
+  // ============================================================================
+  // Persistent Meeting Chat (Lazy Private Channel or 1:1 DM Reuse + Admitted Guest Access)
+  // ============================================================================
+
+  app.get("/api/v1/meetings/:id/messages", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    if (!roomId || roomId.length > 128) {
+      return c.json({ error: "Invalid meeting ID" }, 400);
+    }
+
+    const room = await repos.cal.getMeetingRoomById(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    const rawGuestToken =
+      c.req.header("X-Tower-Guest-Token")?.trim() || c.req.query("guestToken")?.trim() || "";
+    const actor = rawGuestToken
+      ? null
+      : await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+
+    let viewerId = "";
+    let callerIsGuest = false;
+
+    if (rawGuestToken) {
+      const tokenHash = await sha256Hex(rawGuestToken);
+      const guest = await repos.cal.findParticipantByGuestTokenHash(room.id, tokenHash);
+      if (!guest) {
+        return c.json({ error: "Invalid or expired guest meeting token" }, 403);
+      }
+      if (room.status === "ended") {
+        return c.json({ error: "Meeting has ended", code: "MEETING_ENDED" }, 409);
+      }
+      if (guest.leftAt !== null || guest.admissionState !== "admitted") {
+        return c.json(
+          { error: "Only admitted participants currently in this meeting can view meeting chat" },
+          403,
+        );
+      }
+      viewerId = `guest:${guest.id}`;
+      callerIsGuest = true;
+    } else if (actor) {
+      if (
+        !hasScope(actor, "meetings:read") &&
+        !hasScope(actor, "meetings:write") &&
+        !hasScope(actor, "chat:read")
+      ) {
+        return c.json({ error: "Missing meetings:read scope" }, 403);
+      }
+      const isHostOrAdmin = isAdminOrOwner(actor) || room.hostUserId === actor.user.id;
+      const isParticipant = room.participants.some(
+        (p) =>
+          p.userId === actor.user.id &&
+          (p.admissionState === "admitted" || p.admissionState === "left"),
+      );
+      if (!isHostOrAdmin && !isParticipant) {
+        const channelAuth = room.channelId
+          ? await authorizeChannelAccess(repos, actor, room.channelId, "read")
+          : null;
+        if (!channelAuth?.ok) {
+          return c.json({ error: "Not authorized to access chat for this meeting" }, 403);
+        }
+      }
+      viewerId = actor.user.id;
+    } else {
+      return unauthorizedResponse(c);
+    }
+
+    c.header("Cache-Control", "no-store");
+
+    if (!room.channelId) {
+      return c.json({
+        meetingId: room.id,
+        channel: null,
+        messages: [],
+      });
+    }
+
+    const channel = await repos.chat.getChannelById(room.channelId);
+    if (!channel) {
+      return c.json({
+        meetingId: room.id,
+        channel: null,
+        messages: [],
+      });
+    }
+
+    // Strict DM privacy guard: never expose prior 1:1 DM history to an external guest or non-member 3rd participant.
+    if (channel.kind === "dm") {
+      if (callerIsGuest) {
+        return c.json({
+          meetingId: room.id,
+          channel: null,
+          messages: [],
+        });
+      }
+      if (actor) {
+        const dmMembers = new Set(await repos.chat.listChannelMemberUserIds(channel.id));
+        if (!dmMembers.has(actor.user.id)) {
+          return c.json({
+            meetingId: room.id,
+            channel: null,
+            messages: [],
+          });
+        }
+      }
+    }
+
+    const limitParam = Number.parseInt(c.req.query("limit") ?? "100", 10);
+    const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 200) : 100;
+    const rawMessages = await repos.chat.listChannelMessages(channel.id, { limit });
+
+    return c.json({
+      meetingId: room.id,
+      channel: summarizeMeetingChatChannel(channel),
+      messages: rawMessages.map((msg) => mapChatMessageToView(msg, viewerId)),
+    });
+  });
+
+  app.post("/api/v1/meetings/:id/messages", async (c) => {
+    const repos = await runtime.getRepos();
+    if (!repos) return c.json({ error: "D1 unavailable" }, 503);
+
+    const roomId = (c.req.param("id") ?? "").trim();
+    if (!roomId || roomId.length > 128) {
+      return c.json({ error: "Invalid meeting ID" }, 400);
+    }
+
+    const room = await repos.cal.getMeetingRoomById(roomId);
+    if (!room) return c.json({ error: "Meeting room not found" }, 404);
+
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = postMeetingMessageBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid meeting message payload", details: parsed.error.flatten() },
+        400,
+      );
+    }
+
+    const rawGuestToken =
+      c.req.header("X-Tower-Guest-Token")?.trim() || parsed.data.guestToken?.trim() || "";
+    const actor = rawGuestToken
+      ? null
+      : await runtime.resolveActor(c, repos, { allowDemoFallback: true });
+
+    let authorId = "";
+    let authorName = "";
+    let authorHandle = "";
+    let authorType: "human" | "guest" = "human";
+    let callerIsGuest = false;
+
+    if (rawGuestToken) {
+      const tokenHash = await sha256Hex(rawGuestToken);
+      const guest = await repos.cal.findParticipantByGuestTokenHash(room.id, tokenHash);
+      if (!guest) {
+        return c.json({ error: "Invalid or expired guest meeting token" }, 403);
+      }
+      if (room.status === "ended") {
+        return c.json({ error: "Meeting has ended", code: "MEETING_ENDED" }, 409);
+      }
+      if (guest.leftAt !== null || guest.admissionState !== "admitted") {
+        return c.json(
+          { error: "Only admitted participants currently in this meeting can send messages" },
+          403,
+        );
+      }
+      authorId = `guest:${guest.id}`;
+      authorName = guest.displayName.trim() || "Guest";
+      authorHandle = "guest";
+      authorType = "guest";
+      callerIsGuest = true;
+    } else if (actor) {
+      if (
+        !hasScope(actor, "meetings:read") &&
+        !hasScope(actor, "meetings:write") &&
+        !hasScope(actor, "chat:write")
+      ) {
+        return c.json({ error: "Missing meetings:read scope" }, 403);
+      }
+      const isHostOrAdmin = isAdminOrOwner(actor) || room.hostUserId === actor.user.id;
+      const isParticipant = room.participants.some(
+        (p) =>
+          p.userId === actor.user.id &&
+          (p.admissionState === "admitted" || p.admissionState === "left"),
+      );
+      if (!isHostOrAdmin && !isParticipant) {
+        const channelAuth = room.channelId
+          ? await authorizeChannelAccess(repos, actor, room.channelId, "write")
+          : null;
+        if (!channelAuth?.ok) {
+          return c.json({ error: "Not authorized to send messages in this meeting" }, 403);
+        }
+      }
+      authorId = actor.user.id;
+      authorName = actor.user.displayName;
+      authorHandle = actor.user.email.split("@")[0] ?? actor.user.id;
+      authorType = "human";
+    } else {
+      return unauthorizedResponse(c);
+    }
+
+    const channel = await ensureMeetingChatChannel(
+      repos,
+      room,
+      actor?.user.id ?? null,
+      callerIsGuest,
+    );
+
+    const created = await repos.chat.postMessage({
+      channelId: channel.id,
+      authorId,
+      authorName,
+      authorHandle,
+      authorType,
+      body: parsed.data.body,
+    });
+    await repos.cal.touchMeetingActivity(room.id);
+
+    const messageView = mapChatMessageToView(
+      { ...created, attachments: [], reactions: [], replyCount: 0 },
+      authorId,
+    );
+    const channelSummary = summarizeMeetingChatChannel(channel);
+    const env = runtime.getEnv();
+
+    await Promise.all([
+      broadcastChatHubEvent(env, channel.id, {
+        type: "message.created",
+        channelId: channel.id,
+        message: messageView,
+        mentionedAgentIds: [],
+      }),
+      broadcastMeetingHubEvent(env, room.id, {
+        type: "meeting.chat.message",
+        meetingId: room.id,
+        channelId: channel.id,
+        channel: channelSummary,
+        message: messageView,
+      }),
+    ]);
+
+    await runtime.appendAudit(repos, actor, "meetings.messages.post", `meeting:${room.id}`, "ok", {
+      channelId: channel.id,
+      channelKind: channel.kind,
+      authorType,
+    });
+
+    return c.json(
+      {
+        meetingId: room.id,
+        channel: channelSummary,
+        message: messageView,
+      },
+      201,
+    );
   });
 
   // ============================================================================

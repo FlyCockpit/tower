@@ -213,7 +213,7 @@ export async function enforceAgentPostingPolicy(
 
   // SEC-06: Inspect the newest page of messages for both mention-trigger and consecutive-turn checks.
   const windowLimit = Math.max(20, agent.maxConsecutiveTurns + 5);
-  let newestWindow: Array<{ authorType: "human" | "agent"; body: string }>;
+  let newestWindow: Array<{ authorType: "human" | "agent" | "guest"; body: string }>;
 
   if (threadRootId) {
     const { results } = await repos.db
@@ -224,7 +224,7 @@ export async function enforceAgentPostingPolicy(
          LIMIT ?`,
       )
       .bind(channel.id, threadRootId, windowLimit)
-      .all<{ author_type: "human" | "agent"; body: string }>();
+      .all<{ author_type: "human" | "agent" | "guest"; body: string }>();
     newestWindow = [...results]
       .reverse()
       .map((row) => ({ authorType: row.author_type, body: row.body }));

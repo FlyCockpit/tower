@@ -60,7 +60,7 @@ export interface ChatMessageRecord {
   authorId: string;
   authorName: string;
   authorHandle: string;
-  authorType: "human" | "agent";
+  authorType: "human" | "agent" | "guest";
   body: string;
   attachments: ChatAttachmentView[];
   pinned: boolean;
@@ -160,7 +160,7 @@ interface RawChatMessageRow {
   author_id: string;
   author_name: string;
   author_handle: string;
-  author_type: "human" | "agent";
+  author_type: "human" | "agent" | "guest";
   body: string;
   attachments_json?: string;
   pinned: number;
@@ -493,6 +493,48 @@ export class ChatAgentRepository {
     return this.getChannelById(channelId);
   }
 
+  async listChannelMemberUserIds(channelId: string): Promise<string[]> {
+    const { results } = await this.#db
+      .prepare("SELECT user_id FROM chat_channel_members WHERE channel_id = ?")
+      .bind(channelId)
+      .all<{ user_id: string }>();
+    return results.map((r) => r.user_id);
+  }
+
+  /**
+   * Finds an existing non-archived 1:1 direct message channel whose exact member set is `{userAId, userBId}`.
+   */
+  async findDirectMessageChannelBetween(
+    userAId: string,
+    userBId: string,
+  ): Promise<ChatChannelRecord | null> {
+    if (!userAId || !userBId || userAId === userBId) return null;
+    const row = await this.#db
+      .prepare(
+        `SELECT c.*
+         FROM chat_channels c
+         WHERE c.kind = 'dm'
+           AND c.archived = 0
+           AND EXISTS (
+             SELECT 1 FROM chat_channel_members m1
+             WHERE m1.channel_id = c.id AND m1.user_id = ?
+           )
+           AND EXISTS (
+             SELECT 1 FROM chat_channel_members m2
+             WHERE m2.channel_id = c.id AND m2.user_id = ?
+           )
+           AND (
+             SELECT COUNT(*) FROM chat_channel_members m3
+             WHERE m3.channel_id = c.id
+           ) = 2
+         ORDER BY c.updated_at DESC, c.created_at DESC
+         LIMIT 1`,
+      )
+      .bind(userAId, userBId)
+      .first<RawChannelRow>();
+    return row ? mapChannel(row) : null;
+  }
+
   async addChannelMember(
     channelId: string,
     userId: string,
@@ -645,7 +687,7 @@ export class ChatAgentRepository {
     authorId: string;
     authorName: string;
     authorHandle: string;
-    authorType: "human" | "agent";
+    authorType: "human" | "agent" | "guest";
     body: string;
     attachments?: ChatAttachmentView[];
     alsoSendToChannel?: boolean;

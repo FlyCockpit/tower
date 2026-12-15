@@ -908,6 +908,23 @@ export const ROUTE_POLICY_MANIFEST: readonly RoutePolicyMeta[] = [
   },
   {
     method: "GET",
+    path: "/api/v1/meetings/:id/messages",
+    auth: "bearer_or_session",
+    action: "meetings.messages.list",
+    scopes: ["meetings:read"],
+    summary: "List persistent meeting chat messages for authorized members or admitted guests",
+  },
+  {
+    method: "POST",
+    path: "/api/v1/meetings/:id/messages",
+    auth: "bearer_or_session",
+    action: "meetings.messages.post",
+    scopes: ["meetings:read"],
+    summary:
+      "Send a persistent meeting chat message (lazily creates a meeting channel or reuses a 1:1 DM)",
+  },
+  {
+    method: "GET",
     path: "/api/v1/meetings/:id/public",
     auth: "public",
     action: "meetings.public.read",

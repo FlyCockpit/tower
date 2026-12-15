@@ -2972,6 +2972,66 @@ export class CalendarMeetingRepository {
     return this.getMeetingRoomRowOnly(meetingId);
   }
 
+  /**
+   * Atomically links a chat channel to a meeting room. When `onlyIfCurrentChannelId` is specified
+   * (including `null` for first-message lazy creation), performs a compare-and-swap to prevent
+   * concurrent first messages from creating duplicate channels.
+   */
+  async setMeetingRoomChannelId(
+    meetingId: string,
+    channelId: string | null,
+    options: { onlyIfCurrentChannelId?: string | null } = {},
+  ): Promise<{ updated: boolean; channelId: string | null }> {
+    const now = nowIso();
+    let changes = 0;
+    if ("onlyIfCurrentChannelId" in options) {
+      if (options.onlyIfCurrentChannelId === null || options.onlyIfCurrentChannelId === undefined) {
+        const res = await this.#db
+          .prepare(
+            `UPDATE meeting_rooms
+             SET channel_id = ?, last_activity_at = ?
+             WHERE id = ? AND (channel_id IS NULL OR channel_id = '')`,
+          )
+          .bind(channelId, now, meetingId)
+          .run();
+        changes = res.meta.changes ?? 0;
+      } else {
+        const res = await this.#db
+          .prepare(
+            `UPDATE meeting_rooms
+             SET channel_id = ?, last_activity_at = ?
+             WHERE id = ? AND channel_id = ?`,
+          )
+          .bind(channelId, now, meetingId, options.onlyIfCurrentChannelId)
+          .run();
+        changes = res.meta.changes ?? 0;
+      }
+    } else {
+      const res = await this.#db
+        .prepare("UPDATE meeting_rooms SET channel_id = ?, last_activity_at = ? WHERE id = ?")
+        .bind(channelId, now, meetingId)
+        .run();
+      changes = res.meta.changes ?? 0;
+    }
+
+    const row = await this.#db
+      .prepare("SELECT channel_id FROM meeting_rooms WHERE id = ?")
+      .bind(meetingId)
+      .first<{ channel_id: string | null }>();
+    return {
+      updated: changes > 0,
+      channelId: row?.channel_id ?? null,
+    };
+  }
+
+  async listActiveMeetingIdsForChannel(channelId: string): Promise<string[]> {
+    const { results } = await this.#db
+      .prepare("SELECT id FROM meeting_rooms WHERE channel_id = ? AND status != 'ended'")
+      .bind(channelId)
+      .all<{ id: string }>();
+    return results.map((r) => r.id);
+  }
+
   async removeMeetingParticipant(meetingId: string, participantId: string): Promise<boolean> {
     const now = nowIso();
     const res = await this.#db

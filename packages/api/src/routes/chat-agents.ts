@@ -108,6 +108,53 @@ function broadcastToChatRoomHub(
   }
 }
 
+async function fanOutChatMessageToLinkedMeetings(
+  env: TowerEnvBindings,
+  repos: TowerRepositories,
+  channel: { id: string; slug: string; name: string; kind: "public" | "private" | "dm" },
+  message: Record<string, unknown>,
+): Promise<void> {
+  const hub = (env as Record<string, unknown>).MEETING_ROOM_HUB as
+    | Partial<ChatRoomHubBinding>
+    | undefined;
+  if (!hub || typeof hub.idFromName !== "function" || typeof hub.get !== "function") {
+    return;
+  }
+  try {
+    const meetingIds = await repos.cal.listActiveMeetingIdsForChannel(channel.id);
+    if (meetingIds.length === 0) return;
+    const channelSummary = {
+      id: channel.id,
+      slug: channel.slug,
+      name: channel.name,
+      kind: channel.kind,
+    };
+    const idFromName = hub.idFromName.bind(hub);
+    const getStub = hub.get.bind(hub);
+    await Promise.all(
+      meetingIds.map((meetingId) => {
+        const stub = getStub(idFromName(meetingId));
+        if (!stub || typeof stub.fetch !== "function") return Promise.resolve();
+        return stub
+          .fetch("https://meeting-hub.internal/broadcast", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              type: "meeting.chat.message",
+              meetingId,
+              channelId: channel.id,
+              channel: channelSummary,
+              message,
+            }),
+          })
+          .catch(() => {});
+      }),
+    );
+  } catch {
+    // Best-effort realtime fan-out
+  }
+}
+
 /**
  * Best-effort eviction call to the channel's `CHAT_ROOM_HUB` Durable Object so any live
  * WebSocket connections held by a removed channel member are immediately closed.
@@ -1179,6 +1226,12 @@ export function registerChatAgentRoutes(app: Hono, runtime: TowerRuntime): void 
       message: humanMessageView,
       mentionedAgentIds,
     });
+    await fanOutChatMessageToLinkedMeetings(
+      runtime.getEnv(),
+      repos,
+      authz.channel,
+      humanMessageView as unknown as Record<string, unknown>,
+    );
     await dispatchAgentMentionWebhooks(
       repos,
       runtime,

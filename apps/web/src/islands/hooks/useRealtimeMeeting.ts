@@ -35,11 +35,28 @@ export interface RealtimeActiveScreenShare {
   audioTrack: MediaStreamTrack | null;
 }
 
+export interface RealtimeDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+export interface RealtimeDevicesState {
+  cameras: RealtimeDeviceOption[];
+  microphones: RealtimeDeviceOption[];
+  speakers: RealtimeDeviceOption[];
+  selectedCameraId: string | null;
+  selectedMicrophoneId: string | null;
+  selectedSpeakerId: string | null;
+}
+
 export interface UseRealtimeMeetingOptions {
   authToken: string | null;
   enabled: boolean;
   initialAudio: boolean;
   initialVideo: boolean;
+  initialCameraDeviceId?: string | null;
+  initialMicrophoneDeviceId?: string | null;
+  initialSpeakerDeviceId?: string | null;
   onKickedOrLeft?: (reason: string) => void;
 }
 
@@ -54,8 +71,14 @@ export interface UseRealtimeMeetingResult {
   self: RealtimeSelfState;
   remoteParticipants: RealtimeRemoteParticipant[];
   activeScreenShare: RealtimeActiveScreenShare | null;
+  devices: RealtimeDevicesState;
+  switchingDevice: "camera" | "microphone" | "speaker" | null;
   setAudioEnabled: (enabled: boolean) => Promise<void>;
   setVideoEnabled: (enabled: boolean) => Promise<void>;
+  setCameraDevice: (deviceId: string) => Promise<void>;
+  setMicrophoneDevice: (deviceId: string) => Promise<void>;
+  setSpeakerDevice: (deviceId: string) => Promise<void>;
+  refreshDevices: () => Promise<void>;
   toggleScreenShare: () => Promise<void>;
   leaveMeeting: () => Promise<void>;
 }
@@ -91,7 +114,13 @@ interface RtkParticipantMapLike extends RtkEmitter {
   toArray(): RtkParticipantLike[];
 }
 
-interface RtkSelfLike extends RtkEmitter {
+interface RtkCurrentDevicesLike {
+  audio?: MediaDeviceInfo | null;
+  video?: MediaDeviceInfo | null;
+  speaker?: MediaDeviceInfo | null;
+}
+
+export interface RtkSelfLike extends RtkEmitter {
   id: string;
   customParticipantId?: string;
   name: string;
@@ -99,6 +128,7 @@ interface RtkSelfLike extends RtkEmitter {
   videoEnabled: boolean;
   screenShareEnabled: boolean;
   videoTrack?: MediaStreamTrack | null;
+  audioTrack?: MediaStreamTrack | null;
   screenShareTracks?: RtkScreenShareTracks | null;
   enableAudio(): Promise<void>;
   disableAudio(): Promise<void>;
@@ -107,9 +137,18 @@ interface RtkSelfLike extends RtkEmitter {
   enableScreenShare(): Promise<void>;
   disableScreenShare(): Promise<void>;
   playAudio(): Promise<void>;
+  getCurrentDevices?(): RtkCurrentDevicesLike;
+  getAudioDevices?(): Promise<MediaDeviceInfo[]>;
+  getVideoDevices?(): Promise<MediaDeviceInfo[]>;
+  getSpeakerDevices?(): Promise<MediaDeviceInfo[]>;
+  getDeviceById?(
+    deviceId: string,
+    kind: "audio" | "video" | "speaker",
+  ): Promise<MediaDeviceInfo | undefined>;
+  setDevice?(device: MediaDeviceInfo): Promise<void>;
 }
 
-interface RtkClientLike {
+export interface RtkClientLike {
   join(): Promise<void>;
   leave(): Promise<void>;
   readonly self: RtkSelfLike;
@@ -138,6 +177,146 @@ const EMPTY_SELF: RealtimeSelfState = {
   videoTrack: null,
   screenShareTrack: null,
 };
+
+const EMPTY_DEVICES: RealtimeDevicesState = {
+  cameras: [],
+  microphones: [],
+  speakers: [],
+  selectedCameraId: null,
+  selectedMicrophoneId: null,
+  selectedSpeakerId: null,
+};
+
+const PLACEHOLDER_DEVICE_IDS = new Set(["default-cam", "default-mic", "default-speaker"]);
+
+export function isConcreteMediaDeviceId(deviceId: string | null | undefined): deviceId is string {
+  if (typeof deviceId !== "string") return false;
+  const trimmed = deviceId.trim();
+  if (trimmed.length === 0) return false;
+  if (PLACEHOLDER_DEVICE_IDS.has(trimmed)) return false;
+  if (trimmed.startsWith("placeholder-")) return false;
+  return true;
+}
+
+function mapMediaDevicesToOptions(
+  list: MediaDeviceInfo[],
+  fallbackPrefix: string,
+): RealtimeDeviceOption[] {
+  const seen = new Set<string>();
+  const out: RealtimeDeviceOption[] = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const d = list[idx];
+    if (!d) continue;
+    const rawId = d.deviceId?.trim() ?? "";
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    out.push({
+      deviceId: rawId,
+      label: d.label?.trim() || `${fallbackPrefix} ${out.length + 1}`,
+    });
+  }
+  return out;
+}
+
+async function listDevicesByKind(
+  self: RtkSelfLike,
+  kind: "videoinput" | "audioinput" | "audiooutput",
+): Promise<MediaDeviceInfo[]> {
+  try {
+    if (kind === "videoinput" && typeof self.getVideoDevices === "function") {
+      const result = await self.getVideoDevices();
+      if (Array.isArray(result) && result.length > 0) return result;
+    } else if (kind === "audioinput" && typeof self.getAudioDevices === "function") {
+      const result = await self.getAudioDevices();
+      if (Array.isArray(result) && result.length > 0) return result;
+    } else if (kind === "audiooutput" && typeof self.getSpeakerDevices === "function") {
+      const result = await self.getSpeakerDevices();
+      if (Array.isArray(result) && result.length > 0) return result;
+    }
+  } catch {
+    // Fall back to navigator.mediaDevices.enumerateDevices() below.
+  }
+
+  if (typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      return all.filter((d) => d.kind === kind);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+async function resolveMediaDeviceById(
+  self: RtkSelfLike,
+  kind: "videoinput" | "audioinput" | "audiooutput",
+  deviceId: string,
+): Promise<MediaDeviceInfo | null> {
+  if (!isConcreteMediaDeviceId(deviceId)) return null;
+
+  const listed = await listDevicesByKind(self, kind);
+  const directMatch = listed.find((d) => d.deviceId === deviceId);
+  if (directMatch) return directMatch;
+
+  if (typeof self.getDeviceById === "function") {
+    try {
+      const sdkKind = kind === "videoinput" ? "video" : kind === "audioinput" ? "audio" : "speaker";
+      const found = await self.getDeviceById(deviceId, sdkKind);
+      if (found && found.deviceId === deviceId) return found;
+    } catch {
+      // Ignore lookup failures and fall through.
+    }
+  }
+
+  return null;
+}
+
+export async function applyInitialRealtimeDevices(
+  self: RtkSelfLike,
+  options: {
+    initialAudio: boolean;
+    initialVideo: boolean;
+    cameraDeviceId?: string | null;
+    microphoneDeviceId?: string | null;
+    speakerDeviceId?: string | null;
+  },
+): Promise<void> {
+  if (typeof self.setDevice === "function") {
+    if (isConcreteMediaDeviceId(options.cameraDeviceId)) {
+      const cam = await resolveMediaDeviceById(self, "videoinput", options.cameraDeviceId);
+      if (cam) {
+        await self.setDevice(cam).catch(() => {});
+      }
+    }
+
+    if (isConcreteMediaDeviceId(options.microphoneDeviceId)) {
+      const mic = await resolveMediaDeviceById(self, "audioinput", options.microphoneDeviceId);
+      if (mic) {
+        await self.setDevice(mic).catch(() => {});
+      }
+    }
+
+    if (isConcreteMediaDeviceId(options.speakerDeviceId)) {
+      const speaker = await resolveMediaDeviceById(self, "audiooutput", options.speakerDeviceId);
+      if (speaker) {
+        await self.setDevice(speaker).catch(() => {});
+      }
+    }
+  }
+
+  if (options.initialVideo && !self.videoEnabled) {
+    await self.enableVideo().catch(() => {});
+  } else if (!options.initialVideo && self.videoEnabled) {
+    await self.disableVideo().catch(() => {});
+  }
+
+  if (options.initialAudio && !self.audioEnabled) {
+    await self.enableAudio().catch(() => {});
+  } else if (!options.initialAudio && self.audioEnabled) {
+    await self.disableAudio().catch(() => {});
+  }
+}
 
 function getLiveTrack(track: MediaStreamTrack | null | undefined): MediaStreamTrack | null {
   if (!track) return null;
@@ -177,6 +356,9 @@ export function useRealtimeMeeting({
   enabled,
   initialAudio,
   initialVideo,
+  initialCameraDeviceId,
+  initialMicrophoneDeviceId,
+  initialSpeakerDeviceId,
   onKickedOrLeft,
 }: UseRealtimeMeetingOptions): UseRealtimeMeetingResult {
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>("idle");
@@ -189,15 +371,25 @@ export function useRealtimeMeeting({
   const [activeScreenShare, setActiveScreenShare] = useState<RealtimeActiveScreenShare | null>(
     null,
   );
+  const [devices, setDevices] = useState<RealtimeDevicesState>(EMPTY_DEVICES);
+  const [switchingDevice, setSwitchingDevice] = useState<
+    "camera" | "microphone" | "speaker" | null
+  >(null);
 
   const meetingRef = useRef<RtkClientLike | null>(null);
   const userInitiatedLeaveRef = useRef(false);
   const initialAudioRef = useRef(initialAudio);
   const initialVideoRef = useRef(initialVideo);
+  const initialCameraDeviceIdRef = useRef(initialCameraDeviceId);
+  const initialMicrophoneDeviceIdRef = useRef(initialMicrophoneDeviceId);
+  const initialSpeakerDeviceIdRef = useRef(initialSpeakerDeviceId);
   const onKickedOrLeftRef = useRef(onKickedOrLeft);
 
   initialAudioRef.current = initialAudio;
   initialVideoRef.current = initialVideo;
+  initialCameraDeviceIdRef.current = initialCameraDeviceId;
+  initialMicrophoneDeviceIdRef.current = initialMicrophoneDeviceId;
+  initialSpeakerDeviceIdRef.current = initialSpeakerDeviceId;
   onKickedOrLeftRef.current = onKickedOrLeft;
 
   const syncFromMeeting = useCallback((meeting: RtkClientLike) => {
@@ -273,6 +465,54 @@ export function useRealtimeMeeting({
     setActiveScreenShare(nextScreenShare);
   }, []);
 
+  const syncDevicesFromMeeting = useCallback(async (meeting: RtkClientLike) => {
+    const [rawCams, rawMics, rawSpeakers] = await Promise.all([
+      listDevicesByKind(meeting.self, "videoinput"),
+      listDevicesByKind(meeting.self, "audioinput"),
+      listDevicesByKind(meeting.self, "audiooutput"),
+    ]);
+
+    const cameras = mapMediaDevicesToOptions(rawCams, "Camera");
+    const microphones = mapMediaDevicesToOptions(rawMics, "Microphone");
+    const speakers = mapMediaDevicesToOptions(rawSpeakers, "Speaker");
+
+    const current =
+      typeof meeting.self.getCurrentDevices === "function"
+        ? meeting.self.getCurrentDevices()
+        : undefined;
+    const activeCamId =
+      current?.video?.deviceId?.trim() ||
+      meeting.self.videoTrack?.getSettings?.()?.deviceId?.trim() ||
+      null;
+    const activeMicId =
+      current?.audio?.deviceId?.trim() ||
+      meeting.self.audioTrack?.getSettings?.()?.deviceId?.trim() ||
+      null;
+    const activeSpeakerId = current?.speaker?.deviceId?.trim() || null;
+
+    setDevices((prev) => ({
+      cameras,
+      microphones,
+      speakers,
+      selectedCameraId:
+        activeCamId ||
+        (prev.selectedCameraId && cameras.some((c) => c.deviceId === prev.selectedCameraId)
+          ? prev.selectedCameraId
+          : (cameras[0]?.deviceId ?? null)),
+      selectedMicrophoneId:
+        activeMicId ||
+        (prev.selectedMicrophoneId &&
+        microphones.some((m) => m.deviceId === prev.selectedMicrophoneId)
+          ? prev.selectedMicrophoneId
+          : (microphones[0]?.deviceId ?? null)),
+      selectedSpeakerId:
+        activeSpeakerId ||
+        (prev.selectedSpeakerId && speakers.some((s) => s.deviceId === prev.selectedSpeakerId)
+          ? prev.selectedSpeakerId
+          : (speakers[0]?.deviceId ?? null)),
+    }));
+  }, []);
+
   useEffect(() => {
     if (typeof window === "undefined" || !enabled || !authToken) {
       meetingRef.current = null;
@@ -283,6 +523,8 @@ export function useRealtimeMeeting({
       setSelfState(EMPTY_SELF);
       setRemoteParticipants([]);
       setActiveScreenShare(null);
+      setDevices(EMPTY_DEVICES);
+      setSwitchingDevice(null);
       return;
     }
 
@@ -363,12 +605,15 @@ export function useRealtimeMeeting({
         };
         if (cancelled) return;
 
+        const hasCustomCam = isConcreteMediaDeviceId(initialCameraDeviceIdRef.current);
+        const hasCustomMic = isConcreteMediaDeviceId(initialMicrophoneDeviceIdRef.current);
+
         const RealtimeKitClient = mod.default;
         const meeting = await RealtimeKitClient.init({
           authToken,
           defaults: {
-            audio: initialAudioRef.current,
-            video: initialVideoRef.current,
+            audio: initialAudioRef.current && !hasCustomMic,
+            video: initialVideoRef.current && !hasCustomCam,
           },
         });
 
@@ -381,9 +626,36 @@ export function useRealtimeMeeting({
         activeMeeting = meeting;
         meetingRef.current = meeting;
 
+        await applyInitialRealtimeDevices(meeting.self, {
+          initialAudio: initialAudioRef.current,
+          initialVideo: initialVideoRef.current,
+          cameraDeviceId: initialCameraDeviceIdRef.current,
+          microphoneDeviceId: initialMicrophoneDeviceIdRef.current,
+          speakerDeviceId: initialSpeakerDeviceIdRef.current,
+        });
+
+        if (cancelled) {
+          hasLeft = true;
+          await meeting.leave().catch(() => {});
+          return;
+        }
+
         const onSelfUpdate = () => {
           if (!cancelled) {
             syncFromMeeting(meeting);
+          }
+        };
+
+        const onDeviceUpdate = () => {
+          if (!cancelled) {
+            syncFromMeeting(meeting);
+            void syncDevicesFromMeeting(meeting);
+          }
+        };
+
+        const onDeviceListUpdate = () => {
+          if (!cancelled) {
+            void syncDevicesFromMeeting(meeting);
           }
         };
 
@@ -445,6 +717,8 @@ export function useRealtimeMeeting({
         meeting.self.on("videoUpdate", onSelfUpdate);
         meeting.self.on("audioUpdate", onSelfUpdate);
         meeting.self.on("screenShareUpdate", onSelfUpdate);
+        meeting.self.on("deviceUpdate", onDeviceUpdate);
+        meeting.self.on("deviceListUpdate", onDeviceListUpdate);
         meeting.self.on("autoplayError", onAutoplayError);
         meeting.self.on("roomLeft", onRoomLeft);
 
@@ -457,6 +731,8 @@ export function useRealtimeMeeting({
           () => meeting.self.off("videoUpdate", onSelfUpdate),
           () => meeting.self.off("audioUpdate", onSelfUpdate),
           () => meeting.self.off("screenShareUpdate", onSelfUpdate),
+          () => meeting.self.off("deviceUpdate", onDeviceUpdate),
+          () => meeting.self.off("deviceListUpdate", onDeviceListUpdate),
           () => meeting.self.off("autoplayError", onAutoplayError),
           () => meeting.self.off("roomLeft", onRoomLeft),
           () => meeting.participants.joined.off("participantJoined", onParticipantJoined),
@@ -478,6 +754,7 @@ export function useRealtimeMeeting({
 
         syncParticipantListeners(meeting);
         syncFromMeeting(meeting);
+        await syncDevicesFromMeeting(meeting);
         setConnectionState("connected");
       } catch (err) {
         if (cancelled) return;
@@ -505,7 +782,7 @@ export function useRealtimeMeeting({
         void toLeave.leave().catch(() => {});
       }
     };
-  }, [authToken, enabled, syncFromMeeting]);
+  }, [authToken, enabled, syncFromMeeting, syncDevicesFromMeeting]);
 
   const setAudioEnabled = useCallback(
     async (nextEnabled: boolean) => {
@@ -519,11 +796,12 @@ export function useRealtimeMeeting({
         }
         setError(null);
         syncFromMeeting(meeting);
+        void syncDevicesFromMeeting(meeting);
       } catch (err) {
         setError(describeError(err, "Unable to toggle microphone."));
       }
     },
-    [syncFromMeeting],
+    [syncFromMeeting, syncDevicesFromMeeting],
   );
 
   const setVideoEnabled = useCallback(
@@ -538,12 +816,98 @@ export function useRealtimeMeeting({
         }
         setError(null);
         syncFromMeeting(meeting);
+        void syncDevicesFromMeeting(meeting);
       } catch (err) {
         setError(describeError(err, "Unable to toggle camera."));
       }
     },
-    [syncFromMeeting],
+    [syncFromMeeting, syncDevicesFromMeeting],
   );
+
+  const setCameraDevice = useCallback(
+    async (deviceId: string) => {
+      const meeting = meetingRef.current;
+      if (!meeting || !isConcreteMediaDeviceId(deviceId)) return;
+      if (typeof meeting.self.setDevice !== "function") return;
+      setSwitchingDevice("camera");
+      try {
+        const device = await resolveMediaDeviceById(meeting.self, "videoinput", deviceId);
+        if (!device) {
+          setError("Selected camera is no longer available.");
+          await syncDevicesFromMeeting(meeting);
+          return;
+        }
+        await meeting.self.setDevice(device);
+        setError(null);
+        setDevices((prev) => ({ ...prev, selectedCameraId: device.deviceId }));
+        syncFromMeeting(meeting);
+        await syncDevicesFromMeeting(meeting);
+      } catch (err) {
+        setError(describeError(err, "Unable to switch camera."));
+      } finally {
+        setSwitchingDevice((prev) => (prev === "camera" ? null : prev));
+      }
+    },
+    [syncFromMeeting, syncDevicesFromMeeting],
+  );
+
+  const setMicrophoneDevice = useCallback(
+    async (deviceId: string) => {
+      const meeting = meetingRef.current;
+      if (!meeting || !isConcreteMediaDeviceId(deviceId)) return;
+      if (typeof meeting.self.setDevice !== "function") return;
+      setSwitchingDevice("microphone");
+      try {
+        const device = await resolveMediaDeviceById(meeting.self, "audioinput", deviceId);
+        if (!device) {
+          setError("Selected microphone is no longer available.");
+          await syncDevicesFromMeeting(meeting);
+          return;
+        }
+        await meeting.self.setDevice(device);
+        setError(null);
+        setDevices((prev) => ({ ...prev, selectedMicrophoneId: device.deviceId }));
+        syncFromMeeting(meeting);
+        await syncDevicesFromMeeting(meeting);
+      } catch (err) {
+        setError(describeError(err, "Unable to switch microphone."));
+      } finally {
+        setSwitchingDevice((prev) => (prev === "microphone" ? null : prev));
+      }
+    },
+    [syncFromMeeting, syncDevicesFromMeeting],
+  );
+
+  const setSpeakerDevice = useCallback(
+    async (deviceId: string) => {
+      const meeting = meetingRef.current;
+      if (!meeting || !isConcreteMediaDeviceId(deviceId)) return;
+      setSwitchingDevice("speaker");
+      try {
+        const device = await resolveMediaDeviceById(meeting.self, "audiooutput", deviceId);
+        if (device && typeof meeting.self.setDevice === "function") {
+          await meeting.self.setDevice(device);
+        }
+        setError(null);
+        setDevices((prev) => ({
+          ...prev,
+          selectedSpeakerId: device?.deviceId ?? deviceId,
+        }));
+        await syncDevicesFromMeeting(meeting);
+      } catch (err) {
+        setError(describeError(err, "Unable to switch speaker output."));
+      } finally {
+        setSwitchingDevice((prev) => (prev === "speaker" ? null : prev));
+      }
+    },
+    [syncDevicesFromMeeting],
+  );
+
+  const refreshDevices = useCallback(async () => {
+    const meeting = meetingRef.current;
+    if (!meeting) return;
+    await syncDevicesFromMeeting(meeting);
+  }, [syncDevicesFromMeeting]);
 
   const toggleScreenShare = useCallback(async () => {
     const meeting = meetingRef.current;
@@ -603,8 +967,14 @@ export function useRealtimeMeeting({
     self: selfState,
     remoteParticipants,
     activeScreenShare,
+    devices,
+    switchingDevice,
     setAudioEnabled,
     setVideoEnabled,
+    setCameraDevice,
+    setMicrophoneDevice,
+    setSpeakerDevice,
+    refreshDevices,
     toggleScreenShare,
     leaveMeeting,
   };
@@ -650,13 +1020,19 @@ export function TrackVideo({ track, muted = false, className, ariaLabel }: Track
 export interface TrackAudioProps {
   track: MediaStreamTrack | null;
   muted?: boolean;
+  sinkId?: string | null;
   unlockNonce?: number;
   onAutoplayBlocked?: () => void;
 }
 
+type AudioElementWithSinkId = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
 export function TrackAudio({
   track,
   muted = false,
+  sinkId = null,
   unlockNonce = 0,
   onAutoplayBlocked,
 }: TrackAudioProps) {
@@ -665,7 +1041,15 @@ export function TrackAudio({
   onBlockedRef.current = onAutoplayBlocked;
 
   useEffect(() => {
-    const el = audioRef.current;
+    const el = audioRef.current as AudioElementWithSinkId | null;
+    if (!el || typeof el.setSinkId !== "function" || !isConcreteMediaDeviceId(sinkId)) return;
+    void el.setSinkId(sinkId).catch(() => {
+      // Ignore unsupported or unavailable audio output sink changes
+    });
+  }, [sinkId]);
+
+  useEffect(() => {
+    const el = audioRef.current as AudioElementWithSinkId | null;
     if (!el) return;
     if (!track) {
       el.srcObject = null;
@@ -673,6 +1057,11 @@ export function TrackAudio({
     }
     const stream = new MediaStream([track]);
     el.srcObject = stream;
+    if (typeof el.setSinkId === "function" && isConcreteMediaDeviceId(sinkId)) {
+      void el.setSinkId(sinkId).catch(() => {
+        // Ignore unsupported or unavailable audio output sink changes
+      });
+    }
     void el.play().catch((err: unknown) => {
       if (err instanceof DOMException && err.name === "NotAllowedError") {
         onBlockedRef.current?.();
@@ -681,7 +1070,7 @@ export function TrackAudio({
     return () => {
       el.srcObject = null;
     };
-  }, [track, unlockNonce]);
+  }, [track, unlockNonce, sinkId]);
 
   return createElement("audio", {
     ref: audioRef,

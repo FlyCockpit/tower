@@ -445,7 +445,7 @@ export interface ChatMessageView {
   authorId: string;
   authorName: string;
   authorHandle: string;
-  authorType: "human" | "agent";
+  authorType: "human" | "agent" | "guest";
   body: string;
   attachments?: ChatAttachmentView[];
   alsoSendToChannel?: boolean;

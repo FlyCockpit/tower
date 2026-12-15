@@ -1,6 +1,7 @@
 import type {
   CalendarEventView,
   CalendarPrivacy,
+  ChatMessageView,
   MeetingRoomView,
   WorkspaceGroup,
 } from "@tower/contracts";
@@ -41,6 +42,7 @@ import {
   Globe,
   ListTodo,
   Lock,
+  MessageSquare,
   Mic,
   MicOff,
   Minimize2,
@@ -52,6 +54,7 @@ import {
   Repeat,
   Share2,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -68,12 +71,14 @@ import {
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  isConcreteMediaDeviceId,
   isRealtimeKitAuthToken,
   TrackAudio,
   TrackVideo,
   useRealtimeMeeting,
 } from "../hooks/useRealtimeMeeting.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { type MeetingChatChannelSummary, MeetingChatPanel } from "./MeetingChatPanel.tsx";
 import { PrincipalAutocomplete, type PrincipalOption } from "./PrincipalAutocomplete.tsx";
 
 interface CalendarMeetingsViewProps {
@@ -87,6 +92,7 @@ interface CalendarMeetingsViewProps {
   onLeaveCall: () => void;
   onMinimizeCall: () => void;
   onCreateInstantMeeting: (title: string) => Promise<void>;
+  onOpenChatChannel?: (slug: string) => void;
 }
 
 type CalendarViewMode = "month" | "week" | "day" | "agenda" | "tasks";
@@ -664,6 +670,7 @@ export function CalendarMeetingsView({
   onLeaveCall,
   onMinimizeCall,
   onCreateInstantMeeting,
+  onOpenChatChannel,
 }: CalendarMeetingsViewProps) {
   // ---- Calendar View, Navigation & Multi-Calendar State ----
   const [calendarView, setCalendarView] = useState<CalendarViewMode>("month");
@@ -830,6 +837,16 @@ export function CalendarMeetingsView({
   const [selectedSpeaker, setSelectedSpeaker] = useState<string>(
     DEFAULT_SPEAKERS[0]?.deviceId ?? "default-speaker",
   );
+  const [inCallDevicesOpen, setInCallDevicesOpen] = useState(false);
+  const [inCallChatOpen, setInCallChatOpen] = useState(false);
+  const inCallChatOpenRef = useRef(inCallChatOpen);
+  inCallChatOpenRef.current = inCallChatOpen;
+  const [chatMessages, setChatMessages] = useState<ChatMessageView[]>([]);
+  const [chatChannel, setChatChannel] = useState<MeetingChatChannelSummary | null>(null);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatSending, setChatSending] = useState(false);
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
   const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
 
   // Real local media preview stream + preview-mode local screen share
@@ -888,6 +905,9 @@ export function CalendarMeetingsView({
     enabled: Boolean(activeCallId && liveAuthToken),
     initialAudio: !micMuted,
     initialVideo: !camMuted,
+    initialCameraDeviceId: selectedCamera,
+    initialMicrophoneDeviceId: selectedMic,
+    initialSpeakerDeviceId: selectedSpeaker,
     onKickedOrLeft: (reason) => {
       if (reason === "ended") {
         if (activeCallId) {
@@ -906,6 +926,124 @@ export function CalendarMeetingsView({
   const rtkManagingCallMedia = Boolean(
     activeCallId && liveAuthToken && rtk.connectionState !== "error",
   );
+
+  const loadMeetingChat = useCallback(async (roomId: string) => {
+    setChatLoading(true);
+    setChatError(null);
+    try {
+      const res = await fetch(`/api/v1/meetings/${encodeURIComponent(roomId)}/messages`, {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const data = (await res.json().catch(() => null)) as {
+        channel?: MeetingChatChannelSummary | null;
+        messages?: ChatMessageView[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        setChatError(data?.error ?? "Unable to load meeting chat.");
+        return;
+      }
+      setChatChannel(data?.channel ?? null);
+      setChatMessages(Array.isArray(data?.messages) ? data.messages : []);
+    } catch {
+      setChatError("Unable to load meeting chat.");
+    } finally {
+      setChatLoading(false);
+    }
+  }, []);
+
+  const handleSendMeetingChatMessage = useCallback(
+    async (body: string): Promise<boolean> => {
+      if (!activeCallId) return false;
+      setChatSending(true);
+      setChatError(null);
+      try {
+        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(activeCallId)}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ body }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          channel?: MeetingChatChannelSummary | null;
+          message?: ChatMessageView;
+          error?: string;
+        } | null;
+        if (!res.ok) {
+          setChatError(data?.error ?? "Unable to send message.");
+          return false;
+        }
+        if (data?.channel) {
+          setChatChannel(data.channel);
+        }
+        const sent = data?.message;
+        if (sent) {
+          setChatMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
+        }
+        return true;
+      } catch {
+        setChatError("Unable to send message.");
+        return false;
+      } finally {
+        setChatSending(false);
+      }
+    },
+    [activeCallId],
+  );
+
+  useEffect(() => {
+    if (!activeCallId) {
+      setInCallDevicesOpen(false);
+      setInCallChatOpen(false);
+      setChatMessages([]);
+      setChatChannel(null);
+      setChatError(null);
+      setChatUnreadCount(0);
+      return;
+    }
+    setChatMessages([]);
+    setChatChannel(null);
+    setChatError(null);
+    setChatUnreadCount(0);
+    void loadMeetingChat(activeCallId);
+  }, [activeCallId, loadMeetingChat]);
+
+  useEffect(() => {
+    if (!rtkConnected) return;
+    if (rtk.devices.cameras.length > 0) {
+      setCameras(rtk.devices.cameras);
+    }
+    if (rtk.devices.microphones.length > 0) {
+      setMics(rtk.devices.microphones);
+    }
+    if (rtk.devices.speakers.length > 0) {
+      setSpeakers(rtk.devices.speakers);
+    }
+    if (rtk.devices.selectedCameraId) {
+      setSelectedCamera(rtk.devices.selectedCameraId);
+    }
+    if (rtk.devices.selectedMicrophoneId) {
+      setSelectedMic(rtk.devices.selectedMicrophoneId);
+    }
+    if (rtk.devices.selectedSpeakerId) {
+      setSelectedSpeaker(rtk.devices.selectedSpeakerId);
+    }
+  }, [rtkConnected, rtk.devices]);
+
+  const effectiveCameraOptions =
+    rtkConnected && rtk.devices.cameras.length > 0 ? rtk.devices.cameras : cameras;
+  const effectiveMicOptions =
+    rtkConnected && rtk.devices.microphones.length > 0 ? rtk.devices.microphones : mics;
+  const effectiveSpeakerOptions =
+    rtkConnected && rtk.devices.speakers.length > 0 ? rtk.devices.speakers : speakers;
+  const effectiveSelectedCamera =
+    rtkConnected && rtk.devices.selectedCameraId ? rtk.devices.selectedCameraId : selectedCamera;
+  const effectiveSelectedMic =
+    rtkConnected && rtk.devices.selectedMicrophoneId
+      ? rtk.devices.selectedMicrophoneId
+      : selectedMic;
+  const effectiveSelectedSpeaker =
+    rtkConnected && rtk.devices.selectedSpeakerId ? rtk.devices.selectedSpeakerId : selectedSpeaker;
 
   const mergedMeetings = useMemo(() => {
     const byId = new Map<string, RichMeetingRoomView>();
@@ -1226,52 +1364,72 @@ export function CalendarMeetingsView({
     selectedCalendarId,
   ]);
 
-  // ---- Enumerate Browser Media Devices ----
-  useEffect(() => {
+  // ---- Enumerate Browser Media Devices (initial + after permission grant + devicechange) ----
+  const refreshBrowserDevices = useCallback(async (preferredStream?: MediaStream | null) => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return;
-    let cancelled = false;
-    void navigator.mediaDevices
-      .enumerateDevices()
-      .then((devices) => {
-        if (cancelled) return;
-        const cams = devices
-          .filter((d) => d.kind === "videoinput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `cam-${idx}`,
-            label: d.label || `Camera ${idx + 1}`,
-          }));
-        const micList = devices
-          .filter((d) => d.kind === "audioinput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `mic-${idx}`,
-            label: d.label || `Microphone ${idx + 1}`,
-          }));
-        const spkList = devices
-          .filter((d) => d.kind === "audiooutput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `speaker-${idx}`,
-            label: d.label || `Speaker ${idx + 1}`,
-          }));
-        if (cams.length > 0) {
-          setCameras(cams);
-          setSelectedCamera(cams[0]?.deviceId ?? "default-cam");
-        }
-        if (micList.length > 0) {
-          setMics(micList);
-          setSelectedMic(micList[0]?.deviceId ?? "default-mic");
-        }
-        if (spkList.length > 0) {
-          setSpeakers(spkList);
-          setSelectedSpeaker(spkList[0]?.deviceId ?? "default-speaker");
-        }
-      })
-      .catch(() => {
-        // Keep safe defaults when browser restricts device enumeration
-      });
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices
+        .filter((d) => d.kind === "videoinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-cam-${idx}`,
+          label: d.label || `Camera ${idx + 1}`,
+        }));
+      const micList = devices
+        .filter((d) => d.kind === "audioinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-mic-${idx}`,
+          label: d.label || `Microphone ${idx + 1}`,
+        }));
+      const spkList = devices
+        .filter((d) => d.kind === "audiooutput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-speaker-${idx}`,
+          label: d.label || `Speaker ${idx + 1}`,
+        }));
+
+      const streamCamId = preferredStream?.getVideoTracks()[0]?.getSettings?.()?.deviceId ?? null;
+      const streamMicId = preferredStream?.getAudioTracks()[0]?.getSettings?.()?.deviceId ?? null;
+
+      if (cams.length > 0) {
+        setCameras(cams);
+        setSelectedCamera((prev) => {
+          if (cams.some((c) => c.deviceId === prev)) return prev;
+          if (streamCamId && cams.some((c) => c.deviceId === streamCamId)) return streamCamId;
+          return cams[0]?.deviceId ?? "default-cam";
+        });
+      }
+      if (micList.length > 0) {
+        setMics(micList);
+        setSelectedMic((prev) => {
+          if (micList.some((m) => m.deviceId === prev)) return prev;
+          if (streamMicId && micList.some((m) => m.deviceId === streamMicId)) return streamMicId;
+          return micList[0]?.deviceId ?? "default-mic";
+        });
+      }
+      if (spkList.length > 0) {
+        setSpeakers(spkList);
+        setSelectedSpeaker((prev) => {
+          if (spkList.some((s) => s.deviceId === prev)) return prev;
+          return spkList[0]?.deviceId ?? "default-speaker";
+        });
+      }
+    } catch {
+      // Keep safe defaults when browser restricts device enumeration
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshBrowserDevices();
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      void refreshBrowserDevices();
+    };
+    navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    };
+  }, [refreshBrowserDevices]);
 
   // ---- Acquire & Clean Up Real Local Media Preview Stream (Greenroom or Preview Mode Call) ----
   const mediaPreviewNeeded = Boolean((activeCall && !rtkManagingCallMedia) || greenroomRoom);
@@ -1320,12 +1478,12 @@ export function CalendarMeetingsView({
     let cancelled = false;
     const videoConstraint = camMuted
       ? false
-      : selectedCamera && !selectedCamera.startsWith("default-")
+      : isConcreteMediaDeviceId(selectedCamera)
         ? { deviceId: { ideal: selectedCamera } }
         : true;
     const audioConstraint = micMuted
       ? false
-      : selectedMic && !selectedMic.startsWith("default-")
+      : isConcreteMediaDeviceId(selectedMic)
         ? { deviceId: { ideal: selectedMic } }
         : true;
 
@@ -1345,6 +1503,7 @@ export function CalendarMeetingsView({
         setLocalMediaNote(
           hasVideo ? "Local camera preview active." : "Microphone active (camera off).",
         );
+        void refreshBrowserDevices(stream);
       })
       .catch(() => {
         if (cancelled) return;
@@ -1359,7 +1518,7 @@ export function CalendarMeetingsView({
       cancelled = true;
       stopStream();
     };
-  }, [mediaPreviewNeeded, camMuted, micMuted, selectedCamera, selectedMic]);
+  }, [mediaPreviewNeeded, camMuted, micMuted, selectedCamera, selectedMic, refreshBrowserDevices]);
 
   // ---- Mint Real Meeting Token & Automatic Roster Sync + Live /ws/meetings/:id ----
   const fetchMeetingParticipants = useCallback(
@@ -1751,15 +1910,36 @@ export function CalendarMeetingsView({
         try {
           const parsed = JSON.parse(evt.data) as {
             type?: string;
+            channel?: MeetingChatChannelSummary | null;
+            message?: ChatMessageView;
             event?: {
               type?: string;
               action?: string;
               locked?: boolean;
               recordingEnabled?: boolean;
               transcriptionEnabled?: boolean;
+              channel?: MeetingChatChannelSummary | null;
+              message?: ChatMessageView;
             };
           };
           const eventType = parsed.event?.type ?? parsed.type ?? "";
+          if (eventType === "meeting.chat.message") {
+            const incomingChannel = parsed.event?.channel ?? parsed.channel ?? null;
+            const incomingMsg = parsed.event?.message ?? parsed.message;
+            if (incomingChannel) {
+              setChatChannel(incomingChannel);
+            }
+            if (incomingMsg && typeof incomingMsg.id === "string") {
+              setChatMessages((prev) => {
+                if (prev.some((m) => m.id === incomingMsg.id)) return prev;
+                if (!inCallChatOpenRef.current && incomingMsg.authorId !== currentUserId) {
+                  setChatUnreadCount((n) => n + 1);
+                }
+                return [...prev, incomingMsg];
+              });
+            }
+            return;
+          }
           if (eventType.startsWith("meeting.")) {
             void pollParticipantsOnce();
             if (typeof parsed.event?.locked === "boolean") {
@@ -4208,6 +4388,7 @@ export function CalendarMeetingsView({
                 {!spotlightScreenShare.isSelf && spotlightScreenShare.audioTrack && (
                   <TrackAudio
                     track={spotlightScreenShare.audioTrack}
+                    sinkId={effectiveSelectedSpeaker}
                     unlockNonce={rtk.audioUnlockNonce}
                     onAutoplayBlocked={rtk.reportAutoplayBlocked}
                   />
@@ -4295,6 +4476,7 @@ export function CalendarMeetingsView({
                 {p.audioTrack && (
                   <TrackAudio
                     track={p.audioTrack}
+                    sinkId={effectiveSelectedSpeaker}
                     unlockNonce={rtk.audioUnlockNonce}
                     onAutoplayBlocked={rtk.reportAutoplayBlocked}
                   />
@@ -4418,6 +4600,48 @@ export function CalendarMeetingsView({
                 <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
               </Button>
               <Button
+                variant={inCallChatOpen ? "secondary" : "outline"}
+                size="touch"
+                aria-expanded={inCallChatOpen}
+                aria-controls="active-call-meeting-chat"
+                onClick={() => {
+                  const nextOpen = !inCallChatOpen;
+                  setInCallChatOpen(nextOpen);
+                  if (nextOpen) {
+                    setChatUnreadCount(0);
+                    if (activeCallId) {
+                      void loadMeetingChat(activeCallId);
+                    }
+                  }
+                }}
+              >
+                <MessageSquare className="size-4" aria-hidden="true" />
+                <span>Chat</span>
+                {chatUnreadCount > 0 && !inCallChatOpen && (
+                  <Badge tone="primary">{chatUnreadCount}</Badge>
+                )}
+              </Button>
+              <Button
+                variant={inCallDevicesOpen ? "secondary" : "outline"}
+                size="touch"
+                aria-expanded={inCallDevicesOpen}
+                aria-controls="active-call-device-settings"
+                onClick={() => {
+                  const nextOpen = !inCallDevicesOpen;
+                  setInCallDevicesOpen(nextOpen);
+                  if (nextOpen) {
+                    if (rtkConnected) {
+                      void rtk.refreshDevices();
+                    } else {
+                      void refreshBrowserDevices();
+                    }
+                  }
+                }}
+              >
+                <SlidersHorizontal className="size-4" aria-hidden="true" />
+                <span>Devices</span>
+              </Button>
+              <Button
                 variant="destructive"
                 size="touch"
                 disabled={leavingCall}
@@ -4532,6 +4756,88 @@ export function CalendarMeetingsView({
               </fieldset>
             )}
           </div>
+          {inCallDevicesOpen && (
+            <div
+              id="active-call-device-settings"
+              className="grid grid-cols-1 gap-3 border-t border-border bg-muted/30 px-4 py-3 sm:grid-cols-3"
+            >
+              <Select
+                label="Camera"
+                value={effectiveSelectedCamera}
+                disabled={rtk.switchingDevice === "camera"}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedCamera(nextId);
+                  if (rtkConnected) {
+                    void rtk.setCameraDevice(nextId);
+                  }
+                }}
+              >
+                {effectiveCameraOptions.map((cam) => (
+                  <option key={cam.deviceId} value={cam.deviceId}>
+                    {cam.label}
+                  </option>
+                ))}
+              </Select>
+
+              <Select
+                label="Microphone"
+                value={effectiveSelectedMic}
+                disabled={rtk.switchingDevice === "microphone"}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedMic(nextId);
+                  if (rtkConnected) {
+                    void rtk.setMicrophoneDevice(nextId);
+                  }
+                }}
+              >
+                {effectiveMicOptions.map((mic) => (
+                  <option key={mic.deviceId} value={mic.deviceId}>
+                    {mic.label}
+                  </option>
+                ))}
+              </Select>
+
+              <Select
+                label="Speaker output"
+                value={effectiveSelectedSpeaker}
+                disabled={rtk.switchingDevice === "speaker"}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedSpeaker(nextId);
+                  if (rtkConnected) {
+                    void rtk.setSpeakerDevice(nextId);
+                  }
+                }}
+              >
+                {effectiveSpeakerOptions.map((spk) => (
+                  <option key={spk.deviceId} value={spk.deviceId}>
+                    {spk.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+          {inCallChatOpen && (
+            <MeetingChatPanel
+              id="active-call-meeting-chat"
+              messages={chatMessages}
+              channel={chatChannel}
+              loading={chatLoading}
+              error={chatError}
+              sending={chatSending}
+              currentAuthorId={currentUserId ?? tokenState.userId}
+              onSendMessage={handleSendMeetingChatMessage}
+              onRefresh={() => {
+                if (activeCallId) {
+                  void loadMeetingChat(activeCallId);
+                }
+              }}
+              onOpenInMessages={onOpenChatChannel}
+              onClose={() => setInCallChatOpen(false)}
+            />
+          )}
           {expandedRecordingsRoomIds.has(activeCall.id) && renderRecordingsPanel(activeCall.id)}
         </Card>
       )}

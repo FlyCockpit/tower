@@ -3425,6 +3425,20 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
             message: humanMessageView,
             mentionedAgentIds,
           });
+          const linkedMeetingIds = await repos.cal.listActiveMeetingIdsForChannel(input.channelId);
+          for (const meetingId of linkedMeetingIds) {
+            await broadcastMeetingHubEvent(runtime.getEnv(), meetingId, {
+              type: "meeting.chat.message",
+              channelId: input.channelId,
+              channel: {
+                id: authz.channel.id,
+                slug: authz.channel.slug,
+                name: authz.channel.name,
+                kind: authz.channel.kind,
+              },
+              message: humanMessageView,
+            });
+          }
           return {
             message: humanMessageView as unknown as Record<string, unknown>,
             mentionedAgentIds,

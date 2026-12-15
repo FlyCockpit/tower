@@ -1,4 +1,4 @@
-import type { MeetingRoomView } from "@tower/contracts";
+import type { ChatMessageView, MeetingRoomView } from "@tower/contracts";
 import {
   GUEST_MEETING_MACHINE,
   type GuestMeetingEvent,
@@ -11,6 +11,7 @@ import {
   Clock,
   FileText,
   Lock,
+  MessageSquare,
   Mic,
   MicOff,
   MonitorUp,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sun,
   UserCheck,
   Video,
@@ -28,11 +30,13 @@ import {
 } from "lucide-react";
 import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  isConcreteMediaDeviceId,
   isRealtimeKitAuthToken,
   TrackAudio,
   TrackVideo,
   useRealtimeMeeting,
 } from "../hooks/useRealtimeMeeting.ts";
+import { type MeetingChatChannelSummary, MeetingChatPanel } from "./MeetingChatPanel.tsx";
 
 interface DeviceOption {
   deviceId: string;
@@ -178,6 +182,17 @@ export function GuestMeetingView({
   const [selectedMic, setSelectedMic] = useState("default-mic");
   const [selectedCam, setSelectedCam] = useState("default-cam");
   const [selectedSpeaker, setSelectedSpeaker] = useState("default-speaker");
+  const [inCallDevicesOpen, setInCallDevicesOpen] = useState(false);
+  const [inCallChatOpen, setInCallChatOpen] = useState(false);
+  const inCallChatOpenRef = useRef(inCallChatOpen);
+  inCallChatOpenRef.current = inCallChatOpen;
+  const [chatMessages, setChatMessages] = useState<ChatMessageView[]>([]);
+  const [chatChannel, setChatChannel] = useState<MeetingChatChannelSummary | null>(null);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatSending, setChatSending] = useState(false);
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
+  const seenChatMessageIdsRef = useRef<Set<string>>(new Set());
 
   const [nameError, setNameError] = useState<string | null>(null);
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
@@ -239,6 +254,9 @@ export function GuestMeetingView({
     enabled: Boolean(liveMediaToken),
     initialAudio: !micMuted,
     initialVideo: !camMuted,
+    initialCameraDeviceId: selectedCam,
+    initialMicrophoneDeviceId: selectedMic,
+    initialSpeakerDeviceId: selectedSpeaker,
     onKickedOrLeft: (reason) => {
       if (reason === "ended") {
         clearGuestSessionCredentials(room.id);
@@ -254,6 +272,177 @@ export function GuestMeetingView({
 
   const rtkConnected = rtk.connectionState === "connected";
   const rtkManagingMedia = Boolean(liveMediaToken && rtk.connectionState !== "error");
+
+  const fetchGuestChatMessages = useCallback(
+    async (silent = false) => {
+      const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
+      if (!activeGuestToken || !room.id) return;
+      if (!silent) {
+        setChatLoading(true);
+        setChatError(null);
+      }
+      try {
+        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/messages`, {
+          headers: {
+            Accept: "application/json",
+            "X-Tower-Guest-Token": activeGuestToken,
+          },
+          cache: "no-store",
+        });
+        if (res.status === 409) {
+          clearGuestSessionCredentials(room.id);
+          setErrorMessage("This meeting has ended.");
+          dispatchMeeting("ROOM_ENDED");
+          return;
+        }
+        const data = (await res.json().catch(() => null)) as {
+          channel?: MeetingChatChannelSummary | null;
+          messages?: ChatMessageView[];
+          error?: string;
+        } | null;
+        if (!res.ok) {
+          if (!silent) {
+            setChatError(data?.error ?? "Unable to load meeting chat.");
+          }
+          return;
+        }
+        const incoming = Array.isArray(data?.messages) ? data.messages : [];
+        const selfAuthorId = selfParticipantId ? `guest:${selfParticipantId}` : null;
+        let newUnread = 0;
+        for (const msg of incoming) {
+          if (!seenChatMessageIdsRef.current.has(msg.id)) {
+            seenChatMessageIdsRef.current.add(msg.id);
+            if (!inCallChatOpenRef.current && msg.authorId !== selfAuthorId) {
+              newUnread += 1;
+            }
+          }
+        }
+        if (newUnread > 0) {
+          setChatUnreadCount((n) => n + newUnread);
+        }
+        setChatChannel(data?.channel ?? null);
+        setChatMessages(incoming);
+        setChatError(null);
+      } catch {
+        if (!silent) {
+          setChatError("Unable to load meeting chat.");
+        }
+      } finally {
+        if (!silent) {
+          setChatLoading(false);
+        }
+      }
+    },
+    [guestToken, room.id, selfParticipantId, clearGuestSessionCredentials, dispatchMeeting],
+  );
+
+  const handleSendGuestChatMessage = useCallback(
+    async (body: string): Promise<boolean> => {
+      const activeGuestToken = guestToken ?? readStoredGuestToken(room.id);
+      if (!activeGuestToken || !room.id) return false;
+      setChatSending(true);
+      setChatError(null);
+      try {
+        const res = await fetch(`/api/v1/meetings/${encodeURIComponent(room.id)}/messages`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "X-Tower-Guest-Token": activeGuestToken,
+          },
+          body: JSON.stringify({ body }),
+        });
+        if (res.status === 409) {
+          clearGuestSessionCredentials(room.id);
+          setErrorMessage("This meeting has ended.");
+          dispatchMeeting("ROOM_ENDED");
+          return false;
+        }
+        const data = (await res.json().catch(() => null)) as {
+          channel?: MeetingChatChannelSummary | null;
+          message?: ChatMessageView;
+          error?: string;
+        } | null;
+        if (!res.ok) {
+          setChatError(data?.error ?? "Unable to send message.");
+          return false;
+        }
+        if (data?.channel) {
+          setChatChannel(data.channel);
+        }
+        const sent = data?.message;
+        if (sent) {
+          seenChatMessageIdsRef.current.add(sent.id);
+          setChatMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
+        }
+        return true;
+      } catch {
+        setChatError("Unable to send message.");
+        return false;
+      } finally {
+        setChatSending(false);
+      }
+    },
+    [guestToken, room.id, clearGuestSessionCredentials, dispatchMeeting],
+  );
+
+  useEffect(() => {
+    if (meetingState !== "admitted_preview") {
+      setInCallDevicesOpen(false);
+      setInCallChatOpen(false);
+      setChatMessages([]);
+      setChatChannel(null);
+      setChatError(null);
+      setChatUnreadCount(0);
+      seenChatMessageIdsRef.current.clear();
+      return;
+    }
+    void fetchGuestChatMessages(false);
+    if (typeof window === "undefined") return;
+    const intervalId = window.setInterval(() => {
+      void fetchGuestChatMessages(true);
+    }, 3_500);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [meetingState, fetchGuestChatMessages]);
+
+  useEffect(() => {
+    if (!rtkConnected) return;
+    if (rtk.devices.cameras.length > 0) {
+      setVideoInputs(rtk.devices.cameras);
+    }
+    if (rtk.devices.microphones.length > 0) {
+      setAudioInputs(rtk.devices.microphones);
+    }
+    if (rtk.devices.speakers.length > 0) {
+      setAudioOutputs(rtk.devices.speakers);
+    }
+    if (rtk.devices.selectedCameraId) {
+      setSelectedCam(rtk.devices.selectedCameraId);
+    }
+    if (rtk.devices.selectedMicrophoneId) {
+      setSelectedMic(rtk.devices.selectedMicrophoneId);
+    }
+    if (rtk.devices.selectedSpeakerId) {
+      setSelectedSpeaker(rtk.devices.selectedSpeakerId);
+    }
+  }, [rtkConnected, rtk.devices]);
+
+  const effectiveVideoInputs =
+    rtkConnected && rtk.devices.cameras.length > 0 ? rtk.devices.cameras : videoInputs;
+  const effectiveAudioInputs =
+    rtkConnected && rtk.devices.microphones.length > 0 ? rtk.devices.microphones : audioInputs;
+  const effectiveAudioOutputs =
+    rtkConnected && rtk.devices.speakers.length > 0 ? rtk.devices.speakers : audioOutputs;
+  const effectiveSelectedCam =
+    rtkConnected && rtk.devices.selectedCameraId ? rtk.devices.selectedCameraId : selectedCam;
+  const effectiveSelectedMic =
+    rtkConnected && rtk.devices.selectedMicrophoneId
+      ? rtk.devices.selectedMicrophoneId
+      : selectedMic;
+  const effectiveSelectedSpeaker =
+    rtkConnected && rtk.devices.selectedSpeakerId ? rtk.devices.selectedSpeakerId : selectedSpeaker;
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
@@ -279,6 +468,7 @@ export function GuestMeetingView({
       try {
         const res = await fetch(`/api/v1/meetings/${encodeURIComponent(meetingId)}/public`, {
           headers: { Accept: "application/json" },
+          cache: "no-store",
         });
         if (cancelled) return;
 
@@ -360,6 +550,7 @@ export function GuestMeetingView({
       try {
         const res = await fetch(`/api/v1/meetings/${encodeURIComponent(meetingId)}/public`, {
           headers: { Accept: "application/json" },
+          cache: "no-store",
           signal: controller.signal,
         });
         if (cancelled) return;
@@ -407,58 +598,73 @@ export function GuestMeetingView({
     };
   }, [initialRoom, meetingId, meetingState, dispatchMeeting, clearGuestSessionCredentials]);
 
-  useEffect(() => {
+  const refreshGuestDevices = useCallback(async (preferredStream?: MediaStream | null) => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
       return;
     }
-    let cancelled = false;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices
+        .filter((d) => d.kind === "audioinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-mic-${idx}`,
+          label: d.label || `Microphone ${idx + 1}`,
+        }));
+      const cams = devices
+        .filter((d) => d.kind === "videoinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-cam-${idx}`,
+          label: d.label || `Camera ${idx + 1}`,
+        }));
+      const speakers = devices
+        .filter((d) => d.kind === "audiooutput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `placeholder-speaker-${idx}`,
+          label: d.label || `Speaker ${idx + 1}`,
+        }));
 
-    async function discoverDevices() {
-      try {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        if (cancelled) return;
+      const streamCamId = preferredStream?.getVideoTracks()[0]?.getSettings?.()?.deviceId ?? null;
+      const streamMicId = preferredStream?.getAudioTracks()[0]?.getSettings?.()?.deviceId ?? null;
 
-        const mics = devices
-          .filter((d) => d.kind === "audioinput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `mic-${idx}`,
-            label: d.label || `Microphone ${idx + 1}`,
-          }));
-        const cams = devices
-          .filter((d) => d.kind === "videoinput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `cam-${idx}`,
-            label: d.label || `Camera ${idx + 1}`,
-          }));
-        const speakers = devices
-          .filter((d) => d.kind === "audiooutput")
-          .map((d, idx) => ({
-            deviceId: d.deviceId || `speaker-${idx}`,
-            label: d.label || `Speaker ${idx + 1}`,
-          }));
-
-        if (mics.length > 0) {
-          setAudioInputs(mics);
-          setSelectedMic(mics[0]?.deviceId ?? "default-mic");
-        }
-        if (cams.length > 0) {
-          setVideoInputs(cams);
-          setSelectedCam(cams[0]?.deviceId ?? "default-cam");
-        }
-        if (speakers.length > 0) {
-          setAudioOutputs(speakers);
-          setSelectedSpeaker(speakers[0]?.deviceId ?? "default-speaker");
-        }
-      } catch {
-        // Retain safe default device labels when browser restricts enumeration.
+      if (mics.length > 0) {
+        setAudioInputs(mics);
+        setSelectedMic((prev) => {
+          if (mics.some((m) => m.deviceId === prev)) return prev;
+          if (streamMicId && mics.some((m) => m.deviceId === streamMicId)) return streamMicId;
+          return mics[0]?.deviceId ?? "default-mic";
+        });
       }
+      if (cams.length > 0) {
+        setVideoInputs(cams);
+        setSelectedCam((prev) => {
+          if (cams.some((c) => c.deviceId === prev)) return prev;
+          if (streamCamId && cams.some((c) => c.deviceId === streamCamId)) return streamCamId;
+          return cams[0]?.deviceId ?? "default-cam";
+        });
+      }
+      if (speakers.length > 0) {
+        setAudioOutputs(speakers);
+        setSelectedSpeaker((prev) => {
+          if (speakers.some((s) => s.deviceId === prev)) return prev;
+          return speakers[0]?.deviceId ?? "default-speaker";
+        });
+      }
+    } catch {
+      // Retain safe default device labels when browser restricts enumeration.
     }
-
-    void discoverDevices();
-    return () => {
-      cancelled = true;
-    };
   }, []);
+
+  useEffect(() => {
+    void refreshGuestDevices();
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      void refreshGuestDevices();
+    };
+    navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    };
+  }, [refreshGuestDevices]);
 
   // Clean up preview screen share when leaving admitted state, switching to RealtimeKit, or unmounting
   useEffect(() => {
@@ -518,10 +724,11 @@ export function GuestMeetingView({
 
     async function startLocalCameraPreview() {
       try {
-        const videoConstraint: MediaTrackConstraints | boolean =
-          selectedCam && selectedCam !== "default-cam"
-            ? { deviceId: { ideal: selectedCam } }
-            : true;
+        const videoConstraint: MediaTrackConstraints | boolean = isConcreteMediaDeviceId(
+          selectedCam,
+        )
+          ? { deviceId: { ideal: selectedCam } }
+          : true;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: videoConstraint,
           audio: false,
@@ -541,6 +748,7 @@ export function GuestMeetingView({
           });
         }
         setLocalCameraActive(true);
+        void refreshGuestDevices(stream);
       } catch {
         if (!cancelled) {
           setLocalCameraActive(false);
@@ -562,7 +770,7 @@ export function GuestMeetingView({
         localVideoRef.current.srcObject = null;
       }
     };
-  }, [meetingState, rtkManagingMedia, camMuted, selectedCam]);
+  }, [meetingState, rtkManagingMedia, camMuted, selectedCam, refreshGuestDevices]);
 
   function toggleTheme() {
     const next = !dark;
@@ -1528,6 +1736,7 @@ export function GuestMeetingView({
                   {!spotlightScreenShare.isSelf && spotlightScreenShare.audioTrack ? (
                     <TrackAudio
                       track={spotlightScreenShare.audioTrack}
+                      sinkId={effectiveSelectedSpeaker}
                       unlockNonce={rtk.audioUnlockNonce}
                       onAutoplayBlocked={rtk.reportAutoplayBlocked}
                     />
@@ -1617,6 +1826,7 @@ export function GuestMeetingView({
                       {participant.audioTrack ? (
                         <TrackAudio
                           track={participant.audioTrack}
+                          sinkId={effectiveSelectedSpeaker}
                           unlockNonce={rtk.audioUnlockNonce}
                           onAutoplayBlocked={rtk.reportAutoplayBlocked}
                         />
@@ -1737,11 +1947,129 @@ export function GuestMeetingView({
                 <MonitorUp className="size-4" aria-hidden="true" />
                 <span>{effectiveSharing ? "Stop Share" : "Share Screen"}</span>
               </Button>
+              <Button
+                variant={inCallChatOpen ? "secondary" : "outline"}
+                size="touch"
+                aria-expanded={inCallChatOpen}
+                aria-controls="guest-call-meeting-chat"
+                onClick={() => {
+                  const nextOpen = !inCallChatOpen;
+                  setInCallChatOpen(nextOpen);
+                  if (nextOpen) {
+                    setChatUnreadCount(0);
+                    void fetchGuestChatMessages(false);
+                  }
+                }}
+              >
+                <MessageSquare className="size-4" aria-hidden="true" />
+                <span>Chat</span>
+                {chatUnreadCount > 0 && !inCallChatOpen ? (
+                  <Badge tone="primary">{chatUnreadCount}</Badge>
+                ) : null}
+              </Button>
+              <Button
+                variant={inCallDevicesOpen ? "secondary" : "outline"}
+                size="touch"
+                aria-expanded={inCallDevicesOpen}
+                aria-controls="guest-call-device-settings"
+                onClick={() => {
+                  const nextOpen = !inCallDevicesOpen;
+                  setInCallDevicesOpen(nextOpen);
+                  if (nextOpen) {
+                    if (rtkConnected) {
+                      void rtk.refreshDevices();
+                    } else {
+                      void refreshGuestDevices();
+                    }
+                  }
+                }}
+              >
+                <SlidersHorizontal className="size-4" aria-hidden="true" />
+                <span>Devices</span>
+              </Button>
               <Button variant="destructive" size="touch" onClick={() => void handleLeaveRoom()}>
                 <PhoneOff className="size-4" aria-hidden="true" />
                 <span>Leave Room</span>
               </Button>
             </div>
+            {inCallDevicesOpen ? (
+              <div
+                id="guest-call-device-settings"
+                className="grid grid-cols-1 gap-3 border-t border-border bg-muted/30 px-4 py-3 sm:grid-cols-3 sm:px-5"
+              >
+                <Select
+                  label="Camera"
+                  value={effectiveSelectedCam}
+                  disabled={rtk.switchingDevice === "camera"}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedCam(nextId);
+                    if (rtkConnected) {
+                      void rtk.setCameraDevice(nextId);
+                    }
+                  }}
+                >
+                  {effectiveVideoInputs.map((device) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label}
+                    </option>
+                  ))}
+                </Select>
+
+                <Select
+                  label="Microphone"
+                  value={effectiveSelectedMic}
+                  disabled={rtk.switchingDevice === "microphone"}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedMic(nextId);
+                    if (rtkConnected) {
+                      void rtk.setMicrophoneDevice(nextId);
+                    }
+                  }}
+                >
+                  {effectiveAudioInputs.map((device) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label}
+                    </option>
+                  ))}
+                </Select>
+
+                <Select
+                  label="Speaker output"
+                  value={effectiveSelectedSpeaker}
+                  disabled={rtk.switchingDevice === "speaker"}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedSpeaker(nextId);
+                    if (rtkConnected) {
+                      void rtk.setSpeakerDevice(nextId);
+                    }
+                  }}
+                >
+                  {effectiveAudioOutputs.map((device) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ) : null}
+            {inCallChatOpen ? (
+              <MeetingChatPanel
+                id="guest-call-meeting-chat"
+                messages={chatMessages}
+                channel={chatChannel}
+                loading={chatLoading}
+                error={chatError}
+                sending={chatSending}
+                currentAuthorId={selfParticipantId ? `guest:${selfParticipantId}` : null}
+                isGuest
+                onSendMessage={handleSendGuestChatMessage}
+                onRefresh={() => void fetchGuestChatMessages(false)}
+                onClose={() => setInCallChatOpen(false)}
+              />
+            ) : null}
           </Card>
         ) : null}
 

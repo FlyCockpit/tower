@@ -2763,6 +2763,7 @@ export function ChatView({
                               @{msg.authorHandle}
                             </span>
                             {msg.authorType === "agent" && <Badge tone="primary">Agent</Badge>}
+                            {msg.authorType === "guest" && <Badge tone="warning">Guest</Badge>}
                             {isPinned && (
                               <Badge tone="info">
                                 <Pin className="size-3" aria-hidden="true" />
@@ -3285,6 +3286,12 @@ export function ChatView({
                                   <span className="text-xs font-semibold text-foreground">
                                     {reply.authorName}
                                   </span>
+                                  {reply.authorType === "agent" && (
+                                    <Badge tone="primary">Agent</Badge>
+                                  )}
+                                  {reply.authorType === "guest" && (
+                                    <Badge tone="warning">Guest</Badge>
+                                  )}
                                   <span className="text-[11px] tabular-nums text-muted-foreground">
                                     {new Date(reply.createdAt).toLocaleTimeString([], {
                                       hour: "numeric",
