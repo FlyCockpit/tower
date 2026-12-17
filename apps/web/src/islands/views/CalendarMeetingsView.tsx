@@ -3750,17 +3750,13 @@ export function CalendarMeetingsView({
       <SectionHeader
         className="shrink-0 flex-col md:flex-row md:items-center"
         icon={
-          mode === "meetings" ? (
-            <img
-              src="/logos/webcam.webp"
-              alt=""
-              width={44}
-              height={44}
-              className="size-11 shrink-0 object-contain"
-            />
-          ) : (
-            <Calendar className="size-5" />
-          )
+          <img
+            src={mode === "meetings" ? "/logos/webcam.webp" : "/logos/calendar.webp"}
+            alt=""
+            width={44}
+            height={44}
+            className="size-11 shrink-0 object-contain"
+          />
         }
         title={mode === "calendar" ? "Calendar & Scheduling" : "Video Meetings"}
         description={
