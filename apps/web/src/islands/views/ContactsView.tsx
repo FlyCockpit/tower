@@ -1048,7 +1048,15 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
   return (
     <div className="min-w-0 space-y-5">
       <SectionHeader
-        icon={<BookUser className="size-5" />}
+        icon={
+          <img
+            src="/logos/contacts.webp"
+            alt=""
+            width={44}
+            height={44}
+            className="size-11 shrink-0 object-contain"
+          />
+        }
         title="Contacts & Address Books"
         description="Manage synced CardDAV address books, personal contacts and blocked senders, and your workspace directory."
         actions={

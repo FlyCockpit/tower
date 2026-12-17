@@ -668,7 +668,15 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
   return (
     <div className="min-w-0 space-y-5 pb-4">
       <SectionHeader
-        icon={<Bot className="size-5" />}
+        icon={
+          <img
+            src="/logos/agents.webp"
+            alt=""
+            width={44}
+            height={44}
+            className="size-11 shrink-0 object-contain"
+          />
+        }
         title="Agent Identities"
         description="Create AI teammates with scoped tokens, reply limits, and human approval rules."
         actions={
