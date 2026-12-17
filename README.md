@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://shieldcn.dev/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.13.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.13.1+"></a>
+  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.15.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.15.1+"></a>
   <a href="https://workers.cloudflare.com"><img src="https://shieldcn.dev/badge/Cloudflare-Workers-F38020.svg?logo=cloudflare" alt="Cloudflare Workers"></a>
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
@@ -93,7 +93,7 @@ Open `https://<your-domain>/login`, select **Operator Bootstrap**, and create yo
 
 #### Automated CLI bootstrap (`pnpm setup:client`)
 
-Prefer to automate repo creation, key generation, and GitHub Environment configuration in one command? Prerequisites: Node.js `26.13.1+`, `pnpm@12.16.1`, GitHub CLI (`gh`), and a Cloudflare account.
+Prefer to automate repo creation, key generation, and GitHub Environment configuration in one command? Prerequisites: Node.js `26.15.1+`, `pnpm@12.16.1`, GitHub CLI (`gh`), and a Cloudflare account.
 
 ```sh
 git clone https://github.com/FlyCockpit/tower.git
