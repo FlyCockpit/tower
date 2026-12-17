@@ -88,6 +88,16 @@ describe("@tower/ui FlyCockpit accessible primitives", () => {
     );
     expect(emptyHtml).toContain("No keys yet");
 
+    const illustratedEmptyHtml = renderToStaticMarkup(
+      <EmptyState
+        illustration="/logos/agents.webp"
+        icon={<span>fallback</span>}
+        title="No agents yet"
+      />,
+    );
+    expect(illustratedEmptyHtml).toContain('src="/logos/agents.webp"');
+    expect(illustratedEmptyHtml).not.toContain("fallback");
+
     const headerHtml = renderToStaticMarkup(
       <SectionHeader
         title="Security"

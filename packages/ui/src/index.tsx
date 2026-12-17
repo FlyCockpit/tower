@@ -311,13 +311,22 @@ export function TabButton({ active, className, type = "button", ...props }: TabB
 
 export interface EmptyStateProps {
   icon?: ReactNode;
+  /** Image URL of a full-colour illustration, shown instead of `icon` without the tinted box. */
+  illustration?: string;
   title: string;
   description?: string;
   action?: ReactNode;
   className?: string;
 }
 
-export function EmptyState({ icon, title, description, action, className }: EmptyStateProps) {
+export function EmptyState({
+  icon,
+  illustration,
+  title,
+  description,
+  action,
+  className,
+}: EmptyStateProps) {
   return (
     <div
       className={cn(
@@ -325,7 +334,15 @@ export function EmptyState({ icon, title, description, action, className }: Empt
         className,
       )}
     >
-      {icon ? (
+      {illustration ? (
+        <img
+          src={illustration}
+          alt=""
+          width={56}
+          height={56}
+          className="mb-3 size-14 object-contain opacity-90"
+        />
+      ) : icon ? (
         <div className="mb-3 flex size-11 items-center justify-center rounded-xl bg-accent text-primary ring-1 ring-primary/20">
           {icon}
         </div>

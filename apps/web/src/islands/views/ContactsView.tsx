@@ -1172,7 +1172,7 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
               </div>
             ) : books.length === 0 ? (
               <EmptyState
-                icon={<BookUser className="size-5" />}
+                illustration="/logos/contacts.webp"
                 title="No address books"
                 description="Create an address book to organize contacts and sync with Apple Contacts, Thunderbird, or DAVx5."
                 action={
@@ -1286,7 +1286,7 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
               </div>
             ) : !selectedBook ? (
               <EmptyState
-                icon={<BookUser className="size-5" />}
+                illustration="/logos/contacts.webp"
                 title="Select an address book"
                 description="Choose an address book on the left or create a new one to view and manage contacts."
               />
@@ -1468,6 +1468,7 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
                 ) : cards.length === 0 ? (
                   <EmptyState
                     icon={<UserPlus className="size-5" />}
+                    illustration={cardQuery.trim() ? undefined : "/logos/contacts.webp"}
                     title={cardQuery.trim() ? "No matching contact cards" : "Address book is empty"}
                     description={
                       cardQuery.trim()
@@ -1772,6 +1773,11 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
           ) : filteredPersonalContacts.length === 0 ? (
             <EmptyState
               icon={<Users className="size-5" />}
+              illustration={
+                personalQuery.trim() || (personalFilter !== "all" && personalContacts.length > 0)
+                  ? undefined
+                  : "/logos/contacts.webp"
+              }
               title={
                 personalQuery.trim()
                   ? "No matching personal contacts"
@@ -2016,6 +2022,7 @@ export function ContactsView({ mailboxes: _mailboxes = [], onComposeTo }: Contac
           ) : directoryUsers.length === 0 ? (
             <EmptyState
               icon={<Building2 className="size-5" />}
+              illustration={directoryQuery.trim() ? undefined : "/logos/contacts.webp"}
               title={
                 directoryQuery.trim()
                   ? "No matching directory members"

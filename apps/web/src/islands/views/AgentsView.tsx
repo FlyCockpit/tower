@@ -742,7 +742,7 @@ export function AgentsView({ agents, onTogglePause, onCreateAgent, onNotify }: A
 
       {mergedAgents.length === 0 ? (
         <EmptyState
-          icon={<Bot className="size-5" />}
+          illustration="/logos/agents.webp"
           title="No agent identities yet"
           description="Create an agent identity to connect Claude Desktop, Cursor, Codex, or custom runners with scoped permissions."
           action={
