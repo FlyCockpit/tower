@@ -213,7 +213,7 @@ export function PrincipalAutocomplete({
           id={listboxId}
           role="listbox"
           aria-label={label ?? ariaLabel ?? "Matching principals"}
-          className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-y-auto overscroll-contain rounded-xl border border-border bg-card p-1 shadow-lg"
+          className="absolute right-0 left-0 z-30 mt-1 max-h-60 overflow-y-auto rounded-xl border border-border bg-card p-1 shadow-lg"
         >
           {loading && options.length === 0 ? (
             <p className="px-3 py-2.5 text-xs text-muted-foreground">Loading options…</p>

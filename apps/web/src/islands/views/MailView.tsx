@@ -54,6 +54,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildWorkspacePath, isModifiedLinkClick } from "../../lib/workspace-routes.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
+import { planVerticalScrollChain, type ScrollMetrics } from "../lib/scroll-chain.ts";
 
 export interface ComposePrefill {
   to?: string;
@@ -735,6 +736,10 @@ function estimateIframeHeight(html: string): number {
   return Math.min(480, Math.max(120, approxLines * 18));
 }
 
+function toScrollMetrics(el: HTMLElement): ScrollMetrics {
+  return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+}
+
 function SandboxedEmailFrame({
   title,
   srcDoc,
@@ -792,28 +797,36 @@ function SandboxedEmailFrame({
         const onImgLoad = () => syncHeight();
         const onWheel = (event: WheelEvent) => {
           // Keep pinch-to-zoom and horizontal table scrolling native
-          if (event.ctrlKey) return;
+          if (event.ctrlKey || event.metaKey) return;
           if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
           // If content exceeds the 12,000px safety cap, let the iframe scroll itself
           if (doc.documentElement.scrollHeight - iframe.clientHeight > 12) return;
 
-          const preferred = iframe.closest<HTMLElement>('[data-mail-reader-scroll=""]');
+          // Inner reader box first, then the page shell, so wheel deltas chain at the boundary
+          // instead of trapping the gesture inside the message pane.
+          const readerScroller = iframe.closest<HTMLElement>("[data-mail-reader-scroll]");
           const mainScroller = document.getElementById("main-content");
-          const scroller =
-            preferred && preferred.scrollHeight > preferred.clientHeight + 2
-              ? preferred
-              : mainScroller && mainScroller.scrollHeight > mainScroller.clientHeight + 2
-                ? mainScroller
-                : (preferred ?? mainScroller);
-          if (!scroller) return;
+          const chain = [readerScroller, mainScroller].filter(
+            (el): el is HTMLElement => el instanceof HTMLElement,
+          );
+          if (chain.length === 0) return;
 
           let deltaY = event.deltaY;
           if (event.deltaMode === 1) deltaY *= 16;
-          else if (event.deltaMode === 2) deltaY *= scroller.clientHeight;
+          else if (event.deltaMode === 2) deltaY *= chain[0].clientHeight;
           if (deltaY === 0) return;
 
+          const plan = planVerticalScrollChain(chain.map(toScrollMetrics), deltaY);
+          // Nothing downstream can move: leave the event alone so the browser chains outward.
+          if (!plan.consumed) return;
+
           event.preventDefault();
-          scroller.scrollBy({ top: deltaY, behavior: "instant" as ScrollBehavior });
+          for (const step of plan.steps) {
+            chain[step.index]?.scrollBy({
+              top: step.delta,
+              behavior: "instant" as ScrollBehavior,
+            });
+          }
         };
 
         doc.addEventListener("toggle", onToggle, true);

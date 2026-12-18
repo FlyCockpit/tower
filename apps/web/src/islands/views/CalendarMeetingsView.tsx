@@ -5150,7 +5150,7 @@ export function CalendarMeetingsView({
           {/* WEEK VIEW */}
           {calendarView === "week" && (
             <Card className="flex h-[70svh] max-h-[760px] min-h-[460px] flex-col overflow-hidden p-0 lg:h-auto lg:max-h-none lg:min-h-0 lg:flex-1">
-              <div ref={weekScrollRef} className="relative flex-1 overflow-auto overscroll-contain">
+              <div ref={weekScrollRef} className="relative flex-1 overflow-auto">
                 <div className="min-w-[680px]">
                   {/* Sticky Header: Day Headers + Optional All-Day Strip */}
                   <div className="sticky top-0 z-20 border-b border-border bg-card">
