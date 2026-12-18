@@ -3,7 +3,7 @@
 # Clean-room MIT/Apache-2.0 crates only (tokio + rustls + reqwest)
 # =============================================================================
 
-FROM rust:1.85-alpine AS builder
+FROM rust:1.99-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -13,7 +13,7 @@ COPY src ./src
 
 RUN cargo build --release --locked 2>/dev/null || cargo build --release
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S tower \
