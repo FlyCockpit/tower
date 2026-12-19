@@ -340,8 +340,7 @@ export interface MeetingTokenFetchGuard {
 }
 
 export type GuardedMeetingTokenOutcome =
-  | { status: "applied"; tokenState: MeetingTokenState }
-  | { status: "stale" };
+  { status: "applied"; tokenState: MeetingTokenState } | { status: "stale" };
 
 /**
  * Runs a `/api/v1/meetings/:id/token` fetch behind a monotonic stale guard

@@ -171,8 +171,7 @@ export interface VerifyOidcJwtExpectations {
 }
 
 export type VerifyOidcJwtResult =
-  | { valid: true; header: JwtHeader; payload: OidcJwtClaims }
-  | { valid: false; error: string };
+  { valid: true; header: JwtHeader; payload: OidcJwtClaims } | { valid: false; error: string };
 
 export async function verifyOidcJwt(
   token: string,

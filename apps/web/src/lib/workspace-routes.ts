@@ -1,13 +1,5 @@
 export type WorkspaceSectionId =
-  | "mail"
-  | "chat"
-  | "contacts"
-  | "agents"
-  | "calendar"
-  | "meetings"
-  | "apps"
-  | "settings"
-  | "admin";
+  "mail" | "chat" | "contacts" | "agents" | "calendar" | "meetings" | "apps" | "settings" | "admin";
 
 export type SettingsTabId = "security" | "connections" | "mail" | "links";
 export type AdminTabId = "overview" | "users" | "mailboxes" | "domains" | "security" | "compliance";
