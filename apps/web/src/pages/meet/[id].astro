@@ -1,4 +1,23 @@
 ---
+// Canonical meeting room page. `/meet/<id>` is THE URL for a Tower video
+// meeting: copied guest links, RSVP emails and calendar invites all emit it,
+// and the workspace shell mirrors it with `history.pushState` while a call is
+// live (see `TowerWorkspace.tsx`), so the same route serves both callers.
+//
+// `/meeting/<id>` is a 302 alias in `pages/meeting/[id].astro` (an Astro
+// `redirects` entry drops the query string, which meeting links carry). Both
+// routes stay outside `isWorkspacePath()`, so the workspace 404 gate needs no
+// change.
+//
+// ONE page, two viewers: `GuestMeetingView` probes `GET /api/v1/auth/me` with
+// `credentials: "same-origin"`. A 200 renders the signed-in room (the server
+// still owns lock / passcode / waiting-room policy via
+// `/api/v1/meetings/:id/token`); anything else keeps the guest greenroom ->
+// waiting room -> Admit flow. Both end up in the same shared theater room.
+//
+// `<main id="main-content">` stays the page's only scroller so the pre-join
+// cards can scroll on short viewports; the theater renders its own
+// `fixed inset-0` full-viewport overlay once a call is live, covering it.
 import GuestMeetingView from "../../islands/views/GuestMeetingView.tsx";
 import Layout from "../../layouts/Layout.astro";
 

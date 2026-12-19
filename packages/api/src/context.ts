@@ -2067,6 +2067,7 @@ export function mapMeetingToView(mtg: MeetingRoomWithParticipants): MeetingRoomV
     waitingRoomEnabled: mtg.waitingRoomEnabled,
     allowGuests: mtg.allowGuests,
     recordingEnabled: mtg.recordingEnabled,
+    transcriptionEnabled: Boolean(mtg.transcriptionEnabled),
     locked: mtg.locked,
     hasPasscode: Boolean(mtgExt.passcodeHash || mtgExt.hasPasscode),
     joinUrl: `/#meetings/${mtg.id}`,

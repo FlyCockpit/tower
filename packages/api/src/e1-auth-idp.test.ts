@@ -1410,6 +1410,9 @@ describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Harden
       waitingRoomEnabled: true,
       allowGuests: false,
       recordingEnabled: false,
+      // Carried onto MeetingRoomView so a joiner can seed the "AI transcription
+      // is active" consent notice straight from the room row.
+      transcriptionEnabled: true,
       locked: true,
       passcodeHash: "abc123",
       createdAt: "2026-12-01T10:00:00.000Z",
@@ -1418,6 +1421,7 @@ describe("Lane E1: Auth, RBAC, Step-Up, IdP, Upstream SSO, SCIM & Context Harden
     } as Parameters<typeof mapMeetingToView>[0]);
     expect(mappedMeeting.locked).toBe(true);
     expect(mappedMeeting.hasPasscode).toBe(true);
+    expect(mappedMeeting.transcriptionEnabled).toBe(true);
   });
 
   it("Pass 7 G1: enforces SCIM super_admin/mail_admin ceiling at API and repository layers", async () => {
