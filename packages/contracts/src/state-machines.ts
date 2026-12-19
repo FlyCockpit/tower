@@ -295,11 +295,7 @@ export const MEETING_ROOM_MACHINE: StateMachineDef<MeetingRoomState, MeetingRoom
 
 export type ParticipantAdmissionState = "waiting" | "admitted" | "denied" | "left";
 export type ParticipantAdmissionEvent =
-  | "JOIN_DIRECT"
-  | "JOIN_LOBBY"
-  | "HOST_ADMIT"
-  | "HOST_DENY"
-  | "LEAVE";
+  "JOIN_DIRECT" | "JOIN_LOBBY" | "HOST_ADMIT" | "HOST_DENY" | "LEAVE";
 
 export const PARTICIPANT_ADMISSION_MACHINE: StateMachineDef<
   ParticipantAdmissionState,
@@ -429,23 +425,10 @@ export const AUTH_CEREMONY_MACHINE: StateMachineDef<AuthCeremonyState, AuthCerem
 // ============================================================================
 
 export type RealtimeSocketState =
-  | "idle"
-  | "probing"
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "auth_expired"
-  | "offline";
+  "idle" | "probing" | "connecting" | "connected" | "reconnecting" | "auth_expired" | "offline";
 
 export type RealtimeSocketEvent =
-  | "PROBE"
-  | "CONNECT"
-  | "OPENED"
-  | "DISCONNECTED"
-  | "RETRY"
-  | "AUTH_EXPIRED"
-  | "GIVE_UP"
-  | "RESET";
+  "PROBE" | "CONNECT" | "OPENED" | "DISCONNECTED" | "RETRY" | "AUTH_EXPIRED" | "GIVE_UP" | "RESET";
 
 export const REALTIME_SOCKET_MACHINE: StateMachineDef<RealtimeSocketState, RealtimeSocketEvent> = {
   name: "REALTIME_SOCKET_MACHINE",
