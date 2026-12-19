@@ -24,6 +24,8 @@ function makeActions(): MeetingRoomSessionActions {
     toggleLock: async () => {},
     endMeetingForAll: async () => {},
     leave: async () => {},
+    setAudioEnabled: async () => {},
+    setVideoEnabled: async () => {},
     loadChat: async () => {},
     sendChatMessage: async () => true,
     setChatViewOpen: () => {},
@@ -133,6 +135,9 @@ function makeSession(overrides: Partial<MeetingRoomSession> = {}): MeetingRoomSe
     connectionState: "connected",
     self: makeRtk().self,
     remoteParticipants: [],
+    pendingMedia: { mic: null, cam: null },
+    micMuted: false,
+    camMuted: false,
     actions: makeActions(),
     ...overrides,
   };
@@ -267,6 +272,33 @@ describe("MeetingRoomTheaterSession (signed-in host)", () => {
     );
     expect(html).toContain('data-connection-state="connecting"');
   });
+
+  it("preserves persistent pre-connect mute/camera intent when remounted after docking", () => {
+    const connectingRtk = makeRtk({
+      connectionState: "connecting",
+      self: {
+        ...makeRtk().self,
+        audioEnabled: true,
+        videoEnabled: true,
+      },
+    });
+    const html = renderToStaticMarkup(
+      <MeetingRoomTheaterSession
+        session={makeSession({
+          rtk: connectingRtk,
+          connectionState: "connecting",
+          self: connectingRtk.self,
+          pendingMedia: { mic: false, cam: false },
+          micMuted: true,
+          camMuted: true,
+        })}
+        roomId="room-1"
+        roomTitle="Weekly Sync"
+      />,
+    );
+    expect(html).toContain("Unmute");
+    expect(html).toContain("Start camera");
+  });
 });
 
 describe("MeetingRoomTheaterSession mute/camera intent while connecting", () => {
@@ -275,37 +307,15 @@ describe("MeetingRoomTheaterSession mute/camera intent while connecting", () => 
     "utf8",
   );
 
-  it("records a toggle made before the SDK connected instead of dropping it", () => {
-    // Before the SDK connected `setAudioEnabled` returned early, so a Mute click
-    // only moved the local label and the server snapshot undid it at connect.
-    expect(source).toContain("recordPendingMediaIntent");
-    expect(source).toContain("setPendingMedia");
-    expect(source).toContain("resolvePendingMediaReplay");
+  it("delegates toggles to the persistent session instead of storing theater-local pendingMedia", () => {
+    // Docking unmounts MeetingRoomTheaterSession, so pending media intent must
+    // live in useMeetingRoomSession rather than theater-local state.
+    expect(source).not.toContain("setPendingMedia");
+    expect(source).toContain("void actions.setAudioEnabled(nextEnabled)");
+    expect(source).toContain("void actions.setVideoEnabled(nextEnabled)");
+    expect(source).toContain("pendingDesiredEnabled: session.pendingMedia.mic");
+    expect(source).toContain("pendingDesiredEnabled: session.pendingMedia.cam");
     expect(source).toContain("resolveDisplayedMuted");
-  });
-
-  it("replays the stored intent onto the SDK once it connects, then clears it", () => {
-    expect(source).toContain("if (replay.applyMic !== null)");
-    expect(source).toContain("void setAudioEnabled(replay.applyMic)");
-    expect(source).toContain("void setVideoEnabled(replay.applyCam)");
-    // The intent is only dropped once the SDK reports the user's choice, so the
-    // dock label never flips back mid-round-trip.
-    expect(source).toContain("settlePendingMediaIntent(prev, {");
-    expect(source).toContain("micSettled: replay.micSettled");
-    expect(source).toContain("camSettled: replay.camSettled");
-  });
-
-  it("replays on the connected transition, not only on the next click", () => {
-    // The effect's dependency list must include the connection state, otherwise
-    // the stored intent is never applied when the SDK finishes connecting.
-    const effectStart = source.indexOf("const replay = resolvePendingMediaReplay(");
-    expect(effectStart).toBeGreaterThan(-1);
-    const depsStart = source.indexOf("}, [", effectStart);
-    const depsEnd = source.indexOf("]);", depsStart);
-    expect(depsStart).toBeGreaterThan(-1);
-    const deps = source.slice(depsStart, depsEnd);
-    expect(deps).toContain("rtkConnected");
-    expect(deps).toContain("pendingMedia");
   });
 });
 

@@ -102,6 +102,20 @@ describe("GuestMeetingView (signed-in viewer at /meet/<id>)", () => {
     // The signed-in room only opens once `/token` says this viewer is admitted.
     expect(html).not.toContain("data-theater-room");
   });
+  it("renders the ended card and no theater for a signed-in viewer when the room has ended", () => {
+    const html = renderToStaticMarkup(
+      <GuestMeetingView
+        meetingId="room-1"
+        initialRoom={{ ...room, status: "ended" }}
+        initialViewerKind="signed-in"
+      />,
+    );
+
+    expect(html).toContain('data-viewer-kind="signed-in"');
+    expect(html).toContain('data-meeting-state="ended"');
+    expect(html).toContain("This meeting has ended");
+    expect(html).not.toContain("data-theater-room");
+  });
 });
 
 function hostActions(): MeetingRoomSessionActions {
@@ -117,6 +131,8 @@ function hostActions(): MeetingRoomSessionActions {
     toggleLock: async () => {},
     endMeetingForAll: async () => {},
     leave: async () => {},
+    setAudioEnabled: async () => {},
+    setVideoEnabled: async () => {},
     loadChat: async () => {},
     sendChatMessage: async () => true,
     setChatViewOpen: () => {},
@@ -214,6 +230,9 @@ function sessionForRole(role: "host" | "cohost" | "participant" | "guest"): Meet
     connectionState: "connected",
     self: rtk.self,
     remoteParticipants: [],
+    pendingMedia: { mic: null, cam: null },
+    micMuted: false,
+    camMuted: false,
     actions: hostActions(),
   };
 }
@@ -322,15 +341,39 @@ describe("GuestMeetingView source invariants", () => {
     expect(lobbyEffect).toContain("setTokenRequestNonce");
   });
 
-  it("only opens the SDK connection once a form of pre-join was accepted", () => {
-    // `connectRealtime` must stay behind the explicit confirmation flag; the
-    // only auto-confirm is the host/cohost instant-join branch.
-    expect(source).toContain("connectRealtime: signedInConfirmed && !signedInLeft");
+  it("only opens the SDK connection once a form of pre-join was accepted and disables it when ended or left", () => {
+    // `enabled` and `connectRealtime` are both gated through
+    // `resolveSignedInSessionControl`, which turns both off when `roomEnded`
+    // or `signedInLeft` is true; the only auto-confirm is host/cohost instant-join.
+    expect(source).toContain("const signedInControl = resolveSignedInSessionControl({");
+    expect(source).toContain("enabled: signedInControl.sessionEnabled,");
+    expect(source).toContain("connectRealtime: signedInControl.connectRealtime,");
+    // Explicit teardown on roomEnded stops any active SDK session and preview share.
+    const endedEffectStart = source.indexOf("if (!roomEnded) return;");
+    expect(endedEffectStart).toBeGreaterThan(-1);
+    const endedEffect = source.slice(endedEffectStart, endedEffectStart + 260);
+    expect(endedEffect).toContain("setSignedInConfirmed(false);");
+    expect(endedEffect).toContain("stopPreviewScreenShareRef.current();");
+    expect(endedEffect).toContain("void signedInLeaveMeetingRef.current();");
+
     const instantJoinBlock = source.slice(
       source.indexOf("const instantJoin ="),
       source.indexOf("const instantJoin =") + 260,
     );
     expect(instantJoinBlock).toContain('role === "host"');
     expect(instantJoinBlock).toContain('role === "cohost"');
+  });
+
+  it("forces fresh server admission when a signed-in participant rejoins after leaving", () => {
+    const preJoinStart = source.indexOf("function handleSignedInPreJoin(");
+    expect(preJoinStart).toBeGreaterThan(-1);
+    const preJoinBody = source.slice(preJoinStart, preJoinStart + 1200);
+    expect(preJoinBody).toContain("const wasLeft = signedInLeft;");
+    expect(preJoinBody).toContain("shouldRemintSignedInToken({");
+    expect(preJoinBody).toContain("wasLeft,");
+    expect(preJoinBody).toContain("if (needsRemint) setTokenRequestNonce((n) => n + 1);");
+    // When `signedInLeft` is true and tokenState was cleared to idle, keep the
+    // pre-join form visible instead of getting stuck on the loading card.
+    expect(source).toContain('!signedInLeft && signedInPhase === "loading"');
   });
 });

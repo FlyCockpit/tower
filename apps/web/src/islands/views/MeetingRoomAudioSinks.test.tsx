@@ -183,6 +183,8 @@ describe("MeetingRoomAudioSinks (docked workspace)", () => {
       toggleLock: async () => {},
       endMeetingForAll: async () => {},
       leave: async () => {},
+      setAudioEnabled: async () => {},
+      setVideoEnabled: async () => {},
       loadChat: async () => {},
       sendChatMessage: async () => true,
       setChatViewOpen: () => {},
@@ -237,6 +239,9 @@ describe("MeetingRoomAudioSinks (docked workspace)", () => {
       connectionState: "connected",
       self: rtk.self,
       remoteParticipants: rtk.remoteParticipants,
+      pendingMedia: { mic: null, cam: null },
+      micMuted: false,
+      camMuted: false,
       actions,
     };
   }

@@ -12,12 +12,15 @@ import {
   NO_PENDING_MEDIA_INTENT,
   recordPendingMediaIntent,
   resolveDisplayedMuted,
+  resolveEffectiveInitialMedia,
   resolveMeetAliasPath,
   resolveMeetingViewerKind,
   resolvePendingMediaReplay,
   resolveSignedInMeetingPhase,
+  resolveSignedInSessionControl,
   roomLeftNotice,
   settlePendingMediaIntent,
+  shouldRemintSignedInToken,
   shouldRenderGuestTheater,
 } from "./meeting-session-state.ts";
 import { isWorkspacePath } from "./workspace-routes.ts";
@@ -628,6 +631,168 @@ describe("resolveDisplayedMuted", () => {
         localMuted: true,
       }),
     ).toBe(true);
+  });
+
+  it("shows a pre-connect pending toggle even before connected (e.g. docked bar or remounted theater)", () => {
+    expect(
+      resolveDisplayedMuted({
+        connected: false,
+        sdkEnabled: false,
+        pendingDesiredEnabled: false,
+        localMuted: false,
+      }),
+    ).toBe(true);
+    expect(
+      resolveDisplayedMuted({
+        connected: false,
+        sdkEnabled: false,
+        pendingDesiredEnabled: true,
+        localMuted: true,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("resolveEffectiveInitialMedia", () => {
+  it("falls back to initial defaults when no pre-connect toggle was made", () => {
+    expect(
+      resolveEffectiveInitialMedia({
+        initialAudio: true,
+        initialVideo: false,
+        pending: NO_PENDING_MEDIA_INTENT,
+      }),
+    ).toEqual({ audio: true, video: false });
+  });
+
+  it("applies pre-connect pending overrides before RTC init/join", () => {
+    const pending = recordPendingMediaIntent(NO_PENDING_MEDIA_INTENT, { mic: false, cam: true });
+    expect(
+      resolveEffectiveInitialMedia({
+        initialAudio: true,
+        initialVideo: false,
+        pending,
+      }),
+    ).toEqual({ audio: false, video: true });
+  });
+});
+
+describe("resolveSignedInSessionControl", () => {
+  it("keeps signed-in session and RTC enabled only for an active, confirmed, non-departed room", () => {
+    expect(
+      resolveSignedInSessionControl({
+        viewerKind: "signed-in",
+        meetingState: "greenroom",
+        roomStatus: "live",
+        confirmed: true,
+        left: false,
+      }),
+    ).toEqual({ roomEnded: false, sessionEnabled: true, connectRealtime: true });
+  });
+
+  it("disables both session and RTC immediately when metadata reports the room ended", () => {
+    expect(
+      resolveSignedInSessionControl({
+        viewerKind: "signed-in",
+        meetingState: "ended",
+        roomStatus: "live",
+        confirmed: true,
+        left: false,
+      }),
+    ).toEqual({ roomEnded: true, sessionEnabled: false, connectRealtime: false });
+
+    expect(
+      resolveSignedInSessionControl({
+        viewerKind: "signed-in",
+        meetingState: "greenroom",
+        roomStatus: "ended",
+        confirmed: true,
+        left: false,
+      }),
+    ).toEqual({ roomEnded: true, sessionEnabled: false, connectRealtime: false });
+  });
+
+  it("disables session and RTC after an explicit leave until the user rejoins", () => {
+    expect(
+      resolveSignedInSessionControl({
+        viewerKind: "signed-in",
+        meetingState: "greenroom",
+        roomStatus: "live",
+        confirmed: false,
+        left: true,
+      }),
+    ).toEqual({ roomEnded: false, sessionEnabled: false, connectRealtime: false });
+  });
+
+  it("stays disabled for guests and while probing auth", () => {
+    for (const viewerKind of ["guest", null] as const) {
+      expect(
+        resolveSignedInSessionControl({
+          viewerKind,
+          meetingState: "greenroom",
+          roomStatus: "live",
+          confirmed: true,
+          left: false,
+        }),
+      ).toEqual({ roomEnded: false, sessionEnabled: false, connectRealtime: false });
+    }
+  });
+});
+
+describe("shouldRemintSignedInToken", () => {
+  it("always remints when rejoining after leave, even with account name and no passcode", () => {
+    expect(
+      shouldRemintSignedInToken({
+        wasLeft: true,
+        tokenStatus: "live",
+        passcode: "",
+        chosenName: "Ada Lovelace",
+        accountName: "Ada Lovelace",
+      }),
+    ).toBe(true);
+  });
+
+  it("remints when the previous token is not live, when a passcode is given, or when the name changed", () => {
+    for (const tokenStatus of ["idle", "loading", "preview", "waiting", "error"] as const) {
+      expect(
+        shouldRemintSignedInToken({
+          wasLeft: false,
+          tokenStatus,
+          passcode: "",
+          chosenName: "Ada Lovelace",
+          accountName: "Ada Lovelace",
+        }),
+      ).toBe(true);
+    }
+    expect(
+      shouldRemintSignedInToken({
+        wasLeft: false,
+        tokenStatus: "live",
+        passcode: "secret",
+        chosenName: "Ada Lovelace",
+        accountName: "Ada Lovelace",
+      }),
+    ).toBe(true);
+    expect(
+      shouldRemintSignedInToken({
+        wasLeft: false,
+        tokenStatus: "live",
+        passcode: "",
+        chosenName: "Ada (Laptop)",
+        accountName: "Ada Lovelace",
+      }),
+    ).toBe(true);
+  });
+
+  it("reuses a fresh live initial admission on first pre-join with the account name and no passcode", () => {
+    expect(
+      shouldRemintSignedInToken({
+        wasLeft: false,
+        tokenStatus: "live",
+        passcode: "",
+        chosenName: "Ada Lovelace",
+        accountName: "Ada Lovelace",
+      }),
+    ).toBe(false);
   });
 });
 

@@ -68,9 +68,11 @@ describe("TowerWorkspace meeting host wiring", () => {
     expect(source).toContain("stopDockedSharing");
   });
 
-  it("keeps mic and camera state and toggles visible while docked", () => {
+  it("keeps mic and camera state and toggles visible while docked and reflects pre-connect intent", () => {
     // Docking hid the dock's Mute / Camera buttons, leaving a live microphone
     // with no visible state and no way to mute it from the page on screen.
+    // Reading from `meetingSession.micMuted` / `camMuted` and toggling through
+    // `meetingSession.actions` keeps pre-connect intent alive across docking.
     const bannerStart = source.indexOf("data-docked-call-banner");
     expect(bannerStart).toBeGreaterThan(-1);
     const banner = source.slice(bannerStart, source.indexOf("90% Warning / 100% Error"));
@@ -78,8 +80,22 @@ describe("TowerWorkspace meeting host wiring", () => {
     expect(banner).toContain("data-docked-camera-toggle");
     expect(banner).toContain("dockedMicMuted");
     expect(banner).toContain("dockedCamMuted");
-    expect(source).toContain("void meetingSession.rtk.setAudioEnabled(dockedMicMuted)");
-    expect(source).toContain("void meetingSession.rtk.setVideoEnabled(dockedCamMuted)");
+    expect(source).toContain("const dockedMicMuted = meetingSession.micMuted;");
+    expect(source).toContain("const dockedCamMuted = meetingSession.camMuted;");
+    expect(source).toContain("void meetingSession.actions.setAudioEnabled(nextEnabled)");
+    expect(source).toContain("void meetingSession.actions.setVideoEnabled(nextEnabled)");
+  });
+
+  it("wraps docked call controls cleanly so narrow mobile viewports do not clip buttons", () => {
+    const controlsStart = source.indexOf("data-docked-call-controls");
+    expect(controlsStart).toBeGreaterThan(-1);
+    const controlsHeader = source.slice(controlsStart, controlsStart + 180);
+    expect(controlsHeader).toContain("flex-wrap");
+    expect(controlsHeader).toContain("min-w-0");
+    const sharingStart = source.indexOf("data-docked-sharing-indicator");
+    expect(sharingStart).toBeGreaterThan(-1);
+    const sharingTag = source.slice(sharingStart, sharingStart + 180);
+    expect(sharingTag).toContain("flex-wrap");
   });
 
   it("syncs the room URL with pushState/replaceState only — never a reload", () => {

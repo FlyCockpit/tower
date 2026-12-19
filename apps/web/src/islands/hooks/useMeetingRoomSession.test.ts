@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  fetchGuardedMeetingToken,
   meetingRoomChatProps,
   meetingRoomStageParticipants,
   resolveMeetingTokenState,
@@ -300,5 +301,115 @@ describe("token re-probe keeps the room on screen", () => {
     const loadingIndex = body.indexOf('status: "loading"');
     expect(guardIndex).toBeGreaterThan(-1);
     expect(loadingIndex).toBeGreaterThan(guardIndex);
+  });
+});
+
+describe("persistent pre-connect media intent and leave token invalidation", () => {
+  const hookSource = readFileSync(resolve(import.meta.dirname, "useMeetingRoomSession.ts"), "utf8");
+
+  it("owns pendingMedia in the persistent session and feeds desired defaults into useRealtimeMeeting", () => {
+    expect(hookSource).toContain("resolveEffectiveInitialMedia({");
+    expect(hookSource).toContain("initialAudio: desiredMedia.audio,");
+    expect(hookSource).toContain("initialVideo: desiredMedia.video,");
+    expect(hookSource).toContain("recordPendingMediaIntent");
+    expect(hookSource).toContain("resolvePendingMediaReplay({");
+    expect(hookSource).toContain("settlePendingMediaIntent(prev, {");
+    // Replay effect must depend on rtkConnected + pendingMedia so it survives docking.
+    const replayStart = hookSource.indexOf("const replay = resolvePendingMediaReplay(");
+    const depsStart = hookSource.indexOf("}, [", replayStart);
+    const depsEnd = hookSource.indexOf("]);", depsStart);
+    const deps = hookSource.slice(depsStart, depsEnd);
+    expect(deps).toContain("rtkConnected");
+    expect(deps).toContain("pendingMedia");
+  });
+
+  it("invalidates tokenState, probe state, and in-flight /token generation on leave", () => {
+    expect(hookSource).toContain("const tokenRequestGenRef = useRef(0);");
+    expect(hookSource).toContain("const requestGen = ++tokenRequestGenRef.current;");
+    expect(hookSource).toContain("fetchGuardedMeetingToken(");
+    const leaveStart = hookSource.indexOf("const leave = useCallback(");
+    expect(leaveStart).toBeGreaterThan(-1);
+    const leaveBody = hookSource.slice(leaveStart, leaveStart + 700);
+    expect(leaveBody).toContain("tokenRequestGenRef.current += 1;");
+    expect(leaveBody).toContain("lastTokenProbeRef.current = { roomId: null, nonce: -1 };");
+    expect(leaveBody).toContain("setTokenState(IDLE_TOKEN_STATE);");
+    expect(leaveBody).toContain("setPendingMedia(NO_PENDING_MEDIA_INTENT);");
+  });
+});
+
+describe("fetchGuardedMeetingToken (in-flight /token race with leave)", () => {
+  it("discards a /token response whose res.json() resolves after leave() invalidated the generation", async () => {
+    let resolveJson!: (body: unknown) => void;
+    let gen = 1;
+    const capturedGen = gen;
+
+    const fakeResponse = {
+      status: 200,
+      json: () =>
+        new Promise((res) => {
+          resolveJson = res;
+        }),
+    } as unknown as Response;
+
+    const pending = fetchGuardedMeetingToken(async () => fakeResponse, {
+      isStale: () => gen !== capturedGen,
+    });
+
+    // Wait until fetch resolved and res.json() is actively awaiting.
+    await new Promise((r) => setTimeout(r, 0));
+
+    // User clicks Leave while res.json() is still in flight -> generation bumps.
+    gen += 1;
+    resolveJson({
+      configured: true,
+      mode: "live",
+      authToken: "stale.departed.jwt",
+      participantId: "p-old",
+      role: "participant",
+    });
+
+    expect(await pending).toEqual({ status: "stale" });
+  });
+
+  it("discards a network rejection after leave() instead of overwriting idle state with an error", async () => {
+    let rejectFetch!: (err: Error) => void;
+    let stale = false;
+
+    const pending = fetchGuardedMeetingToken(
+      () =>
+        new Promise<Response>((_res, rej) => {
+          rejectFetch = rej;
+        }),
+      { isStale: () => stale },
+    );
+
+    stale = true;
+    rejectFetch(new Error("aborted"));
+
+    expect(await pending).toEqual({ status: "stale" });
+  });
+
+  it("applies the resolved token when the generation is still current", async () => {
+    const fakeResponse = {
+      status: 200,
+      json: async () => ({
+        configured: true,
+        mode: "live",
+        authToken: "fresh.admitted.jwt",
+        participantId: "p-new",
+        role: "participant",
+      }),
+    } as unknown as Response;
+
+    const outcome = await fetchGuardedMeetingToken(async () => fakeResponse, {
+      isStale: () => false,
+    });
+
+    expect(outcome.status).toBe("applied");
+    if (outcome.status === "applied") {
+      expect(outcome.tokenState.status).toBe("live");
+      expect(outcome.tokenState.authToken).toBe("fresh.admitted.jwt");
+      expect(outcome.tokenState.participantId).toBe("p-new");
+    }
   });
 });

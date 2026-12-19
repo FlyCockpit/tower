@@ -31,6 +31,48 @@ export interface MeetingTheaterPreviewState {
   onStopScreenShare: () => void;
 }
 
+export interface DisplayMediaGuard {
+  isActive: () => boolean;
+  currentGeneration: () => number;
+}
+
+export type GuardedDisplayMediaOutcome =
+  | { status: "acquired"; stream: MediaStream; videoTrack: MediaStreamTrack }
+  | { status: "stale" }
+  | { status: "empty" }
+  | { status: "error" };
+
+/**
+ * Awaits `getDisplayMedia` behind an active/generation guard. If the room
+ * closes, preview mode ends, or the hook unmounts while the browser picker is
+ * still open, every track on the resolved `MediaStream` is immediately stopped
+ * and discarded so a screen capture can never outlive the room.
+ */
+export async function requestGuardedDisplayMedia(
+  getDisplayMedia: (constraints: DisplayMediaStreamOptions) => Promise<MediaStream>,
+  generation: number,
+  guard: DisplayMediaGuard,
+): Promise<GuardedDisplayMediaOutcome> {
+  try {
+    const stream = await getDisplayMedia({ video: true, audio: false });
+    if (!guard.isActive() || guard.currentGeneration() !== generation) {
+      for (const track of stream.getTracks()) track.stop();
+      return { status: "stale" };
+    }
+    const videoTrack = stream.getVideoTracks()[0] ?? null;
+    if (!videoTrack) {
+      for (const track of stream.getTracks()) track.stop();
+      return { status: "empty" };
+    }
+    return { status: "acquired", stream, videoTrack };
+  } catch {
+    if (!guard.isActive() || guard.currentGeneration() !== generation) {
+      return { status: "stale" };
+    }
+    return { status: "error" };
+  }
+}
+
 /**
  * Local-media fallback for the theater room when RealtimeKit is not configured.
  *
@@ -56,11 +98,15 @@ export function useMeetingTheaterPreview({
   const [screenShareTrack, setScreenShareTrack] = useState<MediaStreamTrack | null>(null);
   const [error, setError] = useState<string | null>(null);
   const screenShareStreamRef = useRef<MediaStream | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const screenShareGenRef = useRef(0);
 
   const acquiredRef = useRef(onStreamAcquired);
   acquiredRef.current = onStreamAcquired;
 
   const stopScreenShare = useCallback(() => {
+    screenShareGenRef.current += 1;
     const stream = screenShareStreamRef.current;
     if (stream) {
       for (const track of stream.getTracks()) {
@@ -157,8 +203,10 @@ export function useMeetingTheaterPreview({
   }, [active, micMuted, microphoneDeviceId]);
 
   // Leaving preview mode (the SDK connected, or the theater closed) must never
-  // leave a shared screen capture running behind the user's back.
+  // leave a shared screen capture running behind the user's back — including a
+  // `getDisplayMedia()` picker still open when cleanup runs.
   useEffect(() => {
+    activeRef.current = active;
     if (!active) {
       stopScreenShare();
       setError(null);
@@ -167,6 +215,7 @@ export function useMeetingTheaterPreview({
 
   useEffect(() => {
     return () => {
+      activeRef.current = false;
       stopScreenShare();
     };
   }, [stopScreenShare]);
@@ -176,28 +225,37 @@ export function useMeetingTheaterPreview({
       stopScreenShare();
       return;
     }
+    if (!activeRef.current) return;
     setError(null);
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getDisplayMedia) {
+    const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+    if (!mediaDevices?.getDisplayMedia) {
       setError("Screen sharing is not supported in this browser.");
       return;
     }
-    void navigator.mediaDevices
-      .getDisplayMedia({ video: true, audio: false })
-      .then((stream) => {
-        const videoTrack = stream.getVideoTracks()[0] ?? null;
-        if (!videoTrack) {
-          for (const track of stream.getTracks()) track.stop();
+    const generation = ++screenShareGenRef.current;
+    void requestGuardedDisplayMedia(
+      (constraints) => mediaDevices.getDisplayMedia(constraints),
+      generation,
+      {
+        isActive: () => activeRef.current,
+        currentGeneration: () => screenShareGenRef.current,
+      },
+    ).then((outcome) => {
+      if (outcome.status === "acquired") {
+        if (!activeRef.current || screenShareGenRef.current !== generation) {
+          for (const track of outcome.stream.getTracks()) track.stop();
           return;
         }
-        screenShareStreamRef.current = stream;
-        videoTrack.onended = () => {
+        screenShareStreamRef.current = outcome.stream;
+        outcome.videoTrack.onended = () => {
           stopScreenShare();
         };
-        setScreenShareTrack(videoTrack);
-      })
-      .catch(() => {
+        setScreenShareTrack(outcome.videoTrack);
+      } else if (outcome.status === "error") {
+        if (!activeRef.current || screenShareGenRef.current !== generation) return;
         setError("Screen share canceled or permission denied.");
-      });
+      }
+    });
   }, [stopScreenShare]);
 
   return {

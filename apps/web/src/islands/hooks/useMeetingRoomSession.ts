@@ -3,6 +3,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTerminalRoomLeftState,
   meetingLiveChannelsAllowed,
+  NO_PENDING_MEDIA_INTENT,
+  type PendingMediaIntent,
+  recordPendingMediaIntent,
+  resolveDisplayedMuted,
+  resolveEffectiveInitialMedia,
+  resolvePendingMediaReplay,
+  settlePendingMediaIntent,
 } from "../../lib/meeting-session-state.ts";
 import { getOrpcErrorMessage, towerRpc } from "../lib/orpc-client.ts";
 import type { MeetingChatChannelSummary } from "../views/MeetingChatPanel.tsx";
@@ -150,6 +157,13 @@ export interface MeetingRoomSessionActions {
   toggleLock: () => Promise<void>;
   endMeetingForAll: () => Promise<void>;
   leave: () => Promise<void>;
+  /**
+   * Persistent mic/camera toggle owned by the session (never lost on dock).
+   * Before the SDK connects this updates `pendingMedia` so `useRealtimeMeeting`
+   * starts with the user's latest intent before `join()` and replays if needed.
+   */
+  setAudioEnabled: (enabled: boolean) => Promise<void>;
+  setVideoEnabled: (enabled: boolean) => Promise<void>;
   loadChat: (options?: { silent?: boolean }) => Promise<void>;
   sendChatMessage: (body: string) => Promise<boolean>;
   /** Tracks whether the chat drawer is visible so unread counts stay accurate. */
@@ -185,6 +199,9 @@ export interface MeetingRoomSession {
   connectionState: RealtimeConnectionState;
   self: RealtimeSelfState;
   remoteParticipants: RealtimeRemoteParticipant[];
+  pendingMedia: PendingMediaIntent;
+  micMuted: boolean;
+  camMuted: boolean;
   actions: MeetingRoomSessionActions;
 }
 
@@ -318,6 +335,49 @@ export function resolveMeetingTokenState(
   };
 }
 
+export interface MeetingTokenFetchGuard {
+  isStale: () => boolean;
+}
+
+export type GuardedMeetingTokenOutcome =
+  | { status: "applied"; tokenState: MeetingTokenState }
+  | { status: "stale" };
+
+/**
+ * Runs a `/api/v1/meetings/:id/token` fetch behind a monotonic stale guard
+ * checked both BEFORE and AFTER `res.json()` (and on network error). If
+ * `leave()` or teardown invalidates the session while `res.json()` is already
+ * in flight, the departed token is discarded instead of resurrecting admission.
+ */
+export async function fetchGuardedMeetingToken(
+  fetchToken: () => Promise<Response>,
+  guard: MeetingTokenFetchGuard,
+): Promise<GuardedMeetingTokenOutcome> {
+  try {
+    const res = await fetchToken();
+    if (guard.isStale()) return { status: "stale" };
+    const data = (await res.json().catch(() => null)) as MeetingTokenResponse | null;
+    if (guard.isStale()) return { status: "stale" };
+    return { status: "applied", tokenState: resolveMeetingTokenState(data, res.status) };
+  } catch {
+    if (guard.isStale()) return { status: "stale" };
+    return {
+      status: "applied",
+      tokenState: {
+        status: "error",
+        configured: false,
+        authToken: null,
+        participantId: null,
+        userId: null,
+        displayName: null,
+        role: null,
+        iceServersCount: 0,
+        detail: "Network error while connecting to the video call.",
+      },
+    };
+  }
+}
+
 /**
  * The one hook that owns everything a joined theater room needs: host token
  * minting, the RealtimeKit client, the server roster + waiting room, the meeting
@@ -358,6 +418,10 @@ export function useMeetingRoomSession({
     roomId: null,
     nonce: tokenRequestNonce,
   });
+  // Monotonic generation invalidated on every new /token fetch, on disable /
+  // cleanup, and inside `leave()` so an in-flight `res.json()` can never write
+  // a departed participant's token back into `tokenState`.
+  const tokenRequestGenRef = useRef(0);
   const [liveParticipants, setLiveParticipants] = useState<LiveMeetingParticipant[]>([]);
   const [participantsLoaded, setParticipantsLoaded] = useState(false);
   const [participantsError, setParticipantsError] = useState<string | null>(null);
@@ -383,16 +447,26 @@ export function useMeetingRoomSession({
 
   const [toasts, setToasts] = useState<MeetingToast[]>([]);
   const [moderatingKey, setModeratingKey] = useState<string | null>(null);
+  // Pre-connect mic/camera intent lives in the persistent session (never in
+  // the theater overlay) so docking mid-connect preserves it AND `useRealtimeMeeting`
+  // receives the user's latest desired state before `init()` / `join()`.
+  const [pendingMedia, setPendingMedia] = useState<PendingMediaIntent>(NO_PENDING_MEDIA_INTENT);
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const toastSeqRef = useRef(0);
 
+  const desiredMedia = resolveEffectiveInitialMedia({
+    initialAudio,
+    initialVideo,
+    pending: pendingMedia,
+  });
+
   // Live audio/video intent at connect time; read through refs so re-renders
   // never re-mint a token or reconnect the room.
-  const initialAudioRef = useRef(initialAudio);
-  const initialVideoRef = useRef(initialVideo);
-  initialAudioRef.current = initialAudio;
-  initialVideoRef.current = initialVideo;
+  const initialAudioRef = useRef(desiredMedia.audio);
+  const initialVideoRef = useRef(desiredMedia.video);
+  initialAudioRef.current = desiredMedia.audio;
+  initialVideoRef.current = desiredMedia.video;
 
   const onKickedOrLeftRef = useRef(onKickedOrLeft);
   onKickedOrLeftRef.current = onKickedOrLeft;
@@ -460,16 +534,21 @@ export function useMeetingRoomSession({
       setParticipantsLoaded(false);
       setParticipantsError(null);
       setModeratingKey(null);
+      setPendingMedia(NO_PENDING_MEDIA_INTENT);
     }
   }, [roomId]);
 
   useEffect(() => {
     if (!enabled || !roomId) {
+      tokenRequestGenRef.current += 1;
+      lastTokenProbeRef.current = { roomId: null, nonce: -1 };
       setTokenState(IDLE_TOKEN_STATE);
+      setPendingMedia(NO_PENDING_MEDIA_INTENT);
       return;
     }
 
     if (isGuest) {
+      tokenRequestGenRef.current += 1;
       const liveGuestMedia =
         typeof guestMediaToken === "string" &&
         isRealtimeKitAuthToken(guestMediaToken, guestConfigured ?? undefined)
@@ -492,6 +571,8 @@ export function useMeetingRoomSession({
     }
 
     let cancelled = false;
+    const requestGen = ++tokenRequestGenRef.current;
+    const isStale = () => cancelled || tokenRequestGenRef.current !== requestGen;
     const isReprobe =
       lastTokenProbeRef.current.roomId === roomId &&
       lastTokenProbeRef.current.nonce !== tokenRequestNonce;
@@ -510,38 +591,28 @@ export function useMeetingRoomSession({
       });
     }
 
-    void fetch(`/api/v1/meetings/${encodeURIComponent(roomId)}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audioMuted: !initialAudioRef.current,
-        videoMuted: !initialVideoRef.current,
-        ...(displayName?.trim() ? { displayName: displayName.trim() } : {}),
-        ...(tokenPasscode?.trim() ? { passcode: tokenPasscode.trim() } : {}),
-      }),
-    })
-      .then(async (res) => {
-        if (cancelled) return;
-        const data = (await res.json().catch(() => null)) as MeetingTokenResponse | null;
-        setTokenState(resolveMeetingTokenState(data, res.status));
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setTokenState({
-          status: "error",
-          configured: false,
-          authToken: null,
-          participantId: null,
-          userId: null,
-          displayName: null,
-          role: null,
-          iceServersCount: 0,
-          detail: "Network error while connecting to the video call.",
-        });
-      });
+    void fetchGuardedMeetingToken(
+      () =>
+        fetch(`/api/v1/meetings/${encodeURIComponent(roomId)}/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioMuted: !initialAudioRef.current,
+            videoMuted: !initialVideoRef.current,
+            ...(displayName?.trim() ? { displayName: displayName.trim() } : {}),
+            ...(tokenPasscode?.trim() ? { passcode: tokenPasscode.trim() } : {}),
+          }),
+        }),
+      { isStale },
+    ).then((outcome) => {
+      if (outcome.status === "applied" && !isStale()) {
+        setTokenState(outcome.tokenState);
+      }
+    });
 
     return () => {
       cancelled = true;
+      tokenRequestGenRef.current += 1;
     };
   }, [
     enabled,
@@ -564,8 +635,8 @@ export function useMeetingRoomSession({
   const rtk = useRealtimeMeeting({
     authToken: liveAuthToken,
     enabled: Boolean(enabled && roomId && liveAuthToken && connectRealtime),
-    initialAudio,
-    initialVideo,
+    initialAudio: desiredMedia.audio,
+    initialVideo: desiredMedia.video,
     initialCameraDeviceId,
     initialMicrophoneDeviceId,
     initialSpeakerDeviceId,
@@ -574,11 +645,81 @@ export function useMeetingRoomSession({
 
   const rtkConnected = rtk.connectionState === "connected";
 
+  // Settle (and if the SDK diverged during join, replay) any pre-connect
+  // mic/camera intent directly inside the persistent session so docking never
+  // discards it.
+  const setRtkAudioEnabled = rtk.setAudioEnabled;
+  const setRtkVideoEnabled = rtk.setVideoEnabled;
+  useEffect(() => {
+    const replay = resolvePendingMediaReplay({
+      connected: rtkConnected,
+      pending: pendingMedia,
+      sdkAudioEnabled: rtk.self.audioEnabled,
+      sdkVideoEnabled: rtk.self.videoEnabled,
+    });
+    if (replay.applyMic !== null) {
+      void setRtkAudioEnabled(replay.applyMic);
+    }
+    if (replay.applyCam !== null) {
+      void setRtkVideoEnabled(replay.applyCam);
+    }
+    setPendingMedia((prev) =>
+      settlePendingMediaIntent(prev, {
+        micSettled: replay.micSettled,
+        camSettled: replay.camSettled,
+      }),
+    );
+  }, [
+    rtkConnected,
+    pendingMedia,
+    rtk.self.audioEnabled,
+    rtk.self.videoEnabled,
+    setRtkAudioEnabled,
+    setRtkVideoEnabled,
+  ]);
+
+  const micMuted = resolveDisplayedMuted({
+    connected: rtkConnected,
+    sdkEnabled: rtk.self.audioEnabled,
+    pendingDesiredEnabled: pendingMedia.mic,
+    localMuted: !desiredMedia.audio,
+  });
+  const camMuted = resolveDisplayedMuted({
+    connected: rtkConnected,
+    sdkEnabled: rtk.self.videoEnabled,
+    pendingDesiredEnabled: pendingMedia.cam,
+    localMuted: !desiredMedia.video,
+  });
+
   // `rtk` is a fresh object on every render (it returns a new literal), so
-  // long-lived callbacks reach the live leave function through a ref instead of
+  // long-lived callbacks reach the live methods through refs instead of
   // re-creating themselves on every pass.
   const leaveMeetingRef = useRef(rtk.leaveMeeting);
   leaveMeetingRef.current = rtk.leaveMeeting;
+  const rtkConnectedRef = useRef(rtkConnected);
+  rtkConnectedRef.current = rtkConnected;
+  const setRtkAudioEnabledRef = useRef(rtk.setAudioEnabled);
+  setRtkAudioEnabledRef.current = rtk.setAudioEnabled;
+  const setRtkVideoEnabledRef = useRef(rtk.setVideoEnabled);
+  setRtkVideoEnabledRef.current = rtk.setVideoEnabled;
+
+  const setAudioEnabled = useCallback(async (nextEnabled: boolean) => {
+    if (rtkConnectedRef.current) {
+      setPendingMedia((prev) => (prev.mic === null ? prev : { ...prev, mic: null }));
+      await setRtkAudioEnabledRef.current(nextEnabled);
+      return;
+    }
+    setPendingMedia((prev) => recordPendingMediaIntent(prev, { mic: nextEnabled }));
+  }, []);
+
+  const setVideoEnabled = useCallback(async (nextEnabled: boolean) => {
+    if (rtkConnectedRef.current) {
+      setPendingMedia((prev) => (prev.cam === null ? prev : { ...prev, cam: null }));
+      await setRtkVideoEnabledRef.current(nextEnabled);
+      return;
+    }
+    setPendingMedia((prev) => recordPendingMediaIntent(prev, { cam: nextEnabled }));
+  }, []);
 
   // ---- Server roster (host/cohost only; guests get the SDK roster instead) ----
   // A signed-in direct-link joiner can also be an ordinary participant: only
@@ -1149,6 +1290,13 @@ export function useMeetingRoomSession({
 
   // ---- Leave / end ----
   const leave = useCallback(async () => {
+    // Leaving marks the server participant row as departed (`left_at IS NOT NULL`),
+    // so invalidate any in-flight `/token` fetch, the cached token, and the probe
+    // marker immediately; rejoining must always mint a fresh server admission.
+    tokenRequestGenRef.current += 1;
+    lastTokenProbeRef.current = { roomId: null, nonce: -1 };
+    setTokenState(IDLE_TOKEN_STATE);
+    setPendingMedia(NO_PENDING_MEDIA_INTENT);
     if (!roomId) {
       await leaveMeetingRef.current();
       return;
@@ -1219,7 +1367,7 @@ export function useMeetingRoomSession({
         displayName: selfDisplayName,
         role: selfRole,
         isSelf: true,
-        muted: rtkConnected ? !rtk.self.audioEnabled : false,
+        muted: micMuted,
       },
     ];
 
@@ -1261,7 +1409,7 @@ export function useMeetingRoomSession({
   }, [
     selfParticipantId,
     rtk.self.id,
-    rtk.self.audioEnabled,
+    micMuted,
     selfDisplayName,
     selfRole,
     admittedParticipants,
@@ -1333,6 +1481,8 @@ export function useMeetingRoomSession({
         await handleModerateRoom(roomId, "end_meeting");
       },
       leave,
+      setAudioEnabled,
+      setVideoEnabled,
       loadChat,
       sendChatMessage,
       setChatViewOpen,
@@ -1354,6 +1504,8 @@ export function useMeetingRoomSession({
       roomTranscription,
       roomLocked,
       leave,
+      setAudioEnabled,
+      setVideoEnabled,
       loadChat,
       sendChatMessage,
       setChatViewOpen,
@@ -1397,6 +1549,9 @@ export function useMeetingRoomSession({
     connectionState: rtk.connectionState,
     self: rtk.self,
     remoteParticipants: rtk.remoteParticipants,
+    pendingMedia,
+    micMuted,
+    camMuted,
     actions,
   };
 }

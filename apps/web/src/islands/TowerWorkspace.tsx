@@ -1247,8 +1247,8 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     active: previewActive,
     cameraDeviceId: preJoinCamera,
     microphoneDeviceId: preJoinMic,
-    micMuted: preJoinMicMuted,
-    camMuted: preJoinCamMuted,
+    micMuted: meetingSession.micMuted,
+    camMuted: meetingSession.camMuted,
   });
 
   // Docking hides the theater's "You are sharing your screen" pill, but the
@@ -1268,26 +1268,26 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
     theaterPreview.onStopScreenShare();
   }, [meetingSession.connectionState, meetingSession.rtk, theaterPreview.onStopScreenShare]);
 
-  // Mic / camera state and toggles for the docked banner. A connected SDK is
-  // authoritative; before that the pre-join intent (which the preview fallback
-  // also drives) decides.
+  // Mic / camera state and toggles for the docked banner. Derived from the
+  // persistent session so pre-connect toggles made in the theater before
+  // docking (or directly on the docked bar while connecting) stay in sync.
   const dockedSdkConnected = meetingSession.connectionState === "connected";
-  const dockedMicMuted = dockedSdkConnected ? !meetingSession.self.audioEnabled : preJoinMicMuted;
-  const dockedCamMuted = dockedSdkConnected ? !meetingSession.self.videoEnabled : preJoinCamMuted;
+  const dockedMicMuted = meetingSession.micMuted;
+  const dockedCamMuted = meetingSession.camMuted;
   const toggleDockedMic = useCallback(() => {
-    if (dockedSdkConnected) {
-      void meetingSession.rtk.setAudioEnabled(dockedMicMuted);
-      return;
+    const nextEnabled = dockedMicMuted;
+    void meetingSession.actions.setAudioEnabled(nextEnabled);
+    if (!dockedSdkConnected) {
+      setPreJoinMicMuted(!nextEnabled);
     }
-    setPreJoinMicMuted((prev) => !prev);
-  }, [dockedSdkConnected, dockedMicMuted, meetingSession.rtk]);
+  }, [dockedSdkConnected, dockedMicMuted, meetingSession.actions]);
   const toggleDockedCamera = useCallback(() => {
-    if (dockedSdkConnected) {
-      void meetingSession.rtk.setVideoEnabled(dockedCamMuted);
-      return;
+    const nextEnabled = dockedCamMuted;
+    void meetingSession.actions.setVideoEnabled(nextEnabled);
+    if (!dockedSdkConnected) {
+      setPreJoinCamMuted(!nextEnabled);
     }
-    setPreJoinCamMuted((prev) => !prev);
-  }, [dockedSdkConnected, dockedCamMuted, meetingSession.rtk]);
+  }, [dockedSdkConnected, dockedCamMuted, meetingSession.actions]);
 
   const dockActiveCall = useCallback(() => {
     setCallDocked(true);
@@ -3111,7 +3111,10 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div
+                    data-docked-call-controls
+                    className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
+                  >
                     {/* The theater's dock held Mic / Camera while the room was
                         on screen. Docking hid them, which left a live microphone
                         with no visible state and no way to mute it from the page
@@ -3150,7 +3153,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                       <span
                         role="status"
                         data-docked-sharing-indicator
-                        className="flex items-center gap-1.5 text-xs font-medium text-foreground"
+                        className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-medium text-foreground"
                       >
                         <MonitorUp className="size-4 text-primary" aria-hidden="true" />
                         <span>Sharing your screen</span>

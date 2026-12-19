@@ -29,6 +29,8 @@ import {
   type MeetingViewerKind,
   resolveMeetingViewerKind,
   resolveSignedInMeetingPhase,
+  resolveSignedInSessionControl,
+  shouldRemintSignedInToken,
   shouldRenderGuestTheater,
 } from "../../lib/meeting-session-state.ts";
 import { useMeetingRoomSession } from "../hooks/useMeetingRoomSession.ts";
@@ -221,6 +223,7 @@ export function GuestMeetingView({
   const [signedInConfirmed, setSignedInConfirmed] = useState(false);
   /** Latched after an explicit Leave so the room cannot re-open by itself. */
   const [signedInLeft, setSignedInLeft] = useState(false);
+  const [signedInLeaving, setSignedInLeaving] = useState(false);
   const [signedInNotice, setSignedInNotice] = useState<string | null>(null);
   const [tokenRequestNonce, setTokenRequestNonce] = useState(0);
 
@@ -246,6 +249,14 @@ export function GuestMeetingView({
   const isGuestViewer = viewerKind === "guest";
   const trimmedGuestName = displayName.trim() || "Guest";
   const guestTheaterVisible = shouldRenderGuestTheater({ viewerKind, meetingState });
+  const signedInControl = resolveSignedInSessionControl({
+    viewerKind,
+    meetingState,
+    roomStatus: room.status,
+    confirmed: signedInConfirmed,
+    left: signedInLeft,
+  });
+  const roomEnded = signedInControl.roomEnded;
 
   // ---- Guest room session (live theater) ----
   // `/meet/<id>` owns its own session: the workspace shell is never mounted on
@@ -288,16 +299,16 @@ export function GuestMeetingView({
   // participant/waiting/locked/passcode server-side via admitMeetingParticipant.
   const signedInSession = useMeetingRoomSession({
     roomId: isSignedIn ? meetingId || null : null,
-    enabled: isSignedIn,
+    enabled: signedInControl.sessionEnabled,
     isGuest: false,
     displayName: signedInNameCommitted ?? signedInUser?.displayName ?? null,
     currentUserId: signedInUser?.id ?? null,
     tokenPasscode: signedInPasscodeCommitted,
     tokenRequestNonce,
-    // The SDK only connects when a form of pre-join has been accepted: hosts and
-    // co-hosts pass immediately on a live token, everyone else after confirming
-    // (see `resolveSignedInMeetingPhase`).
-    connectRealtime: signedInConfirmed && !signedInLeft,
+    // The SDK only connects when a form of pre-join has been accepted and the
+    // room is neither ended nor departed: hosts and co-hosts pass immediately
+    // on a live token, everyone else after confirming.
+    connectRealtime: signedInControl.connectRealtime,
     initialAudio: !micMuted,
     initialVideo: !camMuted,
     initialCameraDeviceId: selectedCam,
@@ -311,6 +322,10 @@ export function GuestMeetingView({
     onKickedOrLeft: (reason) => {
       setSignedInConfirmed(false);
       setSignedInLeft(true);
+      if (reason === "ended") {
+        setErrorMessage("This meeting was ended by the host.");
+        dispatchMeeting("ROOM_ENDED");
+      }
       setSignedInNotice(
         reason === "ended"
           ? "This meeting was ended by the host."
@@ -335,32 +350,33 @@ export function GuestMeetingView({
   // lobby poll only re-probes; the explicit Join stays the thing that opens the
   // room (see `signedInConfirmed`).
   useEffect(() => {
-    if (!isSignedIn || signedInSession.tokenState.status !== "waiting") return;
+    if (!signedInControl.sessionEnabled || signedInSession.tokenState.status !== "waiting") return;
     if (typeof window === "undefined") return;
     const intervalId = window.setInterval(() => {
       setTokenRequestNonce((n) => n + 1);
     }, SIGNED_IN_LOBBY_POLL_INTERVAL_MS);
     return () => window.clearInterval(intervalId);
-  }, [isSignedIn, signedInSession.tokenState.status]);
+  }, [signedInControl.sessionEnabled, signedInSession.tokenState.status]);
 
   // Hosts and co-hosts are instant-join: a live token with a host/cohost role
   // counts as confirmed, so the room opens without the compact pre-join.
   useEffect(() => {
-    if (!isSignedIn || signedInLeft) return;
+    if (!signedInControl.sessionEnabled) return;
     const instantJoin =
       signedInSession.tokenState.status === "live" &&
       (signedInSession.tokenState.role === "host" || signedInSession.tokenState.role === "cohost");
     if (instantJoin) setSignedInConfirmed(true);
   }, [
-    isSignedIn,
-    signedInLeft,
+    signedInControl.sessionEnabled,
     signedInSession.tokenState.status,
     signedInSession.tokenState.role,
   ]);
 
   // The theater opens the moment the server admits this viewer AND the identity
-  // was submitted; `signedInLeft` keeps an explicit Leave sticky.
-  const signedInInCall = isSignedIn && !signedInLeft && signedInPhase === "in-call";
+  // was submitted; `signedInLeft` keeps an explicit Leave sticky and `roomEnded`
+  // guarantees the theater and preview media close immediately when the room ends.
+  const signedInInCall =
+    signedInControl.sessionEnabled && !signedInLeft && signedInPhase === "in-call";
 
   const signedInMediaNotice =
     signedInSession.rtk.error ??
@@ -702,10 +718,24 @@ export function GuestMeetingView({
     active: previewActive,
     cameraDeviceId: selectedCam,
     microphoneDeviceId: selectedMic,
-    micMuted,
-    camMuted,
+    micMuted: theaterVisible ? activeSession.micMuted : micMuted,
+    camMuted: theaterVisible ? activeSession.camMuted : camMuted,
     onStreamAcquired: (stream) => void refreshGuestDevices(stream),
   });
+
+  // When metadata polling (or a terminal event) reports that the meeting has
+  // ended, immediately tear down any active signed-in SDK session and local
+  // preview tracks so mic/camera/screen sharing can never run behind the ended card.
+  const signedInLeaveMeetingRef = useRef(signedInSession.rtk.leaveMeeting);
+  signedInLeaveMeetingRef.current = signedInSession.rtk.leaveMeeting;
+  const stopPreviewScreenShareRef = useRef(theaterPreviewState.onStopScreenShare);
+  stopPreviewScreenShareRef.current = theaterPreviewState.onStopScreenShare;
+  useEffect(() => {
+    if (!roomEnded) return;
+    setSignedInConfirmed(false);
+    stopPreviewScreenShareRef.current();
+    void signedInLeaveMeetingRef.current();
+  }, [roomEnded]);
 
   function toggleTheme() {
     const next = !dark;
@@ -989,35 +1019,44 @@ export function GuestMeetingView({
   /** Signed-in leave from a directly-opened `/meet/<id>`. */
   async function handleSignedInLeave() {
     theaterPreviewState.onStopScreenShare();
-    setSignedInLeft(true);
+    setSignedInLeaving(true);
     setSignedInConfirmed(false);
-    await signedInSession.actions.leave().catch(() => {});
-    setSignedInNotice(`You left ${room.title}.`);
+    setSignedInLeft(true);
+    try {
+      await signedInSession.actions.leave().catch(() => {});
+      setSignedInNotice(`You left ${room.title}.`);
+    } finally {
+      setSignedInLeaving(false);
+    }
   }
 
   /** Submits the compact signed-in pre-join (display name + optional passcode). */
   function handleSignedInPreJoin(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (signedInLeaving) return;
     const name = signedInName.trim();
     if (name.length < 2) {
       setErrorMessage("Enter a display name (at least 2 characters) to join.");
       return;
     }
+    const wasLeft = signedInLeft;
     setErrorMessage(null);
     setSignedInNotice(null);
     setSignedInLeft(false);
     setSignedInNameCommitted(name);
     setSignedInPasscodeCommitted(signedInPasscode.trim() || null);
     setSignedInConfirmed(true);
-    // Re-mint when the first `/token` attempt was refused (passcode, locked
-    // room, transient error), when a passcode was supplied, or when the chosen
-    // display name differs from the account name the first token was minted
-    // with; otherwise the existing token is reused and the SDK connects once.
-    const accountName = signedInUser?.displayName?.trim() ?? "";
-    const needsRemint =
-      signedInSession.tokenState.status === "error" ||
-      Boolean(signedInPasscode.trim()) ||
-      (accountName.length > 0 && name !== accountName);
+    // Always mint a fresh server admission when rejoining after Leave (since
+    // `/leave` marked the server participant departed), when the previous token
+    // was not live, when a passcode was entered, or when the chosen display
+    // name differs from the account name.
+    const needsRemint = shouldRemintSignedInToken({
+      wasLeft,
+      tokenStatus: signedInSession.tokenState.status,
+      passcode: signedInPasscode,
+      chosenName: name,
+      accountName: signedInUser?.displayName ?? "",
+    });
     if (needsRemint) setTokenRequestNonce((n) => n + 1);
   }
 
@@ -1189,7 +1228,7 @@ export function GuestMeetingView({
                 setSignedInConfirmed(false);
               }}
             />
-          ) : signedInPhase === "loading" ? (
+          ) : !signedInLeft && signedInPhase === "loading" ? (
             <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
               <div className="space-y-4">
                 <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-border bg-muted/50 text-primary">
@@ -1210,7 +1249,7 @@ export function GuestMeetingView({
                 ) : null}
               </div>
             </Card>
-          ) : signedInPhase === "waiting" ? (
+          ) : !signedInLeft && signedInPhase === "waiting" ? (
             <Card className="mx-auto max-w-lg p-6 text-center shadow-xs sm:p-8 dark:shadow-none">
               <div className="space-y-5">
                 <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-primary/25 bg-accent text-primary">
@@ -1323,9 +1362,15 @@ export function GuestMeetingView({
                   </Button>
                 </div>
 
-                <Button type="submit" variant="primary" size="touch" className="w-full">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="touch"
+                  className="w-full"
+                  disabled={signedInLeaving}
+                >
                   <UserCheck className="size-4" aria-hidden="true" />
-                  <span>Join Meeting</span>
+                  <span>{signedInLeaving ? "Leaving…" : "Join Meeting"}</span>
                 </Button>
                 <p className="text-center text-xs text-muted-foreground">
                   Joined from your Tower workspace. Host controls apply automatically.

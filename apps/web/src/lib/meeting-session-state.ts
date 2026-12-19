@@ -293,11 +293,22 @@ export function settlePendingMediaIntent(
   return next.mic === current.mic && next.cam === current.cam ? current : next;
 }
 
+export function resolveEffectiveInitialMedia(args: {
+  initialAudio: boolean;
+  initialVideo: boolean;
+  pending: PendingMediaIntent;
+}): { audio: boolean; video: boolean } {
+  return {
+    audio: args.pending.mic ?? args.initialAudio,
+    video: args.pending.cam ?? args.initialVideo,
+  };
+}
+
 /**
- * The mute flag the UI shows. While the SDK is connected its own state is
- * authoritative, EXCEPT for a replay that has not landed yet: showing the
- * server's snapshot there made the dock button flip back for a frame and then
- * flip again once the replay applied.
+ * The mute flag the UI shows. A pending pre-connect / in-flight intent always
+ * wins (both before connect — including across dock/undock — and while a replay
+ * lands after connect); once settled, the SDK's own state is authoritative
+ * while connected, and `localMuted` drives the pre-connect default.
  */
 export function resolveDisplayedMuted(args: {
   connected: boolean;
@@ -305,8 +316,8 @@ export function resolveDisplayedMuted(args: {
   pendingDesiredEnabled: boolean | null;
   localMuted: boolean;
 }): boolean {
-  if (!args.connected) return args.localMuted;
   if (args.pendingDesiredEnabled !== null) return !args.pendingDesiredEnabled;
+  if (!args.connected) return args.localMuted;
   return !args.sdkEnabled;
 }
 
@@ -420,4 +431,60 @@ export function shouldRenderGuestTheater(args: {
     | "error";
 }): boolean {
   return args.viewerKind === "guest" && args.meetingState === "admitted_preview";
+}
+
+/**
+ * Master gate for the signed-in `/meet/<id>` session.
+ *
+ * When the room ends (detected via metadata polling or WS/SDK) or the viewer
+ * leaves, BOTH `sessionEnabled` and `connectRealtime` must drop to `false` so
+ * RealtimeKit tears down immediately and leaves no live mic/cam/screen capture
+ * running behind an ended or departed screen.
+ */
+export function resolveSignedInSessionControl(args: {
+  viewerKind: MeetingViewerKind | null;
+  meetingState:
+    | "loading"
+    | "greenroom"
+    | "joining"
+    | "waiting_room"
+    | "admitted_preview"
+    | "denied"
+    | "ended"
+    | "error";
+  roomStatus?: "idle" | "live" | "ended";
+  confirmed: boolean;
+  left: boolean;
+}): {
+  roomEnded: boolean;
+  sessionEnabled: boolean;
+  connectRealtime: boolean;
+} {
+  const isSignedIn = args.viewerKind === "signed-in";
+  const roomEnded = args.meetingState === "ended" || args.roomStatus === "ended";
+  const sessionEnabled = isSignedIn && !roomEnded && !args.left;
+  const connectRealtime = sessionEnabled && args.confirmed;
+  return { roomEnded, sessionEnabled, connectRealtime };
+}
+
+/**
+ * Whether submitting the signed-in `/meet/<id>` Join form must request a fresh
+ * `/api/v1/meetings/:id/token` admission before connecting RTC.
+ *
+ * Leaving marks the server participant row as departed (`left_at IS NOT NULL`),
+ * so rejoining after a leave MUST always mint a fresh admission even when the
+ * user keeps their account display name and enters no passcode.
+ */
+export function shouldRemintSignedInToken(args: {
+  wasLeft: boolean;
+  tokenStatus: "idle" | "loading" | "live" | "preview" | "waiting" | "error";
+  passcode: string;
+  chosenName: string;
+  accountName: string;
+}): boolean {
+  if (args.wasLeft) return true;
+  if (args.tokenStatus !== "live") return true;
+  if (args.passcode.trim().length > 0) return true;
+  const trimmedAccount = args.accountName.trim();
+  return trimmedAccount.length > 0 && args.chosenName.trim() !== trimmedAccount;
 }
