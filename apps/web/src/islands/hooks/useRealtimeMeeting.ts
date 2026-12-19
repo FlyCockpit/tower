@@ -1,4 +1,5 @@
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { isTerminalRoomLeftState } from "../../lib/meeting-session-state.ts";
 
 export type RealtimeConnectionState = "idle" | "connecting" | "connected" | "error";
 
@@ -71,6 +72,12 @@ export interface UseRealtimeMeetingResult {
   self: RealtimeSelfState;
   remoteParticipants: RealtimeRemoteParticipant[];
   activeScreenShare: RealtimeActiveScreenShare | null;
+  /**
+   * Peer id reported by the SDK `activeSpeaker` event (loudest speaker), or
+   * `null` when the SDK does not emit the event / nobody is speaking. Optional
+   * capability: degrades to `null` and never changes other behaviour.
+   */
+  activeSpeakerId: string | null;
   devices: RealtimeDevicesState;
   switchingDevice: "camera" | "microphone" | "speaker" | null;
   setAudioEnabled: (enabled: boolean) => Promise<void>;
@@ -154,6 +161,13 @@ export interface RtkClientLike {
   readonly self: RtkSelfLike;
   readonly participants: {
     readonly joined: RtkParticipantMapLike;
+    /**
+     * `Participants` is itself an emitter and publishes `activeSpeaker`
+     * (`{ peerId, volume }`). Older SDK builds may omit it, so both are
+     * optional and every call site feature-detects with `typeof … === "function"`.
+     */
+    on?(event: string, listener: (...args: unknown[]) => void): unknown;
+    off?(event: string, listener: (...args: unknown[]) => void): unknown;
   };
 }
 
@@ -272,50 +286,231 @@ async function resolveMediaDeviceById(
   return null;
 }
 
+/**
+ * Disables both audio and video on `self` and stops any live local tracks.
+ * Called when teardown/cancellation occurred while a media acquisition was
+ * still awaiting so no camera/mic track can remain live behind an ended room.
+ */
+async function teardownAcquiredMedia(self: RtkSelfLike): Promise<void> {
+  await self.disableVideo().catch(() => {});
+  await self.disableAudio().catch(() => {});
+  if (self.videoTrack && self.videoTrack.readyState !== "ended") {
+    try {
+      self.videoTrack.stop();
+    } catch {
+      // Ignore already-stopped tracks
+    }
+  }
+  if (self.audioTrack && self.audioTrack.readyState !== "ended") {
+    try {
+      self.audioTrack.stop();
+    } catch {
+      // Ignore already-stopped tracks
+    }
+  }
+}
+
+/**
+ * Unconditionally disables/stops acquired local media and leaves the meeting.
+ * Safe to invoke even if cleanup already called `leave()` while `init()` /
+ * `join()` / acquisition was still pending (including when `join()` rejects).
+ */
+export async function teardownRealtimeMeetingClient(meeting: RtkClientLike): Promise<void> {
+  await teardownAcquiredMedia(meeting.self);
+  await meeting.leave().catch(() => {});
+}
+
+export interface ReconcileRealtimeMediaOptions {
+  /**
+   * Live desired-state getters evaluated immediately BEFORE and AFTER each
+   * track step so a live toggle on the same or sibling track during an
+   * in-flight `enable*()`/`disable*()` converges to the latest user intent.
+   * Returning `null` skips that track.
+   */
+  getDesiredAudio?: () => boolean | null;
+  getDesiredVideo?: () => boolean | null;
+  /** Static fallbacks when live getters are not supplied. */
+  audio?: boolean | null;
+  video?: boolean | null;
+  /** Returns true once the session has been torn down / cancelled. */
+  isCancelled?: () => boolean;
+}
+
+async function reconcileSingleTrack(
+  self: RtkSelfLike,
+  readDesired: () => boolean | null,
+  readCurrent: () => boolean,
+  enable: () => Promise<void>,
+  disable: () => Promise<void>,
+  isCancelled: () => boolean,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (isCancelled()) {
+      await teardownAcquiredMedia(self);
+      return false;
+    }
+    const desired = readDesired();
+    if (desired === null || desired === readCurrent()) {
+      return true;
+    }
+    if (desired) {
+      await enable().catch(() => {});
+    } else {
+      await disable().catch(() => {});
+    }
+    if (isCancelled()) {
+      await teardownAcquiredMedia(self);
+      return false;
+    }
+    // Re-read immediately after await: if the user toggled this SAME track
+    // while enable/disable was in flight, loop to apply the newer target. If
+    // the target did not change (e.g. a denied permission left current state
+    // unchanged), exit instead of retrying.
+    const latestDesired = readDesired();
+    if (latestDesired === null || latestDesired === readCurrent() || latestDesired === desired) {
+      return true;
+    }
+  }
+  return true;
+}
+
+export async function applyRealtimeTrackToggle(
+  self: RtkSelfLike,
+  track: "audio" | "video",
+  nextEnabled: boolean,
+  options: {
+    getDesired: () => boolean | null;
+    isStillCurrent: () => boolean;
+  },
+): Promise<boolean> {
+  const readCurrent = () =>
+    track === "audio" ? Boolean(self.audioEnabled) : Boolean(self.videoEnabled);
+  const enable = () => (track === "audio" ? self.enableAudio() : self.enableVideo());
+  const disable = () => (track === "audio" ? self.disableAudio() : self.disableVideo());
+
+  let target = nextEnabled;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (target) {
+      await enable();
+    } else {
+      await disable();
+    }
+    if (!options.isStillCurrent()) {
+      await teardownAcquiredMedia(self);
+      return false;
+    }
+    const latestDesired = options.getDesired();
+    if (latestDesired === null || latestDesired === readCurrent() || latestDesired === target) {
+      return true;
+    }
+    target = latestDesired;
+  }
+  return true;
+}
+
+export async function reconcileRealtimeMedia(
+  self: RtkSelfLike,
+  options: ReconcileRealtimeMediaOptions,
+): Promise<boolean> {
+  const isCancelled = () => Boolean(options.isCancelled?.());
+
+  const videoOk = await reconcileSingleTrack(
+    self,
+    () => (options.getDesiredVideo ? options.getDesiredVideo() : (options.video ?? null)),
+    () => Boolean(self.videoEnabled),
+    () => self.enableVideo(),
+    () => self.disableVideo(),
+    isCancelled,
+  );
+  if (!videoOk) return false;
+
+  return reconcileSingleTrack(
+    self,
+    () => (options.getDesiredAudio ? options.getDesiredAudio() : (options.audio ?? null)),
+    () => Boolean(self.audioEnabled),
+    () => self.enableAudio(),
+    () => self.disableAudio(),
+    isCancelled,
+  );
+}
+
 export async function applyInitialRealtimeDevices(
   self: RtkSelfLike,
   options: {
     initialAudio: boolean;
     initialVideo: boolean;
+    /** Optional live getters so a pre-connect toggle during device setup wins before join(). */
+    getDesiredAudio?: () => boolean | null;
+    getDesiredVideo?: () => boolean | null;
+    /** Returns true once the session has been torn down / cancelled. */
+    isCancelled?: () => boolean;
     cameraDeviceId?: string | null;
     microphoneDeviceId?: string | null;
     speakerDeviceId?: string | null;
   },
-): Promise<void> {
+): Promise<boolean> {
+  const isCancelled = () => Boolean(options.isCancelled?.());
+
   if (typeof self.setDevice === "function") {
     if (isConcreteMediaDeviceId(options.cameraDeviceId)) {
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       const cam = await resolveMediaDeviceById(self, "videoinput", options.cameraDeviceId);
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       if (cam) {
         await self.setDevice(cam).catch(() => {});
       }
     }
 
     if (isConcreteMediaDeviceId(options.microphoneDeviceId)) {
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       const mic = await resolveMediaDeviceById(self, "audioinput", options.microphoneDeviceId);
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       if (mic) {
         await self.setDevice(mic).catch(() => {});
       }
     }
 
     if (isConcreteMediaDeviceId(options.speakerDeviceId)) {
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       const speaker = await resolveMediaDeviceById(self, "audiooutput", options.speakerDeviceId);
+      if (isCancelled()) {
+        await teardownAcquiredMedia(self);
+        return false;
+      }
       if (speaker) {
         await self.setDevice(speaker).catch(() => {});
       }
     }
   }
 
-  if (options.initialVideo && !self.videoEnabled) {
-    await self.enableVideo().catch(() => {});
-  } else if (!options.initialVideo && self.videoEnabled) {
-    await self.disableVideo().catch(() => {});
-  }
+  const reconcileOptions: ReconcileRealtimeMediaOptions = {
+    getDesiredAudio: () =>
+      options.getDesiredAudio ? options.getDesiredAudio() : options.initialAudio,
+    getDesiredVideo: () =>
+      options.getDesiredVideo ? options.getDesiredVideo() : options.initialVideo,
+    isCancelled: options.isCancelled,
+  };
 
-  if (options.initialAudio && !self.audioEnabled) {
-    await self.enableAudio().catch(() => {});
-  } else if (!options.initialAudio && self.audioEnabled) {
-    await self.disableAudio().catch(() => {});
-  }
+  const firstOk = await reconcileRealtimeMedia(self, reconcileOptions);
+  if (!firstOk) return false;
+  // Re-check once more in case the user toggled mic/camera while device setup
+  // or enable/disable was awaiting, before `meeting.join()` runs.
+  return reconcileRealtimeMedia(self, reconcileOptions);
 }
 
 function getLiveTrack(track: MediaStreamTrack | null | undefined): MediaStreamTrack | null {
@@ -351,6 +546,19 @@ export function isRealtimeKitAuthToken(
   return trimmed.split(".").length === 3;
 }
 
+/**
+ * Extracts the speaking peer id from a RealtimeKit `activeSpeaker` payload
+ * (`{ peerId, volume }`). Anything unexpected degrades to `null` so a missing or
+ * reshaped payload can never light up the wrong tile's speaker ring.
+ */
+export function parseActiveSpeakerPeerId(payload: unknown): string | null {
+  const peerId =
+    payload && typeof payload === "object" && "peerId" in payload
+      ? (payload as { peerId?: unknown }).peerId
+      : null;
+  return typeof peerId === "string" && peerId.length > 0 ? peerId : null;
+}
+
 export function useRealtimeMeeting({
   authToken,
   enabled,
@@ -371,6 +579,7 @@ export function useRealtimeMeeting({
   const [activeScreenShare, setActiveScreenShare] = useState<RealtimeActiveScreenShare | null>(
     null,
   );
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [devices, setDevices] = useState<RealtimeDevicesState>(EMPTY_DEVICES);
   const [switchingDevice, setSwitchingDevice] = useState<
     "camera" | "microphone" | "speaker" | null
@@ -378,6 +587,10 @@ export function useRealtimeMeeting({
 
   const meetingRef = useRef<RtkClientLike | null>(null);
   const userInitiatedLeaveRef = useRef(false);
+  const liveDesiredMediaRef = useRef<{ audio: boolean | null; video: boolean | null }>({
+    audio: null,
+    video: null,
+  });
   const initialAudioRef = useRef(initialAudio);
   const initialVideoRef = useRef(initialVideo);
   const initialCameraDeviceIdRef = useRef(initialCameraDeviceId);
@@ -523,6 +736,7 @@ export function useRealtimeMeeting({
       setSelfState(EMPTY_SELF);
       setRemoteParticipants([]);
       setActiveScreenShare(null);
+      setActiveSpeakerId(null);
       setDevices(EMPTY_DEVICES);
       setSwitchingDevice(null);
       return;
@@ -532,6 +746,7 @@ export function useRealtimeMeeting({
     let activeMeeting: RtkClientLike | null = null;
     let hasLeft = false;
     userInitiatedLeaveRef.current = false;
+    liveDesiredMediaRef.current = { audio: null, video: null };
 
     const participantCleanups = new Map<string, () => void>();
     const rootCleanups: Array<() => void> = [];
@@ -619,7 +834,7 @@ export function useRealtimeMeeting({
 
         if (cancelled) {
           hasLeft = true;
-          await meeting.leave().catch(() => {});
+          await teardownRealtimeMeetingClient(meeting);
           return;
         }
 
@@ -629,6 +844,9 @@ export function useRealtimeMeeting({
         await applyInitialRealtimeDevices(meeting.self, {
           initialAudio: initialAudioRef.current,
           initialVideo: initialVideoRef.current,
+          getDesiredAudio: () => liveDesiredMediaRef.current.audio ?? initialAudioRef.current,
+          getDesiredVideo: () => liveDesiredMediaRef.current.video ?? initialVideoRef.current,
+          isCancelled: () => cancelled,
           cameraDeviceId: initialCameraDeviceIdRef.current,
           microphoneDeviceId: initialMicrophoneDeviceIdRef.current,
           speakerDeviceId: initialSpeakerDeviceIdRef.current,
@@ -636,7 +854,7 @@ export function useRealtimeMeeting({
 
         if (cancelled) {
           hasLeft = true;
-          await meeting.leave().catch(() => {});
+          await teardownRealtimeMeetingClient(meeting);
           return;
         }
 
@@ -665,10 +883,23 @@ export function useRealtimeMeeting({
           }
         };
 
+        // Active-speaker ring: `participants` emits `activeSpeaker` with
+        // `{ peerId, volume }`. Absent on SDK builds without it — stay `null`.
+        const onActiveSpeaker = (payload: unknown) => {
+          if (cancelled) return;
+          setActiveSpeakerId(parseActiveSpeakerPeerId(payload));
+        };
+        const hasActiveSpeakerEvent = typeof meeting.participants.on === "function";
+        if (hasActiveSpeakerEvent) {
+          meeting.participants.on?.("activeSpeaker", onActiveSpeaker);
+        }
+
+        // The SDK emits `roomLeft` for transient conditions too (`disconnected`,
+        // `failed`) and then reconnects through `roomJoined { reconnected: true }`.
+        // Acting on those would end a healthy call, so only terminal states
+        // (`ended` / `kicked` / `rejected`) are surfaced as an exit.
         const onRoomLeft = (payload: unknown) => {
           if (cancelled) return;
-          hasLeft = true;
-          syncFromMeeting(meeting);
           const state =
             payload &&
             typeof payload === "object" &&
@@ -676,6 +907,14 @@ export function useRealtimeMeeting({
             typeof (payload as { state?: unknown }).state === "string"
               ? (payload as { state: string }).state
               : "left";
+          if (!isTerminalRoomLeftState(state)) {
+            // Transient: keep `hasLeft` false so the cleanup path still leaves
+            // the room properly if the component unmounts mid-reconnect.
+            syncFromMeeting(meeting);
+            return;
+          }
+          hasLeft = true;
+          syncFromMeeting(meeting);
           if (!userInitiatedLeaveRef.current) {
             onKickedOrLeftRef.current?.(state);
           }
@@ -714,6 +953,18 @@ export function useRealtimeMeeting({
           syncFromMeeting(meeting);
         };
 
+        // After a transient `roomLeft` the SDK reconnects and emits
+        // `roomJoined { reconnected: true }`. Resync so tiles, self state and
+        // the device list are accurate again without a component remount.
+        const onRoomJoined = () => {
+          if (cancelled) return;
+          hasLeft = false;
+          syncParticipantListeners(meeting);
+          syncFromMeeting(meeting);
+          void syncDevicesFromMeeting(meeting);
+          setConnectionState("connected");
+        };
+
         meeting.self.on("videoUpdate", onSelfUpdate);
         meeting.self.on("audioUpdate", onSelfUpdate);
         meeting.self.on("screenShareUpdate", onSelfUpdate);
@@ -721,6 +972,7 @@ export function useRealtimeMeeting({
         meeting.self.on("deviceListUpdate", onDeviceListUpdate);
         meeting.self.on("autoplayError", onAutoplayError);
         meeting.self.on("roomLeft", onRoomLeft);
+        meeting.self.on("roomJoined", onRoomJoined);
 
         meeting.participants.joined.on("participantJoined", onParticipantJoined);
         meeting.participants.joined.on("participantLeft", onParticipantLeft);
@@ -735,35 +987,61 @@ export function useRealtimeMeeting({
           () => meeting.self.off("deviceListUpdate", onDeviceListUpdate),
           () => meeting.self.off("autoplayError", onAutoplayError),
           () => meeting.self.off("roomLeft", onRoomLeft),
+          () => meeting.self.off("roomJoined", onRoomJoined),
           () => meeting.participants.joined.off("participantJoined", onParticipantJoined),
           () => meeting.participants.joined.off("participantLeft", onParticipantLeft),
           () => meeting.participants.joined.off("participantsUpdate", onParticipantsUpdate),
           () => meeting.participants.joined.off("participantsCleared", onParticipantsCleared),
+          ...(hasActiveSpeakerEvent
+            ? [() => meeting.participants.off?.("activeSpeaker", onActiveSpeaker)]
+            : []),
         );
 
         await meeting.join();
 
         if (cancelled) {
           cleanupListeners();
-          if (!hasLeft) {
-            hasLeft = true;
-            await meeting.leave().catch(() => {});
-          }
+          hasLeft = true;
+          await teardownRealtimeMeetingClient(meeting);
+          return;
+        }
+
+        // Reconcile pre-connect or live toggles against live desired getters
+        // evaluated both before and after each track step so an in-flight
+        // enable/disable always converges to the latest user intent.
+        await reconcileRealtimeMedia(meeting.self, {
+          getDesiredVideo: () => liveDesiredMediaRef.current.video ?? initialVideoRef.current,
+          getDesiredAudio: () => liveDesiredMediaRef.current.audio ?? initialAudioRef.current,
+          isCancelled: () => cancelled,
+        });
+
+        if (cancelled) {
+          cleanupListeners();
+          hasLeft = true;
+          await teardownRealtimeMeetingClient(meeting);
           return;
         }
 
         syncParticipantListeners(meeting);
         syncFromMeeting(meeting);
         await syncDevicesFromMeeting(meeting);
+        if (cancelled) {
+          cleanupListeners();
+          hasLeft = true;
+          await teardownRealtimeMeetingClient(meeting);
+          return;
+        }
         setConnectionState("connected");
       } catch (err) {
-        if (cancelled) return;
         cleanupListeners();
-        if (activeMeeting && !hasLeft) {
+        if (activeMeeting) {
           hasLeft = true;
-          await activeMeeting.leave().catch(() => {});
+          await teardownRealtimeMeetingClient(activeMeeting);
+          if (meetingRef.current === activeMeeting) {
+            meetingRef.current = null;
+          }
         }
-        meetingRef.current = null;
+        if (cancelled) return;
         setConnectionState("error");
         setError(describeError(err, "Unable to connect to Cloudflare RealtimeKit."));
       }
@@ -788,17 +1066,20 @@ export function useRealtimeMeeting({
     async (nextEnabled: boolean) => {
       const meeting = meetingRef.current;
       if (!meeting) return;
+      liveDesiredMediaRef.current.audio = nextEnabled;
       try {
-        if (nextEnabled) {
-          await meeting.self.enableAudio();
-        } else {
-          await meeting.self.disableAudio();
-        }
+        const stillCurrent = await applyRealtimeTrackToggle(meeting.self, "audio", nextEnabled, {
+          getDesired: () => liveDesiredMediaRef.current.audio,
+          isStillCurrent: () => meetingRef.current === meeting,
+        });
+        if (!stillCurrent || meetingRef.current !== meeting) return;
         setError(null);
         syncFromMeeting(meeting);
         void syncDevicesFromMeeting(meeting);
       } catch (err) {
+        if (meetingRef.current !== meeting) return;
         setError(describeError(err, "Unable to toggle microphone."));
+        syncFromMeeting(meeting);
       }
     },
     [syncFromMeeting, syncDevicesFromMeeting],
@@ -808,17 +1089,20 @@ export function useRealtimeMeeting({
     async (nextEnabled: boolean) => {
       const meeting = meetingRef.current;
       if (!meeting) return;
+      liveDesiredMediaRef.current.video = nextEnabled;
       try {
-        if (nextEnabled) {
-          await meeting.self.enableVideo();
-        } else {
-          await meeting.self.disableVideo();
-        }
+        const stillCurrent = await applyRealtimeTrackToggle(meeting.self, "video", nextEnabled, {
+          getDesired: () => liveDesiredMediaRef.current.video,
+          isStillCurrent: () => meetingRef.current === meeting,
+        });
+        if (!stillCurrent || meetingRef.current !== meeting) return;
         setError(null);
         syncFromMeeting(meeting);
         void syncDevicesFromMeeting(meeting);
       } catch (err) {
+        if (meetingRef.current !== meeting) return;
         setError(describeError(err, "Unable to toggle camera."));
+        syncFromMeeting(meeting);
       }
     },
     [syncFromMeeting, syncDevicesFromMeeting],
@@ -967,6 +1251,7 @@ export function useRealtimeMeeting({
     self: selfState,
     remoteParticipants,
     activeScreenShare,
+    activeSpeakerId,
     devices,
     switchingDevice,
     setAudioEnabled,
