@@ -333,7 +333,8 @@ describe("@tower/core encrypted backups & deletion ledger replay", () => {
 
     // Tamper 2: Altered ciphertext fails
     const tamperedChunk1 = structuredClone(chunk1);
-    tamperedChunk1.envelope.ct = `A${tamperedChunk1.envelope.ct.slice(1)}`;
+    const tamperChar = tamperedChunk1.envelope.ct.startsWith("A") ? "B" : "A";
+    tamperedChunk1.envelope.ct = `${tamperChar}${tamperedChunk1.envelope.ct.slice(1)}`;
     const badCipher = await verifyChunkedBackup(manifest, [chunk0, tamperedChunk1, chunk2], key);
     expect(badCipher.verified).toBe(false);
 
