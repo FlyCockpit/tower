@@ -30,6 +30,7 @@ import {
   importBackupAesKey,
   isAutomatedOrBulkInbound,
   isExcludedBackupTable,
+  isValidSingleEmailAddress,
   MAX_BACKUP_CHUNK_PLAINTEXT_BYTES,
   type MailboxRule,
   MimeError,
@@ -4820,17 +4821,19 @@ export default {
             });
         }
 
+        let autoSuppressed = false;
         if (canAutoSuppress && correlatedJob) {
-          await idpOpsRepo
-            .upsertSuppression({
+          const insertResult = await idpOpsRepo
+            .insertFeedbackSuppressionIfAbsent({
               email: feedbackReport.recipientEmail,
               reason: feedbackReport.kind === "arf" ? "complaint" : "hard_bounce",
-              source: (
-                feedbackReport.diagnostic ||
-                feedbackReport.feedbackType ||
-                feedbackReport.statusCode ||
-                `Auto-suppressed from verified correlated inbound ${feedbackReport.kind.toUpperCase()}`
-              ).slice(0, 500),
+              details: {
+                kind: feedbackReport.kind,
+                statusCode: feedbackReport.statusCode.slice(0, 64),
+                feedbackType: feedbackReport.feedbackType.slice(0, 128),
+                diagnostic: feedbackReport.diagnostic.slice(0, 500),
+                correlatedSendJobId: correlatedJob.sendJobId,
+              },
               ...(correlatedJob.transactionalAccountId
                 ? {
                     scopeType: "transactional_account",
@@ -4838,7 +4841,8 @@ export default {
                   }
                 : { scopeType: "org", scopeId: "" }),
             })
-            .catch(() => {});
+            .catch(() => null);
+          autoSuppressed = Boolean(insertResult?.inserted);
         }
 
         await idpOpsRepo
@@ -4858,7 +4862,8 @@ export default {
               authVerified: authDkimOrDmarcPassed,
               correlatedSendJobId: correlatedJob?.sendJobId ?? null,
               correlatedTransactionalAccountId: correlatedJob?.transactionalAccountId ?? null,
-              autoSuppressed: canAutoSuppress,
+              autoSuppressed,
+              existingSuppressionPreserved: canAutoSuppress && !autoSuppressed,
               quarantineReason: canAutoSuppress
                 ? null
                 : !authDkimOrDmarcPassed
@@ -5591,7 +5596,11 @@ export default {
 
       // 9. Rate-limited Out-Of-Office (OOO) auto-reply (honoring oooStartDate / oooEndDate window).
       const mailboxAddress = `${mailbox.localPart}@${mailbox.domainHostname}`.toLowerCase();
-      const envelopeSender = (message.from || "").trim().toLowerCase();
+      const rawEnvelopeSender = (message.from || "").trim().toLowerCase();
+      const envelopeSender = isValidSingleEmailAddress(rawEnvelopeSender) ? rawEnvelopeSender : "";
+      const envelopeSenderDomain = envelopeSender
+        ? envelopeSender.slice(envelopeSender.indexOf("@") + 1)
+        : "";
       if (
         mailbox.oooEnabled &&
         isWithinOooDateWindow(mailboxPrefs, Date.now()) &&
@@ -5600,11 +5609,10 @@ export default {
         spam.verdict !== "spam" &&
         !isBlockedSender &&
         envelopeSender &&
-        envelopeSender !== "<>" &&
-        envelopeSender.includes("@") &&
         envelopeSender !== mailboxAddress &&
         !isAutomatedOrBulkInbound(envelopeSender, parsed.headers) &&
         hasAlignedSpfOrDkimPass(auth, fromDomain) &&
+        hasAlignedSpfOrDkimPass(auth, envelopeSenderDomain) &&
         runtimeEnv.OUTBOUND_MAIL_QUEUE
       ) {
         try {

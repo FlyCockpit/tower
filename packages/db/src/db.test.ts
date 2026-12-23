@@ -3916,5 +3916,141 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
         now,
       }),
     ).toEqual(bccOnly);
+
+    // Candidate crowding (>50 newer rows sharing the same rfc_message_id) must not hide a matching recipient.
+    const nowMs = Date.parse(now);
+    const olderTime = new Date(nowMs - 120_000).toISOString();
+    const targetMsgId = "msg-fb-crowded-target";
+    const targetJobId = "job-fb-crowded-target";
+    await db
+      .prepare(
+        `INSERT INTO mail_messages (
+           id, mailbox_id, thread_id, rfc_message_id, direction, status,
+           from_name, from_address, to_json, cc_json, bcc_json,
+           subject, snippet, received_at, updated_at
+         ) VALUES (?, ?, 'thr-fb-crowded-target', '<shared-id@tower.local>', 'outbound', 'sent', 'Sender', 'sender@tower.local', '["needle@example.org"]', '[]', '[]', 'Subject', 'Snippet', ?, ?)`,
+      )
+      .bind(targetMsgId, mailbox.id, olderTime, olderTime)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO mail_send_jobs (
+           id, mailbox_id, message_id, status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'sent', ?, ?)`,
+      )
+      .bind(targetJobId, mailbox.id, targetMsgId, olderTime, olderTime)
+      .run();
+
+    const crowdingStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 60; i++) {
+      const mId = `msg-fb-crowd-${i}`;
+      const jId = `job-fb-crowd-${i}`;
+      const ts = new Date(nowMs - 60_000 + i * 500).toISOString();
+      crowdingStmts.push(
+        db
+          .prepare(
+            `INSERT INTO mail_messages (
+               id, mailbox_id, thread_id, rfc_message_id, direction, status,
+               from_name, from_address, to_json, cc_json, bcc_json,
+               subject, snippet, received_at, updated_at
+             ) VALUES (?, ?, ?, '<shared-id@tower.local>', 'outbound', 'sent', 'Sender', 'sender@tower.local', ?, '[]', '[]', 'Subject', 'Snippet', ?, ?)`,
+          )
+          .bind(
+            mId,
+            mailbox.id,
+            `thr-crowd-${i}`,
+            JSON.stringify([`other-${i}@example.org`]),
+            ts,
+            ts,
+          ),
+      );
+      crowdingStmts.push(
+        db
+          .prepare(
+            `INSERT INTO mail_send_jobs (
+               id, mailbox_id, message_id, status, created_at, updated_at
+             ) VALUES (?, ?, ?, 'sent', ?, ?)`,
+          )
+          .bind(jId, mailbox.id, mId, ts, ts),
+      );
+    }
+    await db.batch(crowdingStmts);
+
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "needle@example.org",
+        originalMessageId: "<shared-id@tower.local>",
+        now,
+      }),
+    ).toEqual({
+      sendJobId: targetJobId,
+      messageId: targetMsgId,
+      mailboxId: mailbox.id,
+      transactionalAccountId: null,
+    });
+
+    // Stored recipients wrapped in tabs or Unicode whitespace (e.g. NBSP) still normalize and match.
+    const unicodeWs = await seedJob("unicode-ws", "<orig-unicode-ws@tower.local>", [
+      "\t\u00A0recipient@example.com\t",
+    ]);
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "recipient@example.com",
+        originalMessageId: "orig-unicode-ws@tower.local",
+        now,
+      }),
+    ).toEqual(unicodeWs);
+  });
+
+  it("insertFeedbackSuppressionIfAbsent stamps auto_feedback source and preserves existing or released rows", async () => {
+    const opsRepo = new IdpOpsRepository(db);
+    const authRepo = new AuthRepository(db);
+    const admin = await authRepo.createUser({
+      email: "sup-admin@tower.local",
+      displayName: "Sup Admin",
+      role: "super_admin",
+    });
+
+    // Fresh insert creates row with fixed internal source 'auto_feedback'.
+    const fresh = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "hard_bounce",
+      scopeType: "org",
+      scopeId: "",
+      details: { diagnostic: "admin", statusCode: "5.1.1" },
+    });
+    expect(fresh.inserted).toBe(true);
+    expect(fresh.record?.source).toBe("auto_feedback");
+    expect(fresh.record?.reason).toBe("hard_bounce");
+
+    // Existing active suppression row is never overwritten.
+    const existingActive = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "complaint",
+      scopeType: "transactional_account",
+      scopeId: "tx_123",
+      details: { diagnostic: "manual" },
+    });
+    expect(existingActive.inserted).toBe(false);
+    expect(existingActive.record?.reason).toBe("hard_bounce");
+    expect(existingActive.record?.source).toBe("auto_feedback");
+    expect(existingActive.record?.scopeType).toBe("org");
+
+    // Manually released row is never reactivated or modified.
+    const released = await opsRepo.releaseSuppression("fresh-bounce@example.org", admin.id);
+    expect(released).toBe(true);
+
+    const afterRelease = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "complaint",
+      scopeType: "org",
+      scopeId: "",
+      details: { diagnostic: "5.1.1" },
+    });
+    expect(afterRelease.inserted).toBe(false);
+    expect(afterRelease.record?.releasedAt).not.toBeNull();
+    expect(afterRelease.record?.releasedByUserId).toBe(admin.id);
+    expect(afterRelease.record?.reason).toBe("hard_bounce");
+    expect(afterRelease.record?.source).toBe("auto_feedback");
   });
 });

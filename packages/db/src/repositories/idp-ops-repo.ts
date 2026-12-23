@@ -3258,6 +3258,50 @@ export class IdpOpsRepository {
   }
 
   /**
+   * Atomically inserts an automatic feedback suppression entry ONLY when no row exists
+   * for `email` (`INSERT OR IGNORE`). Existing rows—whether active, manual/admin, or
+   * manually released—are never overwritten or reactivated, and `source` is always
+   * stamped with the fixed non-privileged internal constant `'auto_feedback'`.
+   */
+  async insertFeedbackSuppressionIfAbsent(input: {
+    email: string;
+    reason: "hard_bounce" | "complaint";
+    scopeType?: string;
+    scopeId?: string;
+    expiresAt?: string | null;
+    details?: Record<string, unknown> | string;
+  }): Promise<{ inserted: boolean; record: SuppressionRecord | null }> {
+    const id = createId("sup");
+    const email = input.email.trim().toLowerCase();
+    const scopeType = input.scopeType?.trim() || "org";
+    const scopeId = input.scopeId?.trim() || "";
+    const detailsJson =
+      typeof input.details === "string"
+        ? normalizeDetailsJson(input.details)
+        : normalizeDetailsJson(JSON.stringify(input.details ?? {}));
+    const now = nowIso();
+
+    const res = await this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO suppression_list (
+           id, email, reason, source, details_json, scope_type, scope_id, expires_at, released_at, created_at
+         ) VALUES (?, ?, ?, 'auto_feedback', ?, ?, ?, ?, NULL, ?)`,
+      )
+      .bind(id, email, input.reason, detailsJson, scopeType, scopeId, input.expiresAt ?? null, now)
+      .run();
+
+    const inserted = (res.meta.changes ?? 0) === 1;
+    const row = await this.#db
+      .prepare("SELECT * FROM suppression_list WHERE email = ?")
+      .bind(email)
+      .first<RawSuppressionRow>();
+    return {
+      inserted,
+      record: row ? mapSuppression(row) : null,
+    };
+  }
+
+  /**
    * Records a soft-bounce event in the indexed `mail_soft_bounces` table (NEW-COST-05).
    */
   async recordSoftBounce(
@@ -4735,54 +4779,107 @@ export class IdpOpsRepository {
     const requestedOrigMsgId = normalizeMsgId(input.originalMessageId);
     if (!requestedOrigMsgId) return null;
 
-    const { results } = await this.#db
-      .prepare(
-        `SELECT j.id AS send_job_id,
-                j.message_id,
-                j.mailbox_id,
-                j.transactional_account_id,
-                m.rfc_message_id,
-                m.to_json,
-                m.cc_json,
-                m.bcc_json
-         FROM mail_send_jobs j
-         INNER JOIN mail_messages m ON m.id = j.message_id
-         WHERE j.created_at >= ?
-           AND j.status IN ('sent', 'queued', 'sending', 'unknown')
-           AND (LOWER(m.rfc_message_id) = ? OR LOWER(m.rfc_message_id) = ?)
-         ORDER BY j.created_at DESC
-         LIMIT 50`,
-      )
-      .bind(cutoffIso, requestedOrigMsgId, "<" + requestedOrigMsgId + ">")
-      .all<{
-        send_job_id: string;
-        message_id: string;
-        mailbox_id: string;
-        transactional_account_id: string | null;
-        rfc_message_id: string | null;
-        to_json: string;
-        cc_json: string;
-        bcc_json: string;
-      }>();
+    const pageSize = 50;
+    let cursorCreatedAt: string | null = null;
+    let cursorId: string | null = null;
 
-    for (const row of results) {
-      const recipients = [
-        ...parseJson<string[]>(row.to_json, []),
-        ...parseJson<string[]>(row.cc_json, []),
-        ...parseJson<string[]>(row.bcc_json, []),
-      ].map((addr) => addr.trim().toLowerCase());
-      if (!recipients.includes(recipient)) {
-        continue;
+    type CandidateRow = {
+      send_job_id: string;
+      message_id: string;
+      mailbox_id: string;
+      transactional_account_id: string | null;
+      job_created_at: string;
+      rfc_message_id: string | null;
+      to_json: string;
+      cc_json: string;
+      bcc_json: string;
+    };
+
+    while (true) {
+      const page: { results: CandidateRow[] } =
+        cursorCreatedAt === null || cursorId === null
+          ? await this.#db
+              .prepare(
+                `SELECT j.id AS send_job_id,
+                        j.message_id,
+                        j.mailbox_id,
+                        j.transactional_account_id,
+                        j.created_at AS job_created_at,
+                        m.rfc_message_id,
+                        m.to_json,
+                        m.cc_json,
+                        m.bcc_json
+                 FROM mail_send_jobs j
+                 INNER JOIN mail_messages m ON m.id = j.message_id
+                 WHERE j.created_at >= ?
+                   AND j.status IN ('sent', 'queued', 'sending', 'unknown')
+                   AND (LOWER(TRIM(m.rfc_message_id)) = ? OR LOWER(TRIM(m.rfc_message_id)) = ?)
+                 ORDER BY j.created_at DESC, j.id DESC
+                 LIMIT ?`,
+              )
+              .bind(cutoffIso, requestedOrigMsgId, `<${requestedOrigMsgId}>`, pageSize)
+              .all<CandidateRow>()
+          : await this.#db
+              .prepare(
+                `SELECT j.id AS send_job_id,
+                        j.message_id,
+                        j.mailbox_id,
+                        j.transactional_account_id,
+                        j.created_at AS job_created_at,
+                        m.rfc_message_id,
+                        m.to_json,
+                        m.cc_json,
+                        m.bcc_json
+                 FROM mail_send_jobs j
+                 INNER JOIN mail_messages m ON m.id = j.message_id
+                 WHERE j.created_at >= ?
+                   AND j.status IN ('sent', 'queued', 'sending', 'unknown')
+                   AND (LOWER(TRIM(m.rfc_message_id)) = ? OR LOWER(TRIM(m.rfc_message_id)) = ?)
+                   AND (j.created_at < ? OR (j.created_at = ? AND j.id < ?))
+                 ORDER BY j.created_at DESC, j.id DESC
+                 LIMIT ?`,
+              )
+              .bind(
+                cutoffIso,
+                requestedOrigMsgId,
+                `<${requestedOrigMsgId}>`,
+                cursorCreatedAt,
+                cursorCreatedAt,
+                cursorId,
+                pageSize,
+              )
+              .all<CandidateRow>();
+
+      const rows: CandidateRow[] = page.results;
+      for (const row of rows) {
+        const recipients = [
+          ...parseJson<unknown[]>(row.to_json, []),
+          ...parseJson<unknown[]>(row.cc_json, []),
+          ...parseJson<unknown[]>(row.bcc_json, []),
+        ].map((addr) => (typeof addr === "string" ? addr.trim().toLowerCase() : ""));
+        if (!recipients.includes(recipient)) {
+          continue;
+        }
+        if (normalizeMsgId(row.rfc_message_id) !== requestedOrigMsgId) {
+          continue;
+        }
+        return {
+          sendJobId: row.send_job_id,
+          messageId: row.message_id,
+          mailboxId: row.mailbox_id,
+          transactionalAccountId: row.transactional_account_id ?? null,
+        };
       }
-      if (normalizeMsgId(row.rfc_message_id) !== requestedOrigMsgId) {
-        continue;
+
+      if (rows.length < pageSize) {
+        break;
       }
-      return {
-        sendJobId: row.send_job_id,
-        messageId: row.message_id,
-        mailboxId: row.mailbox_id,
-        transactionalAccountId: row.transactional_account_id ?? null,
-      };
+      const last: CandidateRow | undefined = rows[rows.length - 1];
+      if (!last) {
+        break;
+      }
+      cursorCreatedAt = last.job_created_at;
+      cursorId = last.send_job_id;
     }
 
     return null;
