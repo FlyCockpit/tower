@@ -24,8 +24,13 @@ import {
   finalizeChunkedBackupManifest,
   formatSiemNdjsonBatch,
   generateAuditCheckpointKeypair,
+  hasAlignedAuthPass,
+  hasAlignedDkimOrDmarcPass,
+  hasAlignedSpfOrDkimPass,
   importBackupAesKey,
+  isAutomatedOrBulkInbound,
   isExcludedBackupTable,
+  isValidSingleEmailAddress,
   MAX_BACKUP_CHUNK_PLAINTEXT_BYTES,
   type MailboxRule,
   MimeError,
@@ -789,38 +794,6 @@ function mapDomainRuleRecordToCore(rule: DomainRuleRecord): DomainRule {
     ...(action === "forward" ? { keepCopy: rule.keepCopy } : {}),
     ...(action === "store" && rule.actionTarget ? { storeMailboxId: rule.actionTarget } : {}),
   };
-}
-
-function isAutomatedOrBulkInbound(fromAddress: string, headers: Record<string, string[]>): boolean {
-  const lowerFrom = fromAddress.trim().toLowerCase();
-  if (
-    !lowerFrom ||
-    lowerFrom.startsWith("no-reply@") ||
-    lowerFrom.startsWith("noreply@") ||
-    lowerFrom.startsWith("mailer-daemon@") ||
-    lowerFrom.startsWith("postmaster@") ||
-    lowerFrom.startsWith("bounce") ||
-    lowerFrom.includes("autoreply")
-  ) {
-    return true;
-  }
-  const autoSubmitted = (headers["auto-submitted"]?.[0] ?? "").trim().toLowerCase();
-  if (autoSubmitted && autoSubmitted !== "no") {
-    return true;
-  }
-  const precedence = (headers.precedence?.[0] ?? "").trim().toLowerCase();
-  if (
-    precedence === "bulk" ||
-    precedence === "junk" ||
-    precedence === "list" ||
-    precedence === "auto_reply"
-  ) {
-    return true;
-  }
-  if (headers["list-id"]?.length || headers["x-auto-response-suppress"]?.length) {
-    return true;
-  }
-  return false;
 }
 
 async function unwrapSealedSecretText(
@@ -4588,8 +4561,7 @@ export default {
       const isOrgSender = Boolean(
         senderOrgDomain &&
           senderOrgDomain.status === "active" &&
-          auth.trusted !== false &&
-          (auth.spf === "pass" || auth.dkim === "pass" || auth.dmarc === "pass"),
+          hasAlignedAuthPass(auth, verifiedEnvelopeDomain),
       );
       const dlExpansion = await mailRepo.expandDistributionList(recipientCollisionKey, {
         senderEmail: verifiedEnvelopeSender,
@@ -4674,8 +4646,7 @@ export default {
     const attachmentFilenames = parsed.attachments.map((att) => att.filename);
     const totalAttachmentBytes = parsed.attachments.reduce((sum, att) => sum + att.sizeBytes, 0);
     const inboundHasLoopHeader = hasForwardLoopHeader(parsed.headers);
-    const authDkimOrDmarcPassed =
-      auth.trusted !== false && (auth.dkim === "pass" || auth.dmarc === "pass");
+    const authDkimOrDmarcPassed = hasAlignedDkimOrDmarcPass(auth, fromDomain);
 
     let totalForwardsSent = 0;
 
@@ -4850,17 +4821,19 @@ export default {
             });
         }
 
+        let autoSuppressed = false;
         if (canAutoSuppress && correlatedJob) {
-          await idpOpsRepo
-            .upsertSuppression({
+          const insertResult = await idpOpsRepo
+            .insertFeedbackSuppressionIfAbsent({
               email: feedbackReport.recipientEmail,
               reason: feedbackReport.kind === "arf" ? "complaint" : "hard_bounce",
-              source: (
-                feedbackReport.diagnostic ||
-                feedbackReport.feedbackType ||
-                feedbackReport.statusCode ||
-                `Auto-suppressed from verified correlated inbound ${feedbackReport.kind.toUpperCase()}`
-              ).slice(0, 500),
+              details: {
+                kind: feedbackReport.kind,
+                statusCode: feedbackReport.statusCode.slice(0, 64),
+                feedbackType: feedbackReport.feedbackType.slice(0, 128),
+                diagnostic: feedbackReport.diagnostic.slice(0, 500),
+                correlatedSendJobId: correlatedJob.sendJobId,
+              },
               ...(correlatedJob.transactionalAccountId
                 ? {
                     scopeType: "transactional_account",
@@ -4868,7 +4841,8 @@ export default {
                   }
                 : { scopeType: "org", scopeId: "" }),
             })
-            .catch(() => {});
+            .catch(() => null);
+          autoSuppressed = Boolean(insertResult?.inserted);
         }
 
         await idpOpsRepo
@@ -4888,7 +4862,8 @@ export default {
               authVerified: authDkimOrDmarcPassed,
               correlatedSendJobId: correlatedJob?.sendJobId ?? null,
               correlatedTransactionalAccountId: correlatedJob?.transactionalAccountId ?? null,
-              autoSuppressed: canAutoSuppress,
+              autoSuppressed,
+              existingSuppressionPreserved: canAutoSuppress && !autoSuppressed,
               quarantineReason: canAutoSuppress
                 ? null
                 : !authDkimOrDmarcPassed
@@ -5621,51 +5596,60 @@ export default {
 
       // 9. Rate-limited Out-Of-Office (OOO) auto-reply (honoring oooStartDate / oooEndDate window).
       const mailboxAddress = `${mailbox.localPart}@${mailbox.domainHostname}`.toLowerCase();
+      const rawEnvelopeSender = (message.from || "").trim().toLowerCase();
+      const envelopeSender = isValidSingleEmailAddress(rawEnvelopeSender) ? rawEnvelopeSender : "";
+      const envelopeSenderDomain = envelopeSender
+        ? envelopeSender.slice(envelopeSender.indexOf("@") + 1)
+        : "";
       if (
         mailbox.oooEnabled &&
         isWithinOooDateWindow(mailboxPrefs, Date.now()) &&
-        status !== "spam" &&
+        status === "received" &&
+        spam.verdict !== "suspicious" &&
+        spam.verdict !== "spam" &&
         !isBlockedSender &&
-        fromAddress.includes("@") &&
-        fromAddress !== mailboxAddress &&
-        !isAutomatedOrBulkInbound(fromAddress, parsed.headers) &&
+        envelopeSender &&
+        envelopeSender !== mailboxAddress &&
+        !isAutomatedOrBulkInbound(envelopeSender, parsed.headers) &&
+        hasAlignedSpfOrDkimPass(auth, fromDomain) &&
+        hasAlignedSpfOrDkimPass(auth, envelopeSenderDomain) &&
         runtimeEnv.OUTBOUND_MAIL_QUEUE
       ) {
         try {
-          const allowedOoo = await mailRepo.canSendOooReply(mailbox.id, fromAddress);
+          const allowedOoo = await mailRepo.canSendOooReply(mailbox.id, envelopeSender);
           if (allowedOoo) {
             const resolvedTransport = await resolveTransportSpecFromDb(db, runtimeEnv, [
               domainRecord?.defaultTransportId,
             ]);
             if (resolvedTransport.ok) {
-              const oooSubject =
-                mailbox.oooSubject.trim() || `Out of Office: ${subject.slice(0, 120)}`;
+              const oooSubject = mailbox.oooSubject.trim() || "Out of Office";
               const oooText =
                 mailbox.oooBody.trim() ||
                 "Thank you for your email. I am currently out of the office and will respond when I return.";
               const composedOoo = composeMimeMessage({
                 from: { name: mailbox.displayName || mailbox.localPart, address: mailboxAddress },
-                to: [fromAddress],
+                to: [envelopeSender],
                 subject: oooSubject,
                 text: oooText,
                 ...(rfcMessageId ? { inReplyTo: rfcMessageId } : {}),
                 extraHeaders: {
                   "Auto-Submitted": "auto-replied",
                   "X-Auto-Response-Suppress": "All",
+                  "X-Loop": mailboxAddress,
                 },
               });
               await runtimeEnv.OUTBOUND_MAIL_QUEUE.send({
                 type: "outbound_mail",
                 payload: {
                   from: mailboxAddress,
-                  to: [fromAddress],
+                  to: [envelopeSender],
                   subject: oooSubject,
                   text: oooText,
                   rawMime: composedOoo.raw,
                 },
                 transport: resolvedTransport.spec,
               });
-              await mailRepo.recordOooReply(mailbox.id, fromAddress);
+              await mailRepo.recordOooReply(mailbox.id, envelopeSender);
             }
           }
         } catch (err) {

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@tower/contracts": "workspace:*",
+    "tldts": "^7.6.9",
     "zod": "catalog:"
   },
   "devDependencies": {
