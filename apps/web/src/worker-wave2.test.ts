@@ -325,6 +325,22 @@ describe("worker wave2 hardening", { timeout: WORKER_TEST_TIMEOUT_MS }, () => {
   it("DMARC: verified aligned report to configured rua address is stored", async () => {
     const db = createLocalD1Database({ migrate: true });
     const world = await seedMailWorld(db, "acme.io");
+    await db
+      .prepare("UPDATE domains SET dns_audit_json = ? WHERE id = ?")
+      .bind(
+        JSON.stringify({
+          records: [
+            {
+              type: "TXT",
+              name: "_dmarc.acme.io",
+              expectedValue: "v=DMARC1; p=quarantine; rua=mailto:rua@acme.io",
+              observedValues: [],
+            },
+          ],
+        }),
+        world.domain.id,
+      )
+      .run();
     const bucket = new MemoryR2Bucket();
     const workerMod = await import("./worker.ts");
     const env = {
@@ -345,7 +361,93 @@ describe("worker wave2 hardening", { timeout: WORKER_TEST_TIMEOUT_MS }, () => {
     await workerMod.default.email(inbound.message, env);
     expect(inbound.getRejected()).toBeNull();
     expect(await dmarcRowCount(db)).toBe(1);
-    void world;
+  });
+
+  it("DMARC: unconfigured dmarc@/rua@ addresses and inactive domains are rejected; aligned SPF and multi-RUA with !size are accepted", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const world = await seedMailWorld(db, "acme.io");
+    const bucket = new MemoryR2Bucket();
+    const workerMod = await import("./worker.ts");
+    const env = {
+      TOWER_DB: db,
+      MAIL_BUCKET: bucket,
+      TOWER_ENCRYPTION_KEY: TEST_KEK,
+      TOWER_TRUSTED_AUTHSERV_ID: "mx.tower.test",
+    } as unknown as TowerEnvBindings;
+
+    // 1. Without configured rua in dns_audit_json, rua@acme.io is NOT admitted.
+    const rawUnconfigured = dmarcInboundRaw({
+      domain: "acme.io",
+      org: "Google",
+      reportId: "rpt-unconf-1",
+      to: "rua@acme.io",
+      fromDomain: "google.com",
+      authHeader: "Authentication-Results: mx.tower.test; dkim=pass header.d=google.com",
+    });
+    const inUnconf = makeInboundEmail({
+      from: "noreply@google.com",
+      to: "rua@acme.io",
+      raw: rawUnconfigured,
+    });
+    await workerMod.default.email(inUnconf.message, env);
+    expect(await dmarcRowCount(db)).toBe(0);
+
+    // 2. Configure comma-separated rua with RFC 7489 !size suffixes, but mark domain pending -> rejected.
+    await db
+      .prepare("UPDATE domains SET status = 'pending', dns_audit_json = ? WHERE id = ?")
+      .bind(
+        JSON.stringify({
+          records: [
+            {
+              type: "TXT",
+              name: "_dmarc.acme.io",
+              expectedValue:
+                "v=DMARC1; p=reject; rua=mailto:first@acme.io!10m, mailto:rua@acme.io!500k",
+              observedValues: [],
+            },
+          ],
+        }),
+        world.domain.id,
+      )
+      .run();
+    const rawInactive = dmarcInboundRaw({
+      domain: "acme.io",
+      org: "Google",
+      reportId: "rpt-inactive-1",
+      to: "rua@acme.io",
+      fromDomain: "google.com",
+      authHeader: "Authentication-Results: mx.tower.test; dkim=pass header.d=google.com",
+    });
+    const inInactive = makeInboundEmail({
+      from: "noreply@google.com",
+      to: "rua@acme.io",
+      raw: rawInactive,
+    });
+    await workerMod.default.email(inInactive.message, env);
+    expect(await dmarcRowCount(db)).toBe(0);
+
+    // 3. Re-activate domain: aligned SPF-only report to second comma-separated RUA with !500k suffix is accepted!
+    await db
+      .prepare("UPDATE domains SET status = 'active' WHERE id = ?")
+      .bind(world.domain.id)
+      .run();
+    const rawSpf = dmarcInboundRaw({
+      domain: "acme.io",
+      org: "Fastmail",
+      reportId: "rpt-spf-multi-1",
+      to: "rua@acme.io",
+      fromDomain: "fastmail.com",
+      authHeader:
+        "Authentication-Results: mx.tower.test; spf=pass smtp.mailfrom=noreply@fastmail.com",
+    });
+    const inSpf = makeInboundEmail({
+      from: "noreply@fastmail.com",
+      to: "rua@acme.io",
+      raw: rawSpf,
+    });
+    await workerMod.default.email(inSpf.message, env);
+    expect(inSpf.getRejected()).toBeNull();
+    expect(await dmarcRowCount(db)).toBe(1);
   });
 
   it("DMARC: unauthenticated report is ignored (no insert)", async () => {
@@ -992,5 +1094,243 @@ describe("worker wave2 hardening", { timeout: WORKER_TEST_TIMEOUT_MS }, () => {
     await workerMod.default.email(inbound.message, env);
     expect(inbound.getRejected()).toBeNull();
     expect(await dmarcRowCount(db)).toBe(1);
+  });
+
+  it("Inbound: forwarding never falls back to raw unsanitized message.forward when queue is unavailable", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const world = await seedMailWorld(db, "acme.io");
+    await db
+      .prepare("UPDATE mailboxes SET local_part = 'alice' WHERE id = ?")
+      .bind(world.mailbox.id)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO mailbox_forwarding (id, mailbox_id, forward_to_email, keep_copy, verified, created_at, updated_at) VALUES (?, ?, 'backup@external.org', 1, 1, ?, ?)",
+      )
+      .bind(createId("fwd"), world.mailbox.id, nowIso(), nowIso())
+      .run();
+    const workerMod = await import("./worker.ts");
+    const env = {
+      TOWER_DB: db,
+      MAIL_BUCKET: new MemoryR2Bucket(),
+      TOWER_ENCRYPTION_KEY: TEST_KEK,
+    } as unknown as TowerEnvBindings;
+    const composed = composeMimeMessage({
+      from: { name: "Sender", address: "sender@partner.org" },
+      to: ["alice@acme.io"],
+      subject: "no raw fallback",
+      text: "plain",
+      html: "<script>alert(1)</script><p>clean</p>",
+    });
+    const inbound = makeInboundEmail({
+      from: "sender@partner.org",
+      to: "alice@acme.io",
+      raw: composed.raw,
+    });
+    await workerMod.default.email(inbound.message, env);
+    expect(inbound.getForwardedTo()).toEqual([]);
+  });
+
+  it("Outbound: send-as disabled domain and inline disabled domain both fail permanently without calling transport", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const world = await seedMailWorld(db, "acme.io");
+    await world.mailRepo.createDomain({
+      hostname: "muted.example",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: false,
+    });
+    await db
+      .prepare(
+        "INSERT INTO outbound_transports (id, name, kind, config_json, is_default, enabled, data_residency_accepted, created_at, updated_at) VALUES ('tr_sa', 'Edge', 'edge_email', '{}', 1, 1, 1, ?, ?)",
+      )
+      .bind(nowIso(), nowIso())
+      .run();
+
+    // 1. DB-backed job where mailbox primary domain (acme.io) is enabled, but from_address uses disabled muted.example.
+    const msg = await world.mailRepo.insertMessage({
+      mailboxId: world.mailbox.id,
+      direction: "outbound",
+      status: "queued",
+      fromName: "Muted Alias",
+      fromAddress: "sales@muted.example",
+      to: ["rcpt@external.org"],
+      subject: "send-as disabled",
+      textBody: "hello",
+    });
+    const jobId = createId("job");
+    await db
+      .prepare(
+        "INSERT INTO mail_send_jobs (id, mailbox_id, message_id, status, transport_id, created_at, updated_at) VALUES (?, ?, ?, 'queued', 'tr_sa', ?, ?)",
+      )
+      .bind(jobId, world.mailbox.id, msg.id, nowIso(), nowIso())
+      .run();
+
+    const edgeSendCalls: unknown[] = [];
+    const workerMod = await import("./worker.ts");
+    const env = {
+      TOWER_DB: db,
+      MAIL_BUCKET: new MemoryR2Bucket(),
+      TOWER_ENCRYPTION_KEY: TEST_KEK,
+      SEND_EMAIL: {
+        async send(arg: unknown) {
+          edgeSendCalls.push(arg);
+          return { messageId: "edge-should-not-send" };
+        },
+      },
+    } as unknown as TowerEnvBindings;
+
+    const item1 = makeQueueMessage({
+      type: "outbound_mail",
+      jobId,
+      messageId: msg.id,
+      mailboxId: world.mailbox.id,
+    });
+    await workerMod.default.queue(
+      { queue: "outbound", messages: [item1.msg] } as unknown as MessageBatch,
+      env,
+    );
+    expect(edgeSendCalls).toHaveLength(0);
+    expect(item1.isAcked()).toBe(true);
+    const jobRow = (await db
+      .prepare("SELECT status FROM mail_send_jobs WHERE id = ?")
+      .bind(jobId)
+      .first()) as { status: string } | null;
+    expect(jobRow?.status).toBe("failed");
+
+    // 2. Inline payload path (used by forwarding/OOO) with disabled sender domain -> blocked!
+    const item2 = makeQueueMessage({
+      type: "outbound_mail",
+      payload: {
+        from: "no-reply@muted.example",
+        to: ["rcpt@external.org"],
+        subject: "inline disabled",
+        text: "hello",
+      },
+      transport: { kind: "edge", config: { mode: "binding" } },
+    });
+    await workerMod.default.queue(
+      { queue: "outbound", messages: [item2.msg] } as unknown as MessageBatch,
+      env,
+    );
+    expect(edgeSendCalls).toHaveLength(0);
+    expect(item2.isAcked()).toBe(true);
+  });
+
+  it("Outbound: hydrates full offloaded body from body_r2_key before dispatch and fails closed on foreign key", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const world = await seedMailWorld(db, "acme.io");
+    const bucket = new MemoryR2Bucket();
+    await db
+      .prepare(
+        "INSERT INTO outbound_transports (id, name, kind, config_json, is_default, enabled, data_residency_accepted, created_at, updated_at) VALUES ('tr_hyd', 'Edge', 'edge_email', '{}', 1, 1, 1, ?, ?)",
+      )
+      .bind(nowIso(), nowIso())
+      .run();
+
+    const fullTail = "HYDRATED_OUTBOUND_TAIL_MARKER";
+    const fullText = "z".repeat(260 * 1024) + fullTail;
+    const msgId = createId("msg");
+    const bodyKey = `mail/bodies/${world.mailbox.id}/${msgId}.json`;
+
+    const ring = await resolveKekRing({ TOWER_ENCRYPTION_KEY: TEST_KEK });
+    const dek = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const sealedDek = await sealAesGcm(
+      ring.primary as string,
+      "kek_v1",
+      dek,
+      "mailbox_dek:" + world.mailbox.id,
+    );
+    await db
+      .prepare("UPDATE mailboxes SET wrapped_dek_json = ? WHERE id = ?")
+      .bind(JSON.stringify(sealedDek), world.mailbox.id)
+      .run();
+
+    const stores = createTowerObjectStores({
+      MAIL_BUCKET: bucket,
+      ARCHIVE_BUCKET: bucket,
+      BACKUP_BUCKET: bucket,
+    });
+    await stores.mail.putEncryptedObject(
+      world.mailbox.id,
+      dek,
+      "body",
+      JSON.stringify({ v: 1, textBody: fullText, htmlBody: null }),
+      "application/json",
+      { key: bodyKey },
+    );
+
+    const queued = await world.mailRepo.createQueuedSendAtomic({
+      messageId: msgId,
+      mailboxId: world.mailbox.id,
+      fromName: "Owner",
+      fromAddress: "rua@acme.io",
+      to: ["rcpt@external.org"],
+      subject: "Big outbound",
+      textBody: fullText,
+      bodyR2Key: bodyKey,
+      transportId: "tr_hyd",
+    });
+
+    const deliveredRaw: string[] = [];
+    const workerMod = await import("./worker.ts");
+    const env = {
+      TOWER_DB: db,
+      MAIL_BUCKET: bucket,
+      TOWER_ENCRYPTION_KEY: TEST_KEK,
+      SEND_EMAIL: {
+        async send(messageArg: { raw?: string | Uint8Array; text?: string }) {
+          const decoded =
+            messageArg?.raw instanceof Uint8Array
+              ? new TextDecoder().decode(messageArg.raw)
+              : String(messageArg?.raw ?? messageArg?.text ?? "");
+          deliveredRaw.push(decoded);
+          return { messageId: "edge-hyd-1" };
+        },
+      },
+    } as unknown as TowerEnvBindings;
+
+    const item = makeQueueMessage({
+      type: "outbound_mail",
+      jobId: queued.sendJob.id,
+      messageId: queued.message.id,
+      mailboxId: world.mailbox.id,
+    });
+    await workerMod.default.queue(
+      { queue: "outbound", messages: [item.msg] } as unknown as MessageBatch,
+      env,
+    );
+    expect(item.isAcked()).toBe(true);
+    expect(deliveredRaw).toHaveLength(1);
+    expect(deliveredRaw[0]).toContain(fullTail);
+
+    // Cross-mailbox body_r2_key fails closed without dispatching.
+    const foreignSend = await world.mailRepo.createQueuedSendAtomic({
+      mailboxId: world.mailbox.id,
+      fromName: "Owner",
+      fromAddress: "rua@acme.io",
+      to: ["rcpt@external.org"],
+      subject: "Foreign body key",
+      textBody: "truncated",
+      bodyR2Key: "mail/bodies/mbx_other/msg_x.json",
+      transportId: "tr_hyd",
+    });
+    const itemForeign = makeQueueMessage({
+      type: "outbound_mail",
+      jobId: foreignSend.sendJob.id,
+      messageId: foreignSend.message.id,
+      mailboxId: world.mailbox.id,
+    });
+    await workerMod.default.queue(
+      { queue: "outbound", messages: [itemForeign.msg] } as unknown as MessageBatch,
+      env,
+    );
+    expect(deliveredRaw).toHaveLength(1);
+    expect(itemForeign.isAcked()).toBe(true);
+    const foreignJob = (await db
+      .prepare("SELECT status FROM mail_send_jobs WHERE id = ?")
+      .bind(foreignSend.sendJob.id)
+      .first()) as { status: string } | null;
+    expect(foreignJob?.status).toBe("failed");
   });
 });

@@ -26,7 +26,6 @@ import {
   generateAuditCheckpointKeypair,
   hasAlignedAuthPass,
   hasAlignedDkimOrDmarcPass,
-  hasAlignedDkimPass,
   hasAlignedSpfOrDkimPass,
   importBackupAesKey,
   isAutomatedOrBulkInbound,
@@ -81,15 +80,19 @@ import {
   createId,
   createTowerObjectStores,
   type DomainRuleRecord,
+  exceedsInlineBodyLimit,
   FileShareRepository,
   generateStorageDek,
   IdpOpsRepository,
+  isBodyOffloadR2Key,
+  isMailboxBodyR2Key,
   MailRepository,
   normalizeCollisionKey,
   nowIso,
   type PutEncryptedObjectResult,
   sanitizeDlqPayloadValue,
   type TowerEnvBindings,
+  truncateUtf8,
   WormOverwriteForbiddenError,
 } from "@tower/db";
 import { getSharedTowerApi } from "./lib/tower-api-instance.ts";
@@ -1021,62 +1024,105 @@ async function userHasInboundMailboxReadAccess(
   );
 }
 
-function configuredDmarcRuaAddresses(dnsAuditJson: string | null, hostname: string): Set<string> {
-  const host = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const addresses = new Set<string>();
-  if (host) {
-    addresses.add("dmarc@" + host);
-    addresses.add("rua@" + host);
-  }
-  if (dnsAuditJson) {
-    // Only `rua=mailto:` occurrences contribute. Do NOT admit arbitrary
-    // strings containing "@": a real dns_audit_json is a DomainDnsStatusView
-    // whose records[].observedValues hold live TXT values, so a stray
-    // observed value must not widen the accepted-report set. When present,
-    // also restrict observedValues to the record whose expectedValue carries
-    // a rua=mailto: (i.e. the configured DMARC record); expectedValue itself
-    // is always scanned because it is our configured value.
-    const addRuaMatches = (v: unknown): void => {
-      if (typeof v !== "string") return;
-      const m = /rua\s*=\s*mailto:([^;"\s]+)/gi;
-      for (const mm of v.matchAll(m)) {
-        const addr = mm[1];
-        if (addr) addresses.add(addr.trim().toLowerCase());
-      }
-    };
+function extractEmailDomainNormalized(address: string): string {
+  const trimmed = address.trim().toLowerCase();
+  const angleMatch = trimmed.match(/<([^<>]+)>/);
+  const email = (angleMatch?.[1] ?? trimmed).trim().toLowerCase();
+  const atIdx = email.lastIndexOf("@");
+  if (atIdx <= 0) return "";
+  return email.slice(atIdx + 1).replace(/\.$/, "");
+}
+
+function parseDmarcRuaUriList(rawList: string, out: Set<string>): void {
+  for (const part of rawList.split(",")) {
+    const entry = part.trim();
+    if (!/^mailto:/i.test(entry)) continue;
+    let body = entry.slice("mailto:".length).trim();
+    // Strip optional RFC 7489 size limit suffix: "!" 1*DIGIT [ "k" / "m" / "g" / "t" ]
+    body = body.replace(/!\d+[kmgt]?$/i, "").trim();
+    // Strip optional mailto query parameters (?subject=...)
+    const qIdx = body.indexOf("?");
+    if (qIdx >= 0) {
+      body = body.slice(0, qIdx).trim();
+    }
     try {
-      const parsed = JSON.parse(dnsAuditJson) as Record<string, unknown>;
-      let usedExplicit = false;
-      for (const key of ["rua", "ruaAddresses", "dmarcRua"]) {
-        if (parsed[key] !== undefined) {
-          addRuaMatches(
-            typeof parsed[key] === "string" ? (parsed[key] as string) : JSON.stringify(parsed[key]),
-          );
-          usedExplicit = true;
-        }
-      }
-      if (!usedExplicit) {
-        const records = Array.isArray(parsed.records) ? parsed.records : null;
-        if (records) {
-          for (const rec of records as Array<Record<string, unknown>>) {
-            if (!rec || typeof rec !== "object") continue;
-            const expected = typeof rec.expectedValue === "string" ? rec.expectedValue : "";
-            addRuaMatches(expected);
-            if (/rua\s*=\s*mailto:/i.test(expected)) {
-              const observed = Array.isArray(rec.observedValues) ? rec.observedValues : [];
-              for (const v of observed) addRuaMatches(v);
-            }
-          }
-        } else {
-          // No records array: scan the raw JSON text for rua=mailto: only
-          // (still no bare-@ admission).
-          addRuaMatches(dnsAuditJson);
-        }
-      }
+      body = decodeURIComponent(body);
     } catch {
-      // Malformed audit JSON contributes no configured rua addresses.
+      // Keep raw value if percent-encoding is malformed
+    }
+    const normalized = body.trim().toLowerCase();
+    if (
+      normalized.length > 0 &&
+      normalized.includes("@") &&
+      !/\s/.test(normalized) &&
+      !normalized.startsWith("@") &&
+      !normalized.endsWith("@")
+    ) {
+      out.add(normalized);
     }
   }
+}
+
+function configuredDmarcRuaAddresses(dnsAuditJson: string | null): Set<string> {
+  const addresses = new Set<string>();
+  if (!dnsAuditJson) return addresses;
+
+  // Only explicitly configured `rua=mailto:` entries contribute.
+  // Do NOT admit hardcoded default local parts (e.g. dmarc@ / rua@) or arbitrary
+  // bare "@" strings from observed DNS values.
+  const addRuaFromRecord = (v: unknown): void => {
+    if (typeof v !== "string") return;
+    const tagRe = /\brua\s*=\s*([^;"\r\n]+)/gi;
+    for (const match of v.matchAll(tagRe)) {
+      if (match[1]) {
+        parseDmarcRuaUriList(match[1], addresses);
+      }
+    }
+  };
+
+  const addExplicitRuaValue = (v: unknown): void => {
+    if (typeof v === "string") {
+      if (/\brua\s*=/i.test(v)) {
+        addRuaFromRecord(v);
+      } else {
+        parseDmarcRuaUriList(v, addresses);
+      }
+    } else if (Array.isArray(v)) {
+      for (const item of v) {
+        addExplicitRuaValue(item);
+      }
+    }
+  };
+
+  try {
+    const parsed = JSON.parse(dnsAuditJson) as Record<string, unknown>;
+    let usedExplicit = false;
+    for (const key of ["rua", "ruaAddresses", "dmarcRua"]) {
+      if (parsed[key] !== undefined) {
+        addExplicitRuaValue(parsed[key]);
+        usedExplicit = true;
+      }
+    }
+    if (!usedExplicit) {
+      const records = Array.isArray(parsed.records) ? parsed.records : null;
+      if (records) {
+        for (const rec of records as Array<Record<string, unknown>>) {
+          if (!rec || typeof rec !== "object") continue;
+          const expected = typeof rec.expectedValue === "string" ? rec.expectedValue : "";
+          addRuaFromRecord(expected);
+          if (/\brua\s*=\s*mailto:/i.test(expected)) {
+            const observed = Array.isArray(rec.observedValues) ? rec.observedValues : [];
+            for (const v of observed) addRuaFromRecord(v);
+          }
+        }
+      } else {
+        addRuaFromRecord(dnsAuditJson);
+      }
+    }
+  } catch {
+    // Malformed audit JSON contributes no configured rua addresses.
+  }
+
   return addresses;
 }
 
@@ -1696,6 +1742,7 @@ interface HydratedMailMessageRow {
   subject: string;
   text_body: string;
   html_body: string | null;
+  body_r2_key: string | null;
 }
 
 interface HydratedMailboxRow {
@@ -2216,7 +2263,7 @@ async function handleOutboundMailJob(
       env.TOWER_DB.prepare(
         `SELECT id, mailbox_id, rfc_message_id, in_reply_to, references_json,
                 from_name, from_address, to_json, cc_json, bcc_json, reply_to,
-                subject, text_body, html_body
+                subject, text_body, html_body, body_r2_key
          FROM mail_messages WHERE id = ? AND mailbox_id = ? AND status != 'deleted' LIMIT 1`,
       )
         .bind(job.messageId, job.mailboxId)
@@ -2272,7 +2319,39 @@ async function handleOutboundMailJob(
     resolvedMessageId = messageRow.id;
     resolvedMailboxId = mailboxRow.id;
     resolvedTransactionalAccountId = jobRow.transactional_account_id ?? null;
-    if (mailboxRow.domain_status !== "active" || mailboxRow.domain_outbound_enabled !== 1) {
+
+    const to = parseJsonStringArray(messageRow.to_json);
+    const cc = parseJsonStringArray(messageRow.cc_json);
+    const bcc = parseJsonStringArray(messageRow.bcc_json);
+    const references = parseJsonStringArray(messageRow.references_json);
+    const fromAddress =
+      messageRow.from_address.trim() ||
+      `${mailboxRow.local_part}@${mailboxRow.domain_hostname ?? "tower.local"}`;
+    const fromName = messageRow.from_name.trim() || mailboxRow.display_name.trim();
+
+    // Enforce outbound domain controls on the effective sender domain (covers primary and send-as).
+    const effectiveSenderDomain = extractEmailDomainNormalized(fromAddress);
+    const mailboxDomainHostname = (mailboxRow.domain_hostname ?? "").trim().toLowerCase();
+    let effectiveDomainAllowed = false;
+    if (effectiveSenderDomain && effectiveSenderDomain === mailboxDomainHostname) {
+      effectiveDomainAllowed =
+        mailboxRow.domain_status === "active" && mailboxRow.domain_outbound_enabled === 1;
+    } else if (effectiveSenderDomain) {
+      const senderDomainRow = await env.TOWER_DB.prepare(
+        "SELECT status, outbound_enabled FROM domains WHERE LOWER(hostname) = ? LIMIT 1",
+      )
+        .bind(effectiveSenderDomain)
+        .first<{ status: string; outbound_enabled: number }>();
+      if (senderDomainRow) {
+        effectiveDomainAllowed =
+          senderDomainRow.status === "active" && senderDomainRow.outbound_enabled === 1;
+      } else if (resolvedTransactionalAccountId) {
+        effectiveDomainAllowed =
+          mailboxRow.domain_status === "active" && mailboxRow.domain_outbound_enabled === 1;
+      }
+    }
+
+    if (!effectiveDomainAllowed) {
       const outcome = resolveOutboundOutcomeTransition(
         currentMailState,
         "PROVIDER_PERMANENT_ERROR",
@@ -2324,18 +2403,54 @@ async function handleOutboundMailJob(
     }
     transport = resolvedTransport.spec;
 
-    const to = parseJsonStringArray(messageRow.to_json);
-    const cc = parseJsonStringArray(messageRow.cc_json);
-    const bcc = parseJsonStringArray(messageRow.bcc_json);
-    const references = parseJsonStringArray(messageRow.references_json);
-    const fromAddress =
-      messageRow.from_address.trim() ||
-      `${mailboxRow.local_part}@${mailboxRow.domain_hostname ?? "tower.local"}`;
-    const fromName = messageRow.from_name.trim() || mailboxRow.display_name.trim();
-
-    // Hydrate & decrypt any linked mail_attachments from MAIL_BUCKET before MIME composition.
+    // Hydrate full offloaded body (if body_r2_key is set) and any linked mail_attachments from MAIL_BUCKET.
     const mailRepo = new MailRepository(env.TOWER_DB);
     const linkedAttachments = await mailRepo.listMessageAttachments(messageRow.id);
+    const hasOffloadedBody = isBodyOffloadR2Key(messageRow.body_r2_key);
+    let resolvedTextBody = messageRow.text_body;
+    let resolvedHtmlBody: string | null = messageRow.html_body;
+
+    if (hasOffloadedBody) {
+      if (!isMailboxBodyR2Key(mailboxRow.id, messageRow.body_r2_key)) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: "Offloaded message body key does not belong to sender mailbox",
+          },
+          currentAttempts,
+        );
+        if (persisted) msg.ack();
+        return;
+      }
+      if (!env.MAIL_BUCKET) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: "Body storage unavailable: MAIL_BUCKET binding is not configured",
+          },
+          currentAttempts,
+        );
+        if (persisted) msg.ack();
+        return;
+      }
+    }
+
     const hydratedAttachments: Array<{
       filename: string;
       mimeType: string;
@@ -2370,35 +2485,40 @@ async function handleOutboundMailJob(
       }
       return;
     }
-    if (linkedAttachments.length > 0 && env.MAIL_BUCKET) {
-      // Cost/DoS guard: enforce attachment count and aggregate size cap BEFORE reading/decrypting R2 blobs.
-      const totalLinkedBytes = linkedAttachments.reduce(
-        (sum, att) => sum + Math.max(0, Number(att.sizeBytes ?? 0)),
-        0,
-      );
-      if (
-        linkedAttachments.length > MAIL_LIMITS.maxAttachments ||
-        totalLinkedBytes > MAIL_LIMITS.maxTotalAttachmentsBytes
-      ) {
-        const outcome = resolveOutboundOutcomeTransition(
-          currentMailState,
-          "PROVIDER_PERMANENT_ERROR",
+
+    const needsMailboxR2Decrypt =
+      Boolean(env.MAIL_BUCKET) && (hasOffloadedBody || linkedAttachments.length > 0);
+    if (needsMailboxR2Decrypt && env.MAIL_BUCKET) {
+      if (linkedAttachments.length > 0) {
+        // Cost/DoS guard: enforce attachment count and aggregate size cap BEFORE reading/decrypting R2 blobs.
+        const totalLinkedBytes = linkedAttachments.reduce(
+          (sum, att) => sum + Math.max(0, Number(att.sizeBytes ?? 0)),
+          0,
         );
-        const persisted = await persistNonSentOutcomeOrRetry(
-          msg,
-          env.TOWER_DB,
-          { jobId: job.jobId, messageId: resolvedMessageId },
-          {
-            jobStatus: outcome.jobStatus as "failed",
-            messageStatus: outcome.messageStatus as "failed",
-            lastError: `Outbound attachments exceed limits (${linkedAttachments.length} files, ${totalLinkedBytes} bytes)`,
-          },
-          currentAttempts,
-        );
-        if (persisted) {
-          msg.ack();
+        if (
+          linkedAttachments.length > MAIL_LIMITS.maxAttachments ||
+          totalLinkedBytes > MAIL_LIMITS.maxTotalAttachmentsBytes
+        ) {
+          const outcome = resolveOutboundOutcomeTransition(
+            currentMailState,
+            "PROVIDER_PERMANENT_ERROR",
+          );
+          const persisted = await persistNonSentOutcomeOrRetry(
+            msg,
+            env.TOWER_DB,
+            { jobId: job.jobId, messageId: resolvedMessageId },
+            {
+              jobStatus: outcome.jobStatus as "failed",
+              messageStatus: outcome.messageStatus as "failed",
+              lastError: `Outbound attachments exceed limits (${linkedAttachments.length} files, ${totalLinkedBytes} bytes)`,
+            },
+            currentAttempts,
+          );
+          if (persisted) {
+            msg.ack();
+          }
+          return;
         }
-        return;
       }
 
       const kekRing = await resolveDeploymentKekRing(env);
@@ -2414,7 +2534,7 @@ async function handleOutboundMailJob(
           {
             jobStatus: outcome.jobStatus as "failed",
             messageStatus: outcome.messageStatus as "failed",
-            lastError: "Deployment encryption key not configured to decrypt outbound attachments",
+            lastError: "Deployment encryption key not configured to decrypt outbound mail content",
           },
           currentAttempts,
         );
@@ -2462,6 +2582,46 @@ async function handleOutboundMailJob(
         ARCHIVE_BUCKET: env.ARCHIVE_BUCKET ?? env.MAIL_BUCKET,
         BACKUP_BUCKET: env.BACKUP_BUCKET ?? env.MAIL_BUCKET,
       });
+
+      if (hasOffloadedBody && messageRow.body_r2_key) {
+        try {
+          const decryptedBody = await stores.mail.getEncryptedObject(
+            mailboxRow.id,
+            dekB64,
+            "body",
+            messageRow.body_r2_key,
+          );
+          const parsedBody = JSON.parse(textDecoder.decode(decryptedBody.bytes)) as {
+            textBody?: unknown;
+            htmlBody?: unknown;
+          };
+          if (typeof parsedBody.textBody !== "string") {
+            throw new Error("Offloaded body payload missing textBody");
+          }
+          resolvedTextBody = parsedBody.textBody;
+          resolvedHtmlBody = typeof parsedBody.htmlBody === "string" ? parsedBody.htmlBody : null;
+        } catch (err) {
+          const outcome = resolveOutboundOutcomeTransition(
+            currentMailState,
+            "PROVIDER_PERMANENT_ERROR",
+          );
+          const persisted = await persistNonSentOutcomeOrRetry(
+            msg,
+            env.TOWER_DB,
+            { jobId: job.jobId, messageId: resolvedMessageId },
+            {
+              jobStatus: outcome.jobStatus as "failed",
+              messageStatus: outcome.messageStatus as "failed",
+              lastError:
+                "Body hydrate failed: " +
+                (err instanceof Error ? err.message.slice(0, 200) : "Decrypt failed"),
+            },
+            currentAttempts,
+          );
+          if (persisted) msg.ack();
+          return;
+        }
+      }
 
       for (const att of linkedAttachments) {
         try {
@@ -2532,8 +2692,8 @@ async function handleOutboundMailJob(
           to: recipients.to,
           ...(recipients.cc.length > 0 ? { cc: recipients.cc } : {}),
           subject: messageRow.subject,
-          text: messageRow.text_body,
-          ...(messageRow.html_body ? { html: messageRow.html_body } : {}),
+          text: resolvedTextBody,
+          ...(resolvedHtmlBody ? { html: resolvedHtmlBody } : {}),
           ...(messageRow.in_reply_to ? { inReplyTo: messageRow.in_reply_to } : {}),
           ...(references.length > 0 ? { references } : {}),
           ...(messageRow.rfc_message_id ? { messageId: messageRow.rfc_message_id } : {}),
@@ -2560,8 +2720,8 @@ async function handleOutboundMailJob(
         bcc: recipients.bcc,
         ...(messageRow.reply_to ? { replyTo: messageRow.reply_to } : {}),
         subject: messageRow.subject,
-        text: messageRow.text_body,
-        ...(messageRow.html_body ? { html: messageRow.html_body } : {}),
+        text: resolvedTextBody,
+        ...(resolvedHtmlBody ? { html: resolvedHtmlBody } : {}),
         ...(messageRow.rfc_message_id ? { messageId: messageRow.rfc_message_id } : {}),
         ...(messageRow.in_reply_to ? { inReplyTo: messageRow.in_reply_to } : {}),
         references,
@@ -2586,12 +2746,12 @@ async function handleOutboundMailJob(
       ...(bcc.length > 0 ? { bcc } : {}),
       ...(messageRow.reply_to ? { replyTo: messageRow.reply_to } : {}),
       subject: messageRow.subject,
-      text: messageRow.text_body,
-      ...(messageRow.html_body ? { html: messageRow.html_body } : {}),
+      text: resolvedTextBody,
+      ...(resolvedHtmlBody ? { html: resolvedHtmlBody } : {}),
       ...(jobRow.idempotency_key ? { idempotencyKey: jobRow.idempotency_key } : {}),
     };
   } else {
-    // Legacy inline payload path (kept for backwards compatibility with direct unit tests)
+    // Inline payload path (used by forwarding, OOO, and direct unit tests)
     payload = job.payload;
     transport = job.transport;
 
@@ -2652,6 +2812,51 @@ async function handleOutboundMailJob(
           }),
         );
         msg.retry({ delaySeconds: clampRetryDelay(computeBackoffSeconds(msg.attempts)) });
+        return;
+      }
+    }
+
+    // Enforce outbound domain controls on the effective sender domain for inline payloads (forwarding/OOO).
+    if (env.TOWER_DB) {
+      const inlineSenderDomain = extractEmailDomainNormalized(payload.from);
+      const inlineDomainRow = inlineSenderDomain
+        ? await env.TOWER_DB.prepare(
+            "SELECT status, outbound_enabled FROM domains WHERE LOWER(hostname) = ? LIMIT 1",
+          )
+            .bind(inlineSenderDomain)
+            .first<{ status: string; outbound_enabled: number }>()
+        : null;
+      let inlineDomainBlocked = false;
+      if (inlineDomainRow) {
+        inlineDomainBlocked =
+          inlineDomainRow.status !== "active" || inlineDomainRow.outbound_enabled !== 1;
+      } else {
+        const anyDomainRow = await env.TOWER_DB.prepare(
+          "SELECT 1 AS has_row FROM domains LIMIT 1",
+        ).first<{ has_row: number }>();
+        if (anyDomainRow) {
+          inlineDomainBlocked = true;
+        }
+      }
+      if (inlineDomainBlocked) {
+        const outcome = resolveOutboundOutcomeTransition(
+          currentMailState,
+          "PROVIDER_PERMANENT_ERROR",
+        );
+        const persisted = await persistNonSentOutcomeOrRetry(
+          msg,
+          env.TOWER_DB,
+          { jobId: job.jobId, messageId: resolvedMessageId },
+          {
+            jobStatus: outcome.jobStatus as "failed",
+            messageStatus: outcome.messageStatus as "failed",
+            lastError: "Sending domain is inactive or outbound disabled",
+          },
+          currentAttempts,
+        );
+        if (persisted) {
+          msg.ack();
+        }
         return;
       }
     }
@@ -4817,7 +5022,10 @@ export default {
       }
 
       let forwarded = false;
-      if (runtimeEnv.OUTBOUND_MAIL_QUEUE) {
+      const forwardDomainAllowed = Boolean(
+        domainRecord && domainRecord.status === "active" && domainRecord.outboundEnabled,
+      );
+      if (forwardDomainAllowed && runtimeEnv.OUTBOUND_MAIL_QUEUE) {
         try {
           const resolvedTransport = await resolveTransportSpecFromDb(db, runtimeEnv, [
             domainRecord?.defaultTransportId,
@@ -4828,14 +5036,23 @@ export default {
               ? subject
               : `Fwd: ${subject}`;
             const fwdText = `Forwarded message from ${fromAddress || "unknown"} to ${recipientTrimmed}:\n\n${textBody}`;
+            let sanitizedForwardHtml: string | undefined;
+            if (sanitized?.html) {
+              try {
+                sanitizedForwardHtml = sanitizeEmailHtml(sanitized.html).html;
+              } catch {
+                // Fall back to plain text only; never forward raw unsanitized HTML.
+                sanitizedForwardHtml = undefined;
+              }
+            }
             const composedForward = composeMimeMessage({
               from: { name: fromName || "Tower Mail Forwarder", address: forwardFrom },
               to: [normalizedDest],
               ...(fromAddress.includes("@") ? { replyTo: fromAddress } : {}),
               subject: fwdSubject,
               text: fwdText,
-              // Sanitized HTML only: never forward raw parsed.html (see sanitizeEmailHtml allowlist).
-              ...(sanitized?.html ? { html: sanitized.html } : {}),
+              // Sanitized HTML only: never forward raw HTML/MIME (allowlist sanitizer).
+              ...(sanitizedForwardHtml ? { html: sanitizedForwardHtml } : {}),
               extraHeaders: {
                 "Auto-Submitted": "auto-forwarded",
                 "X-Tower-Forwarded": "1",
@@ -4848,8 +5065,8 @@ export default {
                 to: [normalizedDest],
                 subject: fwdSubject,
                 text: fwdText,
-                // Sanitized HTML only: never forward raw parsed.html (see sanitizeEmailHtml allowlist).
-                ...(sanitized?.html ? { html: sanitized.html } : {}),
+                // Sanitized HTML only: never forward raw HTML/MIME (allowlist sanitizer).
+                ...(sanitizedForwardHtml ? { html: sanitizedForwardHtml } : {}),
                 rawMime: composedForward.raw,
               },
               transport: resolvedTransport.spec,
@@ -4863,22 +5080,6 @@ export default {
               recipient: recipientTrimmed,
               forwardTarget: normalizedDest,
               error: err instanceof Error ? err.message.slice(0, 200) : "Forward enqueue failed",
-            }),
-          );
-        }
-      }
-      if (!forwarded && typeof message.forward === "function") {
-        try {
-          // Native fallback forwards the raw message as-is; preferred path above uses sanitized HTML.
-          await message.forward(normalizedDest);
-          forwarded = true;
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              event: `${logEventPrefix}_native_error`,
-              recipient: recipientTrimmed,
-              forwardTarget: normalizedDest,
-              error: err instanceof Error ? err.message.slice(0, 200) : "Native forward failed",
             }),
           );
         }
@@ -5191,15 +5392,17 @@ export default {
         const report = parseDmarcAggregateXml(xmlText);
         const reportDomain = report.domain.trim().toLowerCase();
         const configuredDomain = await mailRepo.getDomainByHostname(reportDomain).catch(() => null);
-        const ruaAddresses = configuredDomain
-          ? configuredDmarcRuaAddresses(configuredDomain.dnsAuditJson, configuredDomain.hostname)
-          : new Set<string>();
+        const ruaAddresses =
+          configuredDomain && configuredDomain.status === "active"
+            ? configuredDmarcRuaAddresses(configuredDomain.dnsAuditJson)
+            : new Set<string>();
         const recipientNormalized = recipientTrimmed.trim().toLowerCase();
         const fromDomainForDmarc = fromAddress.includes("@") ? fromAddress.split("@")[1] : "";
         if (
           !configuredDomain ||
+          configuredDomain.status !== "active" ||
           !ruaAddresses.has(recipientNormalized) ||
-          !hasAlignedDkimPass(auth, fromDomainForDmarc)
+          !hasAlignedSpfOrDkimPass(auth, fromDomainForDmarc)
         ) {
           continue;
         }
@@ -5571,6 +5774,11 @@ export default {
         sha256: string;
       }> = [];
 
+      if (!runtimeEnv.MAIL_BUCKET && exceedsInlineBodyLimit(textBody, sanitized?.html ?? null)) {
+        message.setReject("451 4.3.0 Mail body storage unavailable");
+        return;
+      }
+
       if (runtimeEnv.MAIL_BUCKET) {
         if (kekRing.keys.length === 0) {
           message.setReject("451 4.3.0 Mail encryption key not configured");
@@ -5674,14 +5882,11 @@ export default {
       }
 
       try {
-        const capInlineBody = (v: string | null): string | null => {
-          if (v === null) return null;
-          const enc = new TextEncoder().encode(v);
-          if (enc.byteLength <= MAIL_LIMITS.maxInlineBodyBytes) return v;
-          return new TextDecoder("utf-8", { fatal: false }).decode(
-            enc.subarray(0, MAIL_LIMITS.maxInlineBodyBytes),
-          );
-        };
+        const cappedInboundText = truncateUtf8(textBody, MAIL_LIMITS.maxInlineBodyBytes);
+        const cappedInboundHtml =
+          sanitized?.html !== undefined && sanitized?.html !== null
+            ? truncateUtf8(sanitized.html, MAIL_LIMITS.maxInlineBodyBytes)
+            : null;
         const insertedMsg = await mailRepo.insertMessage({
           id: messageId,
           mailboxId: mailbox.id,
@@ -5698,8 +5903,8 @@ export default {
           cc: ccList,
           replyTo: parsed.replyTo[0]?.address ?? null,
           subject,
-          textBody: capInlineBody(textBody) ?? "",
-          htmlBody: capInlineBody(sanitized?.html ?? null),
+          textBody: cappedInboundText,
+          htmlBody: cappedInboundHtml,
           hasRemoteImages: sanitized?.hasRemoteImages ?? false,
           read: false,
           spamScore: spam.score,
@@ -5707,6 +5912,7 @@ export default {
           spamReasons,
           listUnsubscribe,
           bodyR2Key: storedRaw?.key ?? null,
+          sizeBytes: rawBytes.byteLength,
           authSpf: normalizeAuthStatus(auth.spf),
           authDkim: normalizeAuthStatus(auth.dkim),
           authDmarc: normalizeAuthStatus(auth.dmarc),
@@ -5734,14 +5940,14 @@ export default {
           });
         }
 
-        // 3 (cont). Increment mailbox storage_used_bytes.
-        const addedBytes = rawBytes.byteLength + totalAttachmentBytes;
-        if (addedBytes > 0) {
+        // 3 (cont). Increment mailbox storage_used_bytes for inbound attachments
+        // (rawBytes.byteLength was already charged atomically inside mailRepo.insertMessage).
+        if (totalAttachmentBytes > 0) {
           await db
             .prepare(
               "UPDATE mailboxes SET storage_used_bytes = storage_used_bytes + ?, updated_at = ? WHERE id = ?",
             )
-            .bind(addedBytes, nowIso(), mailbox.id)
+            .bind(totalAttachmentBytes, nowIso(), mailbox.id)
             .run();
         }
       } catch (err) {
@@ -5779,8 +5985,16 @@ export default {
       const envelopeSenderDomain = envelopeSender
         ? envelopeSender.slice(envelopeSender.indexOf("@") + 1)
         : "";
+      const oooSenderDomain =
+        mailbox.domainHostname.trim().toLowerCase() === recipientDomain
+          ? domainRecord
+          : await mailRepo.getDomainByHostname(mailbox.domainHostname).catch(() => null);
+      const oooDomainAllowed = Boolean(
+        oooSenderDomain && oooSenderDomain.status === "active" && oooSenderDomain.outboundEnabled,
+      );
       if (
         mailbox.oooEnabled &&
+        oooDomainAllowed &&
         isWithinOooDateWindow(mailboxPrefs, Date.now()) &&
         status === "received" &&
         spam.verdict !== "suspicious" &&

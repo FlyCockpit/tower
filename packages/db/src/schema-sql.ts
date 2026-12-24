@@ -1916,6 +1916,18 @@ CREATE INDEX IF NOT EXISTS idx_file_shares_user ON file_shares(created_by_user_i
 CREATE INDEX IF NOT EXISTS idx_file_shares_expires ON file_shares(expires_at, r2_deleted_at);
 `;
 
+export const RETENTION_INDEXES_AND_DRAFT_BODIES_MIGRATION_SQL = `-- FlyCockpit/tower Core Migration 0007
+-- Retention pruning timestamp indexes and draft body R2 offload column.
+
+CREATE INDEX IF NOT EXISTS idx_provider_feedback_events_received
+  ON provider_feedback_events(received_at);
+
+CREATE INDEX IF NOT EXISTS idx_mail_soft_bounces_recorded
+  ON mail_soft_bounces(recorded_at);
+
+ALTER TABLE mail_drafts ADD COLUMN body_r2_key TEXT;
+`;
+
 /** Backward-compatible alias for `INITIAL_SCHEMA_SQL`. */
 export const INITIAL_MIGRATION_SQL = INITIAL_SCHEMA_SQL;
 
@@ -1949,6 +1961,11 @@ export const CORE_MIGRATIONS: readonly MigrationEntry[] = [
     track: "core",
     filename: "0006_chat_media_and_file_shares.sql",
     sql: CHAT_MEDIA_AND_FILE_SHARES_MIGRATION_SQL,
+  },
+  {
+    track: "core",
+    filename: "0007_retention_indexes_and_draft_bodies.sql",
+    sql: RETENTION_INDEXES_AND_DRAFT_BODIES_MIGRATION_SQL,
   },
 ];
 

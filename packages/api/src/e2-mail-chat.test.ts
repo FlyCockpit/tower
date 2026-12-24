@@ -1227,10 +1227,11 @@ describe("Lane E2: Mail, Legal Hold, DLP, Contacts, Chat & Agents Parity", () =>
     const primaryDom = (await mailRepo.listDomains())[0];
     if (!primaryDom) throw new Error("expected primary domain");
 
-    // Create a second active domain
+    // Create a second active outbound-enabled domain
     const dom2 = await mailRepo.createDomain({
       hostname: "mirror.tower.test",
       status: "active",
+      outboundEnabled: true,
     });
 
     // Domain rule create + PATCH

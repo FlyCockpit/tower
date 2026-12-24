@@ -21,6 +21,7 @@ const MIN_CIPHERTEXT_BYTES = MAGIC_HEADER.length + IV_LENGTH_BYTES + GCM_TAG_LEN
 
 export type EncryptedObjectKind =
   | "raw_mime"
+  | "body"
   | "attachment"
   | "draft"
   | "ics"
@@ -30,6 +31,39 @@ export type EncryptedObjectKind =
   | "chat_media"
   | "compliance_archive"
   | "backup";
+
+export function buildMessageBodyR2Key(
+  mailboxId: string,
+  entityId: string,
+  versionId?: string,
+): string {
+  if (versionId) {
+    return `mail/bodies/${mailboxId}/${entityId}/${versionId}.json`;
+  }
+  return `mail/bodies/${mailboxId}/${entityId}.json`;
+}
+
+export function buildDraftBodyR2Key(mailboxId: string, draftId: string, versionId: string): string {
+  return buildMessageBodyR2Key(mailboxId, draftId, versionId);
+}
+
+export function isBodyOffloadR2Key(key: string | null | undefined): key is string {
+  return typeof key === "string" && key.startsWith("mail/bodies/");
+}
+
+export function isMailboxBodyR2Key(
+  mailboxId: string,
+  key: string | null | undefined,
+): key is string {
+  return (
+    typeof key === "string" &&
+    mailboxId.length > 0 &&
+    !mailboxId.includes("/") &&
+    key.startsWith(`mail/bodies/${mailboxId}/`) &&
+    !key.includes("..") &&
+    key.endsWith(".json")
+  );
+}
 
 export type StorageNamespace = "mail" | "archive" | "backup";
 

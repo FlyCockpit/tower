@@ -1,12 +1,11 @@
 import {
-  AttachmentBindingError,
   createLocalD1Database,
   DraftLimitExceededError,
   MailRepository,
   MemoryR2Bucket,
   seedDemoWorkspace,
 } from "@tower/db";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createTowerApi } from "./index.ts";
 
 const BASE = "https://tower.example.com";
@@ -59,72 +58,83 @@ async function fillDraftsToCap(
   await db.batch(stmts);
 }
 
-describe("mail send attachment binding fence + draft cap contract", () => {
-  it("queued send: bind failure returns 422 ATTACHMENT_BINDING_FAILED and fences job+message to failed", async () => {
+describe("mail send atomic attachment binding + draft cap contract", () => {
+  it("queued send: conflicting attachment fails atomically with 422 ATTACHMENT_BINDING_FAILED and commits zero queued jobs", async () => {
     const { db, api, mailRepo, mailboxId } = await setupEnv();
-    const staged = await stageUpload(mailRepo, mailboxId, "uploads/fence-queued.txt", "fence.txt");
+    const staged = await stageUpload(mailRepo, mailboxId, "uploads/atomic-queued.txt", "file.txt");
 
-    const spy = vi
-      .spyOn(mailRepo, "bindUploadedAttachmentsToMessage")
-      .mockRejectedValueOnce(new AttachmentBindingError(1, 0));
-
-    // Repositories are constructed per-request inside the runtime; patch the class
-    // prototype instead so the handler path observes the injected failure.
-    spy.mockRestore();
-    const protoSpy = vi
-      .spyOn(MailRepository.prototype, "bindUploadedAttachmentsToMessage")
-      .mockRejectedValueOnce(new AttachmentBindingError(1, 0));
-
-    const res = await api.request(BASE + "/api/v1/mail/messages/send", {
+    // First send atomically commits and binds the staged attachment.
+    const first = await api.request(BASE + "/api/v1/mail/messages/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": "fence-queued-1" },
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "atomic-first-1" },
       body: JSON.stringify({
         mailboxId,
         to: ["peer@example.org"],
-        subject: "Fence queued",
+        subject: "First send",
         text: "body",
         attachmentIds: [staged.id],
       }),
     });
-    protoSpy.mockRestore();
+    expect(first.status).toBe(201);
+    const firstJson = (await first.json()) as { messageId: string };
+    expect((await mailRepo.listMessageAttachments(firstJson.messageId)).map((a) => a.id)).toEqual([
+      staged.id,
+    ]);
+
+    // Second send reusing the same attachment already bound to an active queued message
+    // fails atomically inside the D1 batch with 422 and commits zero message/job rows.
+    const res = await api.request(BASE + "/api/v1/mail/messages/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "atomic-conflict-2" },
+      body: JSON.stringify({
+        mailboxId,
+        to: ["peer@example.org"],
+        subject: "Atomic conflict send",
+        text: "body",
+        attachmentIds: [staged.id],
+      }),
+    });
 
     expect(res.status).toBe(422);
     const body = (await res.json()) as { code?: string; requestedCount?: number };
     expect(body.code).toBe("ATTACHMENT_BINDING_FAILED");
     expect(body.requestedCount).toBe(1);
 
-    const msgRow = await db
+    const conflictMsg = await db
       .prepare("SELECT id, status FROM mail_messages WHERE mailbox_id = ? AND subject = ?")
-      .bind(mailboxId, "Fence queued")
+      .bind(mailboxId, "Atomic conflict send")
       .first<{ id: string; status: string }>();
-    expect(msgRow?.status).toBe("failed");
+    expect(conflictMsg).toBeNull();
 
-    const jobRow = await db
-      .prepare("SELECT status, last_error FROM mail_send_jobs WHERE message_id = ?")
-      .bind(msgRow?.id)
-      .first<{ status: string; last_error: string | null }>();
-    expect(jobRow?.status).toBe("failed");
-    expect(jobRow?.last_error).toContain("Attachment binding failed");
+    const conflictJob = await db
+      .prepare("SELECT id, status FROM mail_send_jobs WHERE idempotency_key = ?")
+      .bind("atomic-conflict-2")
+      .first<{ id: string; status: string }>();
+    expect(conflictJob).toBeNull();
 
-    // Retry with the same idempotency key replays the stored response; the fenced
-    // failed job must remain non-sendable (never queued again).
+    // First message's attachment remains intact.
+    expect((await mailRepo.listMessageAttachments(firstJson.messageId)).map((a) => a.id)).toEqual([
+      staged.id,
+    ]);
+
+    // Retrying the conflicting request still returns 422 and never queues a job.
     const retry = await api.request(BASE + "/api/v1/mail/messages/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": "fence-queued-1" },
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "atomic-conflict-2" },
       body: JSON.stringify({
         mailboxId,
         to: ["peer@example.org"],
-        subject: "Fence queued",
+        subject: "Atomic conflict send",
         text: "body",
         attachmentIds: [staged.id],
       }),
     });
-    expect([200, 201, 202, 409, 422]).toContain(retry.status);
+    expect(retry.status).toBe(422);
     const jobAfter = await db
-      .prepare("SELECT status FROM mail_send_jobs WHERE message_id = ?")
-      .bind(msgRow?.id)
-      .first<{ status: string }>();
-    expect(jobAfter?.status).not.toBe("queued");
+      .prepare("SELECT id FROM mail_send_jobs WHERE idempotency_key = ?")
+      .bind("atomic-conflict-2")
+      .first();
+    expect(jobAfter).toBeNull();
   });
 
   it("draft cap: POST /api/v1/mail/drafts at 500 returns 507 DRAFT_LIMIT_EXCEEDED; updating existing still works", async () => {

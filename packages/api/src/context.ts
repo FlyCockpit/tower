@@ -565,6 +565,11 @@ export class TowerRuntime {
     return this.#hasMailboxPreferencesColumn;
   }
 
+  hasConfiguredMailBucket(): boolean {
+    const env = this.getEnv();
+    return Boolean(this.#options.buckets?.MAIL_BUCKET ?? env.MAIL_BUCKET);
+  }
+
   getRawMailBucket(): R2Bucket {
     const env = this.getEnv();
     const configured = this.#options.buckets?.MAIL_BUCKET ?? env.MAIL_BUCKET;

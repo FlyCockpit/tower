@@ -162,6 +162,12 @@ import {
 } from "../context.ts";
 import { buildMemoryFallbackWorkspace } from "../fallback-preview.ts";
 import { enforceAppPolicyForActor, serializeIdpAppView } from "./idp-scim.ts";
+import {
+  BodyStorageUnavailableError,
+  checkOutboundSenderDomainAllowed,
+  cleanupUnreferencedBodyKey,
+  offloadBodyToR2IfNeeded,
+} from "./mail-body-storage.ts";
 
 const createDlpPolicyBodySchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -3390,7 +3396,10 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     }
 
     const domain = await repos.mail.getDomainById(senderMailbox.domainId);
-    const organizerEmail = `${senderMailbox.localPart}@${domain?.hostname ?? "tower.local"}`;
+    if (!domain || domain.status !== "active" || !domain.outboundEnabled) {
+      return { imipEnqueued: 0, invitationsSkippedReason: "domain_outbound_disabled" };
+    }
+    const organizerEmail = `${senderMailbox.localPart}@${domain.hostname}`;
     let origin = "";
     try {
       origin = new URL(c.req.url).origin;
@@ -6037,6 +6046,21 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       );
     }
 
+    const anchorMailbox = await repos.mail.getMailboxById(anchorMailboxId);
+    const txDomainCheck = await checkOutboundSenderDomainAllowed(repos, normalizedFrom, {
+      fallbackMailboxDomainId: anchorMailbox?.domainId,
+      allowFallbackWhenDomainUnconfigured: true,
+    });
+    if (!txDomainCheck.allowed) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this sender domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
+    }
+
     // Resolve transport override
     const allTransports = await repos.ops.listOutboundTransports();
     const selectedTransport =
@@ -6195,9 +6219,40 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       reservedLog = quotaReservation.log;
     }
 
+    const preTxMessageId = createId("msg");
+    let txBodyR2Key: string | null = null;
+    let txBodyUploaded = false;
+    try {
+      const offload = await offloadBodyToR2IfNeeded(
+        runtime,
+        repos,
+        anchorMailboxId,
+        preTxMessageId,
+        parsed.data.text ?? "",
+        parsed.data.html ?? null,
+      );
+      txBodyR2Key = offload.bodyR2Key;
+      txBodyUploaded = offload.uploaded;
+    } catch (err) {
+      if (reservedLog) {
+        await repos.ops
+          .releaseTransactionalQuotaReservation(
+            account.id,
+            reservedLog.id,
+            acceptedRecipients.length,
+          )
+          .catch(() => {});
+      }
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+
     let queued: Awaited<ReturnType<typeof repos.mail.createQueuedSendAtomic>>;
     try {
       queued = await repos.mail.createQueuedSendAtomic({
+        messageId: preTxMessageId,
         mailboxId: anchorMailboxId,
         fromName: parsed.data.fromName ?? account.name,
         fromAddress: normalizedFrom,
@@ -6208,6 +6263,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         subject: parsed.data.subject,
         textBody: parsed.data.text ?? "",
         htmlBody: parsed.data.html ?? null,
+        bodyR2Key: txBodyR2Key,
         transportId: selectedTransport?.id ?? account.transportId ?? null,
         idempotencyKey: scopedIdempotencyKey,
         sendRateLimit: {
@@ -6218,6 +6274,9 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         },
       });
     } catch (err) {
+      if (txBodyUploaded && txBodyR2Key) {
+        await cleanupUnreferencedBodyKey(runtime, repos, txBodyR2Key, "tx_send_rollback");
+      }
       if (reservedLog) {
         await repos.ops
           .releaseTransactionalQuotaReservation(
@@ -6233,6 +6292,10 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         });
       }
       throw err;
+    }
+
+    if (queued.replayed && txBodyUploaded && txBodyR2Key && queued.message.id !== preTxMessageId) {
+      await cleanupUnreferencedBodyKey(runtime, repos, txBodyR2Key, "tx_send_replay_unused");
     }
 
     if (queued.replayed && reservedLog) {

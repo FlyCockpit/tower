@@ -84,15 +84,43 @@ export class DraftLimitExceededError extends Error {
 }
 
 const MAX_DRAFTS_PER_MAILBOX = 500;
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 
-function truncateUtf8(value: string, maxBytes: number): string {
-  if (Number.isNaN(maxBytes) || maxBytes === 0) return "";
-  const encoder = new TextEncoder();
-  const byteLength = encoder.encode(value).byteLength;
-  if (byteLength <= maxBytes) return value;
-  const decoder = new TextDecoder();
-  const bytes = encoder.encode(value).subarray(0, maxBytes);
-  return decoder.decode(bytes).replace(/�+$/, "");
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
+  const limit = Math.floor(maxBytes);
+  const bytes = utf8Encoder.encode(value);
+  if (bytes.byteLength <= limit) return value;
+  let end = limit;
+  // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a code point.
+  if (end < bytes.byteLength && ((bytes[end] ?? 0) & 0xc0) === 0x80) {
+    while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) {
+      end -= 1;
+    }
+  }
+  return utf8Decoder.decode(bytes.subarray(0, end));
+}
+
+export function exceedsInlineBodyLimit(
+  textBody: string,
+  htmlBody?: string | null,
+  maxBytes: number = MAIL_LIMITS.maxInlineBodyBytes,
+): boolean {
+  if (utf8ByteLength(textBody) > maxBytes) return true;
+  if (htmlBody !== undefined && htmlBody !== null && utf8ByteLength(htmlBody) > maxBytes) {
+    return true;
+  }
+  return false;
+}
+
+function isAttachmentBindingConstraintError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /NOT NULL constraint failed:\s*mail_attachments\.message_id/i.test(message);
 }
 
 export class LegalHoldActiveError extends Error {
@@ -498,6 +526,8 @@ export interface CreateQueuedSendAtomicInput {
   snippet?: string;
   textBody: string;
   htmlBody?: string | null;
+  bodyR2Key?: string | null;
+  attachmentIds?: string[];
   hasRemoteImages?: boolean;
   scheduledAt?: string | null;
   transportId?: string | null;
@@ -514,6 +544,7 @@ export interface CreateQueuedSendAtomicInput {
 export interface CreateQueuedSendAtomicResult {
   message: MailMessageRecord;
   sendJob: MailSendJobRecord;
+  boundAttachments?: MailAttachmentRecord[];
   replayed: boolean;
   responseJson: string | null;
 }
@@ -542,6 +573,8 @@ export interface CreateHeldDlpSendAtomicInput {
   snippet?: string;
   textBody: string;
   htmlBody?: string | null;
+  bodyR2Key?: string | null;
+  attachmentIds?: string[];
   hasRemoteImages?: boolean;
   scheduledAt?: string | null;
   transportId?: string | null;
@@ -563,6 +596,7 @@ export interface CreateHeldDlpSendAtomicResult {
   message: MailMessageRecord;
   sendJob: MailSendJobRecord;
   review: DlpReviewRecord | null;
+  boundAttachments?: MailAttachmentRecord[];
   replayed: boolean;
   responseJson: string | null;
 }
@@ -644,6 +678,7 @@ export interface DraftRecord {
   subject: string;
   textBody: string;
   htmlBody: string | null;
+  bodyR2Key: string | null;
   inReplyTo: string | null;
   references: string[];
   attachmentIds: string[];
@@ -982,6 +1017,7 @@ interface RawDraftRow {
   subject: string;
   text_body: string;
   html_body: string | null;
+  body_r2_key?: string | null;
   in_reply_to: string | null;
   references_json: string;
   attachment_ids_json: string;
@@ -1146,6 +1182,7 @@ function mapDraft(row: RawDraftRow): DraftRecord {
     subject: row.subject,
     textBody: row.text_body,
     htmlBody: row.html_body,
+    bodyR2Key: row.body_r2_key ?? null,
     inReplyTo: row.in_reply_to,
     references: parseJson<string[]>(row.references_json, []),
     attachmentIds: parseJson<string[]>(row.attachment_ids_json, []),
@@ -2302,11 +2339,12 @@ export class MailRepository {
     const visitedListIds = new Set<string>();
     const rawMailboxValues = new Set<string>();
     const rawEmailCandidates = new Set<string>();
+    let rawMemberCapHit = false;
 
     let frontier: LoadedListWithMembers[] = [rootEntry];
     for (let depth = 0; depth <= MAX_DEPTH && frontier.length > 0; depth++) {
       const nextListIdOrKeyCandidates = new Set<string>();
-      const currentEmailMembers: Array<{ lowerEmail: string; key: string }> = [];
+      const currentEmailMembers = new Map<string, { lowerEmail: string; key: string }>();
 
       for (const entry of frontier) {
         if (visitedListIds.has(entry.list.id)) continue;
@@ -2314,12 +2352,6 @@ export class MailRepository {
         visitedListIds.add(entry.list.id);
 
         for (const member of entry.members) {
-          if (
-            rawMailboxValues.size + rawEmailCandidates.size + currentEmailMembers.length >=
-            MAX_RECIPIENTS * 4
-          ) {
-            break;
-          }
           const type = member.member_type.trim().toLowerCase();
           const rawVal = member.member_value.trim();
           if (!rawVal) continue;
@@ -2333,17 +2365,36 @@ export class MailRepository {
           }
 
           if (type === "mailbox") {
+            if (rawMailboxValues.has(rawVal)) continue;
+            if (
+              rawMailboxValues.size + rawEmailCandidates.size + currentEmailMembers.size >=
+              MAX_RECIPIENTS * 4
+            ) {
+              rawMemberCapHit = true;
+              break;
+            }
             rawMailboxValues.add(rawVal);
             continue;
           }
 
           const lowerEmail = rawVal.toLowerCase();
           const key = normalizeKey(lowerEmail);
-          currentEmailMembers.push({ lowerEmail, key });
+          if (rawEmailCandidates.has(lowerEmail) || currentEmailMembers.has(lowerEmail)) {
+            continue;
+          }
+          if (
+            rawMailboxValues.size + rawEmailCandidates.size + currentEmailMembers.size >=
+            MAX_RECIPIENTS * 4
+          ) {
+            rawMemberCapHit = true;
+            break;
+          }
+          currentEmailMembers.set(lowerEmail, { lowerEmail, key });
           if (depth < MAX_DEPTH) {
             nextListIdOrKeyCandidates.add(key);
           }
         }
+        if (rawMemberCapHit) break;
       }
 
       const nextFrontier: LoadedListWithMembers[] = [];
@@ -2377,7 +2428,7 @@ export class MailRepository {
         }
       }
 
-      for (const em of currentEmailMembers) {
+      for (const em of currentEmailMembers.values()) {
         if (matchedNestedListKeys.has(em.key)) continue;
         rawEmailCandidates.add(em.lowerEmail);
       }
@@ -2386,11 +2437,13 @@ export class MailRepository {
     }
 
     const emails = new Set<string>();
+    const allResolvedEmails = new Set<string>();
     const mailboxIds = new Set<string>();
     const resolvedEmailKeys = new Set<string>();
 
     let truncated = false;
     const addRecipient = (email: string, mailboxId?: string) => {
+      allResolvedEmails.add(email);
       if (emails.size >= MAX_RECIPIENTS && !emails.has(email)) {
         truncated = true;
         return;
@@ -2399,21 +2452,32 @@ export class MailRepository {
       if (mailboxId) mailboxIds.add(mailboxId);
     };
 
-    // Batch-resolve mailbox members & local mailbox email candidates in one query
+    // Batch-resolve mailbox members & local mailbox email candidates in chunked queries
     const mailboxLookupValues = new Set<string>();
     const mailboxLookupKeys = new Set<string>();
     for (const val of rawMailboxValues) {
       mailboxLookupValues.add(val);
       mailboxLookupKeys.add(normalizeKey(val));
     }
-    const emailCandidateList = Array.from(rawEmailCandidates).slice(0, MAX_RECIPIENTS * 2);
+    const emailCandidateList = Array.from(rawEmailCandidates).slice(0, MAX_RECIPIENTS * 4);
     for (const em of emailCandidateList) {
       mailboxLookupKeys.add(normalizeKey(em));
     }
 
-    const lookupIds = Array.from(mailboxLookupValues).slice(0, 45);
-    const lookupKeys = Array.from(mailboxLookupKeys).slice(0, 45);
-    if ((lookupIds.length > 0 || lookupKeys.length > 0) && canLookup()) {
+    const allLookupIds = Array.from(mailboxLookupValues);
+    const allLookupKeys = Array.from(mailboxLookupKeys);
+    const LOOKUP_CHUNK = 45;
+    const maxChunks = Math.max(
+      Math.ceil(allLookupIds.length / LOOKUP_CHUNK),
+      Math.ceil(allLookupKeys.length / LOOKUP_CHUNK),
+    );
+    for (let chunkIdx = 0; chunkIdx < maxChunks && canLookup(); chunkIdx++) {
+      const lookupIds = allLookupIds.slice(chunkIdx * LOOKUP_CHUNK, (chunkIdx + 1) * LOOKUP_CHUNK);
+      const lookupKeys = allLookupKeys.slice(
+        chunkIdx * LOOKUP_CHUNK,
+        (chunkIdx + 1) * LOOKUP_CHUNK,
+      );
+      if (lookupIds.length === 0 && lookupKeys.length === 0) break;
       const clauses: string[] = [];
       const params: string[] = [];
       if (lookupIds.length > 0) {
@@ -2443,14 +2507,16 @@ export class MailRepository {
     }
 
     // Batch-resolve remaining unresolved email candidates against mailbox aliases
-    const remainingKeys = Array.from(
+    const allRemainingKeys = Array.from(
       new Set(
         emailCandidateList.map((em) => normalizeKey(em)).filter((k) => !resolvedEmailKeys.has(k)),
       ),
-    ).slice(0, 50);
+    );
 
     const aliasByKey = new Map<string, string>();
-    if (remainingKeys.length > 0 && canLookup()) {
+    const ALIAS_CHUNK = 50;
+    for (let offset = 0; offset < allRemainingKeys.length && canLookup(); offset += ALIAS_CHUNK) {
+      const remainingKeys = allRemainingKeys.slice(offset, offset + ALIAS_CHUNK);
       const placeholders = remainingKeys.map(() => "?").join(",");
       dbLookups += 1;
       const { results: aliasRows } = await this.#db
@@ -2469,10 +2535,6 @@ export class MailRepository {
     }
 
     for (const lowerEmail of emailCandidateList) {
-      if (emails.size >= MAX_RECIPIENTS) {
-        truncated = true;
-        break;
-      }
       const key = normalizeKey(lowerEmail);
       if (resolvedEmailKeys.has(key)) continue;
       const aliasMailboxId = aliasByKey.get(key);
@@ -2483,10 +2545,9 @@ export class MailRepository {
       }
     }
 
-    const totalRecipientCount = new Set([
-      ...Array.from(rawMailboxValues).map((v) => normalizeKey(v)),
-      ...Array.from(rawEmailCandidates).map((v) => normalizeKey(v)),
-    ]).size;
+    const totalRecipientCount = rawMemberCapHit
+      ? Math.max(allResolvedEmails.size, MAX_RECIPIENTS + 1)
+      : allResolvedEmails.size;
     if (totalRecipientCount > MAX_RECIPIENTS) truncated = true;
     return {
       emails: Array.from(emails).slice(0, MAX_RECIPIENTS),
@@ -3470,6 +3531,7 @@ export class MailRepository {
     spamReasons?: string[];
     listUnsubscribe?: string | null;
     bodyR2Key?: string | null;
+    sizeBytes?: number;
     authSpf?: "pass" | "fail" | "none";
     authDkim?: "pass" | "fail" | "none";
     authDmarc?: "pass" | "fail" | "none";
@@ -3490,8 +3552,11 @@ export class MailRepository {
       input.htmlBody === undefined || input.htmlBody === null
         ? null
         : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
-    // size_bytes keeps the FULL-input byte count for honest storage accounting.
-    const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
+    // size_bytes keeps the FULL-input byte count (or caller-supplied raw MIME byte count) for honest storage accounting.
+    const sizeBytes =
+      input.sizeBytes !== undefined && Number.isFinite(input.sizeBytes) && input.sizeBytes >= 0
+        ? Math.floor(input.sizeBytes)
+        : new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
 
     const imapUid =
       input.imapUid !== undefined && input.imapUid !== null
@@ -3503,7 +3568,7 @@ export class MailRepository {
     const senderText = `${input.fromName} ${input.fromAddress}`.trim();
     const recipientsText = [...input.to, ...(input.cc ?? [])].join(" ");
 
-    await this.#db.batch([
+    const statements: D1PreparedStatement[] = [
       this.#db
         .prepare(
           `INSERT INTO mail_messages (
@@ -3574,15 +3639,39 @@ export class MailRepository {
            VALUES (?, ?, last_insert_rowid())`,
         )
         .bind(id, ftsSlot),
-    ]);
+    ];
+
+    if (input.status !== "deleted" && sizeBytes > 0) {
+      statements.push(
+        this.#db
+          .prepare(
+            `UPDATE mailboxes
+             SET storage_used_bytes = storage_used_bytes + ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(sizeBytes, now, input.mailboxId),
+      );
+    }
+
+    const selectIdx = statements.length;
+    statements.push(
+      this.#db
+        .prepare("SELECT * FROM mail_messages WHERE id = ? AND mailbox_id = ?")
+        .bind(id, input.mailboxId),
+    );
+
+    const batchResults = await this.#db.batch(statements);
 
     if (input.labels && input.labels.length > 0) {
       await this.setMessageLabels(input.mailboxId, id, input.labels);
+      const insertedWithLabels = await this.getMessageById(input.mailboxId, id);
+      if (!insertedWithLabels) throw new Error("Failed to load inserted message.");
+      return insertedWithLabels;
     }
 
-    const inserted = await this.getMessageById(input.mailboxId, id);
-    if (!inserted) throw new Error("Failed to load inserted message.");
-    return inserted;
+    const insertedRow = (batchResults[selectIdx]?.results?.[0] ?? null) as RawMessageRow | null;
+    if (!insertedRow) throw new Error("Failed to load inserted message.");
+    return mapMessage(insertedRow, []);
   }
 
   /** Alias for `insertMessage`. */
@@ -3686,6 +3775,9 @@ export class MailRepository {
     const messageId = input.messageId ?? createId("msg");
     const sendJobId = input.sendJobId ?? createId("job");
     const threadId = input.threadId ?? createId("thr");
+    const uniqueAttachmentIds = Array.from(
+      new Set((input.attachmentIds ?? []).map((v) => v.trim()).filter(Boolean)),
+    );
     const snippet = (input.snippet ?? input.textBody.replace(/\s+/g, " ").trim()).slice(0, 200);
     const cappedTextBody = truncateUtf8(input.textBody, MAIL_LIMITS.maxInlineBodyBytes);
     const cappedHtmlBody =
@@ -3693,7 +3785,8 @@ export class MailRepository {
         ? null
         : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
     // size_bytes keeps the FULL-input byte count for honest storage accounting.
-    const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
+    const sizeBytes =
+      utf8ByteLength(input.textBody) + (input.htmlBody ? utf8ByteLength(input.htmlBody) : 0);
     const { uid: imapUid } = await this.assignImapUid(input.mailboxId);
     const ftsTable = await this.getActiveFtsTable();
     const ftsSlot: "a" | "b" = ftsTable === "mail_fts_b" ? "b" : "a";
@@ -3732,7 +3825,7 @@ export class MailRepository {
           ) VALUES (
             ?, ?, ?, ?, ?, ?, 'outbound', 'queued', NULL, NULL, ?, ?,
             ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, NULL, ?, 1, 0, 0, 0, 0,
+            ?, ?, ?, 1, 0, 0, 0, 0,
             0, 'inbox', 'none', 'none', 'none', NULL, ?, ?,
             ?, ?, 1
           )`,
@@ -3755,6 +3848,7 @@ export class MailRepository {
           cappedTextBody,
           cappedHtmlBody,
           fromBool(Boolean(input.hasRemoteImages)),
+          input.bodyR2Key ?? null,
           sizeBytes,
           scheduledAt,
           imapUid,
@@ -3798,6 +3892,13 @@ export class MailRepository {
           now,
           now,
         ),
+      this.#db
+        .prepare(
+          `UPDATE mailboxes
+           SET storage_used_bytes = storage_used_bytes + ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(sizeBytes, now, input.mailboxId),
     );
 
     if (idempotencyKey && payloadHash) {
@@ -3823,19 +3924,56 @@ export class MailRepository {
       );
     }
 
+    if (uniqueAttachmentIds.length > 0) {
+      statements.push(
+        ...this.#buildAtomicAttachmentBindStatements(
+          input.mailboxId,
+          uniqueAttachmentIds,
+          messageId,
+          now,
+        ),
+      );
+    }
+
     if (rateParams) {
       statements.push(buildConditionalSendRateInsertStatement(this.#db, rateParams));
     }
 
+    const msgSelectIdx = statements.length;
+    statements.push(
+      this.#db
+        .prepare("SELECT * FROM mail_messages WHERE id = ? AND mailbox_id = ?")
+        .bind(messageId, input.mailboxId),
+    );
+    const jobSelectIdx = statements.length;
+    statements.push(this.#db.prepare("SELECT * FROM mail_send_jobs WHERE id = ?").bind(sendJobId));
+    const attSelectIdx = uniqueAttachmentIds.length > 0 ? statements.length : -1;
+    if (uniqueAttachmentIds.length > 0) {
+      statements.push(
+        this.#db
+          .prepare("SELECT * FROM mail_attachments WHERE message_id = ? ORDER BY created_at ASC")
+          .bind(messageId),
+      );
+    }
+
+    let batchResults: D1Result<unknown>[];
     try {
-      await this.#db.batch(statements);
+      batchResults = await this.#db.batch(statements);
     } catch (err) {
       const rateConstraintHit = Boolean(rateParams) && isSendRateLimitConstraintError(err);
-      if (idempotencyKey && (isIdempotencyUniqueError(err) || rateConstraintHit)) {
+      const attachmentConstraintHit =
+        uniqueAttachmentIds.length > 0 && isAttachmentBindingConstraintError(err);
+      if (
+        idempotencyKey &&
+        (isIdempotencyUniqueError(err) || rateConstraintHit || attachmentConstraintHit)
+      ) {
         const winner = await loadWinningIdempotency();
         if (winner) {
           return winner;
         }
+      }
+      if (attachmentConstraintHit) {
+        throw new AttachmentBindingError(uniqueAttachmentIds.length, 0);
       }
       if (rateParams && rateConstraintHit) {
         const counts = await this.getSendRateCounts(
@@ -3856,17 +3994,19 @@ export class MailRepository {
       throw err;
     }
 
-    const message = await this.getMessageById(input.mailboxId, messageId);
-    const jobRow = await this.#db
-      .prepare("SELECT * FROM mail_send_jobs WHERE id = ?")
-      .bind(sendJobId)
-      .first<RawSendJobRow>();
-    if (!message || !jobRow) {
+    const msgRow = (batchResults[msgSelectIdx]?.results?.[0] ?? null) as RawMessageRow | null;
+    const jobRow = (batchResults[jobSelectIdx]?.results?.[0] ?? null) as RawSendJobRow | null;
+    if (!msgRow || !jobRow) {
       throw new Error("Failed to load created queued outbound send.");
     }
+    const boundAttachments =
+      attSelectIdx >= 0
+        ? ((batchResults[attSelectIdx]?.results ?? []) as RawAttachmentRow[]).map(mapAttachment)
+        : [];
     return {
-      message,
+      message: mapMessage(msgRow, []),
       sendJob: mapSendJob(jobRow),
+      boundAttachments,
       replayed: false,
       responseJson,
     };
@@ -3994,6 +4134,9 @@ export class MailRepository {
     const sendJobId = input.sendJobId ?? createId("job");
     const reviewId = input.reviewId ?? createId("dlr");
     const threadId = input.threadId ?? createId("thr");
+    const uniqueAttachmentIds = Array.from(
+      new Set((input.attachmentIds ?? []).map((v) => v.trim()).filter(Boolean)),
+    );
     const snippet = (input.snippet ?? input.textBody.replace(/\s+/g, " ").trim()).slice(0, 200);
     const cappedTextBody = truncateUtf8(input.textBody, MAIL_LIMITS.maxInlineBodyBytes);
     const cappedHtmlBody =
@@ -4001,7 +4144,8 @@ export class MailRepository {
         ? null
         : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
     // size_bytes keeps the FULL-input byte count for honest storage accounting.
-    const sizeBytes = new TextEncoder().encode(input.textBody + (input.htmlBody ?? "")).byteLength;
+    const sizeBytes =
+      utf8ByteLength(input.textBody) + (input.htmlBody ? utf8ByteLength(input.htmlBody) : 0);
     const { uid: imapUid } = await this.assignImapUid(input.mailboxId);
     const ftsTable = await this.getActiveFtsTable();
     const ftsSlot: "a" | "b" = ftsTable === "mail_fts_b" ? "b" : "a";
@@ -4041,7 +4185,7 @@ export class MailRepository {
           ) VALUES (
             ?, ?, ?, ?, ?, ?, 'outbound', 'awaiting_dlp', NULL, NULL, ?, ?,
             ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, NULL, ?, 1, 0, 0, 0, 0,
+            ?, ?, ?, 1, 0, 0, 0, 0,
             0, 'inbox', 'none', 'none', 'none', NULL, ?, ?,
             ?, ?, 1
           )`,
@@ -4064,6 +4208,7 @@ export class MailRepository {
           cappedTextBody,
           cappedHtmlBody,
           fromBool(Boolean(input.hasRemoteImages)),
+          input.bodyR2Key ?? null,
           sizeBytes,
           scheduledAt,
           imapUid,
@@ -4124,6 +4269,13 @@ export class MailRepository {
           input.contentHash,
           now,
         ),
+      this.#db
+        .prepare(
+          `UPDATE mailboxes
+           SET storage_used_bytes = storage_used_bytes + ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(sizeBytes, now, input.mailboxId),
     );
 
     if (idempotencyKey && payloadHash) {
@@ -4149,32 +4301,68 @@ export class MailRepository {
       );
     }
 
+    if (uniqueAttachmentIds.length > 0) {
+      statements.push(
+        ...this.#buildAtomicAttachmentBindStatements(
+          input.mailboxId,
+          uniqueAttachmentIds,
+          messageId,
+          now,
+        ),
+      );
+    }
+
+    const msgSelectIdx = statements.length;
+    statements.push(
+      this.#db
+        .prepare("SELECT * FROM mail_messages WHERE id = ? AND mailbox_id = ?")
+        .bind(messageId, input.mailboxId),
+    );
+    const jobSelectIdx = statements.length;
+    statements.push(this.#db.prepare("SELECT * FROM mail_send_jobs WHERE id = ?").bind(sendJobId));
+    const reviewSelectIdx = statements.length;
+    statements.push(this.#db.prepare("SELECT * FROM dlp_reviews WHERE id = ?").bind(reviewId));
+    const attSelectIdx = uniqueAttachmentIds.length > 0 ? statements.length : -1;
+    if (uniqueAttachmentIds.length > 0) {
+      statements.push(
+        this.#db
+          .prepare("SELECT * FROM mail_attachments WHERE message_id = ? ORDER BY created_at ASC")
+          .bind(messageId),
+      );
+    }
+
+    let batchResults: D1Result<unknown>[];
     try {
-      await this.#db.batch(statements);
+      batchResults = await this.#db.batch(statements);
     } catch (err) {
-      if (idempotencyKey && isIdempotencyUniqueError(err)) {
+      const attachmentConstraintHit =
+        uniqueAttachmentIds.length > 0 && isAttachmentBindingConstraintError(err);
+      if (idempotencyKey && (isIdempotencyUniqueError(err) || attachmentConstraintHit)) {
         const winner = await loadWinningHeld();
         if (winner) return winner;
+      }
+      if (attachmentConstraintHit) {
+        throw new AttachmentBindingError(uniqueAttachmentIds.length, 0);
       }
       throw err;
     }
 
-    const message = await this.getMessageById(input.mailboxId, messageId);
-    const jobRow = await this.#db
-      .prepare("SELECT * FROM mail_send_jobs WHERE id = ?")
-      .bind(sendJobId)
-      .first<RawSendJobRow>();
-    const reviewRow = await this.#db
-      .prepare("SELECT * FROM dlp_reviews WHERE id = ?")
-      .bind(reviewId)
-      .first<RawDlpReviewRow>();
-    if (!message || !jobRow || !reviewRow) {
+    const msgRow = (batchResults[msgSelectIdx]?.results?.[0] ?? null) as RawMessageRow | null;
+    const jobRow = (batchResults[jobSelectIdx]?.results?.[0] ?? null) as RawSendJobRow | null;
+    const reviewRow = (batchResults[reviewSelectIdx]?.results?.[0] ??
+      null) as RawDlpReviewRow | null;
+    if (!msgRow || !jobRow || !reviewRow) {
       throw new Error("Failed to load created held DLP send.");
     }
+    const boundAttachments =
+      attSelectIdx >= 0
+        ? ((batchResults[attSelectIdx]?.results ?? []) as RawAttachmentRow[]).map(mapAttachment)
+        : [];
     return {
-      message,
+      message: mapMessage(msgRow, []),
       sendJob: mapSendJob(jobRow),
       review: mapDlpReview(reviewRow),
+      boundAttachments,
       replayed: false,
       responseJson,
     };
@@ -4514,6 +4702,7 @@ export class MailRepository {
       subject?: string;
       textBody?: string;
       htmlBody?: string | null;
+      bodyR2Key?: string | null;
       snippet?: string;
     },
   ): Promise<MailMessageRecord | null> {
@@ -4534,15 +4723,19 @@ export class MailRepository {
     }
 
     const nextSubject = patch.subject ?? existing.subject;
-    const nextTextBody = truncateUtf8(
-      patch.textBody ?? existing.textBody,
-      MAIL_LIMITS.maxInlineBodyBytes,
-    );
-    const rawNextHtmlBody = patch.htmlBody !== undefined ? patch.htmlBody : existing.htmlBody;
+    const bodyUpdated =
+      patch.textBody !== undefined || patch.htmlBody !== undefined || patch.bodyR2Key !== undefined;
+    const nextTextBody =
+      patch.textBody !== undefined
+        ? truncateUtf8(patch.textBody, MAIL_LIMITS.maxInlineBodyBytes)
+        : existing.textBody;
     const nextHtmlBody =
-      rawNextHtmlBody === null || rawNextHtmlBody === undefined
-        ? null
-        : truncateUtf8(rawNextHtmlBody, MAIL_LIMITS.maxInlineBodyBytes);
+      patch.htmlBody !== undefined
+        ? patch.htmlBody === null
+          ? null
+          : truncateUtf8(patch.htmlBody, MAIL_LIMITS.maxInlineBodyBytes)
+        : existing.htmlBody;
+    const nextBodyR2Key = patch.bodyR2Key !== undefined ? patch.bodyR2Key : existing.bodyR2Key;
     const nextSnippet =
       patch.snippet !== undefined
         ? patch.snippet
@@ -4550,9 +4743,13 @@ export class MailRepository {
           ? nextTextBody.replace(/\s+/g, " ").trim().slice(0, 200)
           : existing.snippet;
 
-    const updateSql =
+    const whereClause =
       nextStatus === "deleted"
-        ? `UPDATE mail_messages SET
+        ? `WHERE id = ? AND mailbox_id = ? AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`
+        : `WHERE id = ? AND mailbox_id = ?`;
+
+    const updateSql = bodyUpdated
+      ? `UPDATE mail_messages SET
           read = ?,
           starred = ?,
           answered = ?,
@@ -4565,11 +4762,11 @@ export class MailRepository {
           snippet = ?,
           text_body = ?,
           html_body = ?,
+          body_r2_key = ?,
           updated_at = ?,
           version = version + 1
-         WHERE id = ? AND mailbox_id = ?
-           AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`
-        : `UPDATE mail_messages SET
+         ${whereClause}`
+      : `UPDATE mail_messages SET
           read = ?,
           starred = ?,
           answered = ?,
@@ -4580,31 +4777,48 @@ export class MailRepository {
           snoozed_until = ?,
           subject = ?,
           snippet = ?,
-          text_body = ?,
-          html_body = ?,
           updated_at = ?,
           version = version + 1
-         WHERE id = ? AND mailbox_id = ?`;
+         ${whereClause}`;
+
+    const updateParams = bodyUpdated
+      ? [
+          fromBool(patch.read ?? existing.read),
+          fromBool(patch.starred ?? existing.starred),
+          fromBool(patch.answered ?? existing.answered),
+          fromBool(patch.forwarded ?? existing.forwarded),
+          nextStatus,
+          nextPriorStatus,
+          patch.folderId !== undefined ? patch.folderId : existing.folderId,
+          nextSnoozedUntil,
+          nextSubject,
+          nextSnippet,
+          nextTextBody,
+          nextHtmlBody,
+          nextBodyR2Key,
+          nowIso(),
+          messageId,
+          mailboxId,
+        ]
+      : [
+          fromBool(patch.read ?? existing.read),
+          fromBool(patch.starred ?? existing.starred),
+          fromBool(patch.answered ?? existing.answered),
+          fromBool(patch.forwarded ?? existing.forwarded),
+          nextStatus,
+          nextPriorStatus,
+          patch.folderId !== undefined ? patch.folderId : existing.folderId,
+          nextSnoozedUntil,
+          nextSubject,
+          nextSnippet,
+          nowIso(),
+          messageId,
+          mailboxId,
+        ];
 
     const updateRes = await this.#db
       .prepare(updateSql)
-      .bind(
-        fromBool(patch.read ?? existing.read),
-        fromBool(patch.starred ?? existing.starred),
-        fromBool(patch.answered ?? existing.answered),
-        fromBool(patch.forwarded ?? existing.forwarded),
-        nextStatus,
-        nextPriorStatus,
-        patch.folderId !== undefined ? patch.folderId : existing.folderId,
-        nextSnoozedUntil,
-        nextSubject,
-        nextSnippet,
-        nextTextBody,
-        nextHtmlBody,
-        nowIso(),
-        messageId,
-        mailboxId,
-      )
+      .bind(...updateParams)
       .run();
 
     if (nextStatus === "deleted" && (updateRes.meta.changes ?? 0) === 0) {
@@ -4636,13 +4850,93 @@ export class MailRepository {
   }
 
   /**
-   * Permanently deletes a message and removes its FTS5 entry via O(1) `mail_fts_map` rowid lookup
-   * atomically in a single D1 `batch()` (NEW-COST-01).
-   * Enforces active legal-hold fencing both in precheck and atomically inside SQL.
+   * Atomically purges a message in a single D1 `batch()` deriving cleanup keys and
+   * reclaimed bytes strictly from the live transactional snapshot:
+   *  1. Reads the live `mail_messages` and `mail_attachments` rows inside the transaction (fenced by legal holds).
+   *  2. Enqueues body + attachment R2 keys into durable `r2_cleanup_outbox` (fenced by legal holds).
+   *  3. Decrements `mailboxes.storage_used_bytes` from the live transactional rows (fenced by legal holds).
+   *  4. Removes FTS5 entries from both slots via `mail_fts_map` (fenced by legal holds).
+   *  5. Deletes the `mail_messages` row (cascading `mail_attachments`, fenced by legal holds).
+   *
+   * Callers should only attempt immediate R2 deletion AFTER this returns `deleted: true`,
+   * clearing succeeded keys from `r2_cleanup_outbox` and leaving failed keys for cron retry.
    */
-  async deleteMessage(mailboxId: string, messageId: string): Promise<boolean> {
+  async purgeMessageAtomic(
+    mailboxId: string,
+    messageId: string,
+    reason = "user_purge",
+  ): Promise<{
+    deleted: boolean;
+    bodyR2Key: string | null;
+    attachmentR2Keys: string[];
+    reclaimedBytes: number;
+  }> {
     await this.assertMessagesNotOnLegalHold(mailboxId, [messageId]);
+
+    const batchNow = nowIso();
     const results = await this.#db.batch([
+      this.#db
+        .prepare(
+          `SELECT mail_messages.body_r2_key, mail_messages.size_bytes
+           FROM mail_messages
+           WHERE mail_messages.id = ? AND mail_messages.mailbox_id = ?
+             AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(messageId, mailboxId),
+      this.#db
+        .prepare(
+          `SELECT a.r2_key, a.size_bytes
+           FROM mail_attachments a
+           INNER JOIN mail_messages ON mail_messages.id = a.message_id
+           WHERE a.message_id = ? AND mail_messages.mailbox_id = ?
+             AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(messageId, mailboxId),
+      this.#db
+        .prepare(
+          `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+           SELECT 'r2c_' || lower(hex(randomblob(8))), 'mail', mail_messages.body_r2_key, ?, ?
+           FROM mail_messages
+           WHERE mail_messages.id = ? AND mail_messages.mailbox_id = ?
+             AND mail_messages.body_r2_key IS NOT NULL
+             AND mail_messages.body_r2_key != ''
+             AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(reason, batchNow, messageId, mailboxId),
+      this.#db
+        .prepare(
+          `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+           SELECT 'r2c_' || lower(hex(randomblob(8))), 'mail', a.r2_key, ?, ?
+           FROM mail_attachments a
+           INNER JOIN mail_messages ON mail_messages.id = a.message_id
+           WHERE a.message_id = ? AND mail_messages.mailbox_id = ?
+             AND a.r2_key IS NOT NULL
+             AND a.r2_key != ''
+             AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(reason, batchNow, messageId, mailboxId),
+      this.#db
+        .prepare(
+          `UPDATE mailboxes
+           SET storage_used_bytes = MAX(
+                 0,
+                 storage_used_bytes - (
+                   SELECT COALESCE(m.size_bytes, 0) + COALESCE((
+                     SELECT SUM(a.size_bytes) FROM mail_attachments a WHERE a.message_id = m.id
+                   ), 0)
+                   FROM mail_messages m
+                   WHERE m.id = ? AND m.mailbox_id = ?
+                 )
+               ),
+               updated_at = ?
+           WHERE id = ?
+             AND EXISTS (
+               SELECT 1 FROM mail_messages
+               WHERE mail_messages.id = ? AND mail_messages.mailbox_id = ?
+                 AND ${SQL_MAIL_MESSAGE_NOT_ON_LEGAL_HOLD}
+             )`,
+        )
+        .bind(messageId, mailboxId, batchNow, mailboxId, messageId, mailboxId),
       this.#db
         .prepare(
           `DELETE FROM mail_fts_a
@@ -4673,7 +4967,8 @@ export class MailRepository {
         )
         .bind(messageId, mailboxId),
     ]);
-    const deleted = (results[2]?.meta.changes ?? 0) > 0;
+
+    const deleted = (results[7]?.meta.changes ?? 0) > 0;
     if (!deleted) {
       const stillPresent = await this.#db
         .prepare("SELECT id FROM mail_messages WHERE id = ? AND mailbox_id = ?")
@@ -4683,8 +4978,83 @@ export class MailRepository {
         await this.assertMessagesNotOnLegalHold(mailboxId, [messageId]);
         throw new LegalHoldActiveError(mailboxId, ["legal_hold_active"]);
       }
+      return { deleted: false, bodyR2Key: null, attachmentR2Keys: [], reclaimedBytes: 0 };
     }
-    return deleted;
+
+    const msgRows = (results[0]?.results ?? []) as Array<{
+      body_r2_key: string | null;
+      size_bytes: number;
+    }>;
+    const attRows = (results[1]?.results ?? []) as Array<{
+      r2_key: string;
+      size_bytes: number;
+    }>;
+    const deletedMsg = msgRows[0];
+    const bodyR2Key =
+      deletedMsg?.body_r2_key && deletedMsg.body_r2_key.length > 0 ? deletedMsg.body_r2_key : null;
+    const attachmentR2Keys = attRows.map((r) => r.r2_key).filter((k) => Boolean(k));
+    const attachmentBytes = attRows.reduce((sum, r) => sum + (Number(r.size_bytes) || 0), 0);
+    const reclaimedBytes = (Number(deletedMsg?.size_bytes) || 0) + attachmentBytes;
+
+    return {
+      deleted: true,
+      bodyR2Key,
+      attachmentR2Keys,
+      reclaimedBytes,
+    };
+  }
+
+  async isBodyR2KeyReferenced(r2Key: string): Promise<boolean> {
+    if (!r2Key) return false;
+    const row = await this.#db
+      .prepare(
+        `SELECT 1 AS found FROM mail_messages WHERE body_r2_key = ?
+         UNION ALL
+         SELECT 1 AS found FROM mail_drafts WHERE body_r2_key = ?
+         LIMIT 1`,
+      )
+      .bind(r2Key, r2Key)
+      .first<{ found: number }>();
+    return Boolean(row);
+  }
+
+  async enqueueR2CleanupOutbox(
+    bucket: "mail" | "backup",
+    r2Key: string,
+    reason = "cleanup",
+  ): Promise<void> {
+    if (!r2Key) return;
+    await this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(createId("r2c"), bucket, r2Key, reason, nowIso())
+      .run();
+  }
+
+  async clearR2CleanupOutboxByKeys(bucket: "mail" | "backup", r2Keys: string[]): Promise<void> {
+    const uniqueKeys = Array.from(new Set(r2Keys.filter((k) => Boolean(k))));
+    if (uniqueKeys.length === 0) return;
+    const chunkSize = 50;
+    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+      const chunk = uniqueKeys.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      await this.#db
+        .prepare(`DELETE FROM r2_cleanup_outbox WHERE bucket = ? AND r2_key IN (${placeholders})`)
+        .bind(bucket, ...chunk)
+        .run();
+    }
+  }
+
+  /**
+   * Permanently deletes a message and removes its FTS5 entry via O(1) `mail_fts_map` rowid lookup
+   * atomically in a single D1 `batch()` (NEW-COST-01).
+   * Enforces active legal-hold fencing, durable R2 cleanup outbox enqueue, and retry-safe quota accounting.
+   */
+  async deleteMessage(mailboxId: string, messageId: string): Promise<boolean> {
+    const res = await this.purgeMessageAtomic(mailboxId, messageId, "user_delete");
+    return res.deleted;
   }
 
   async getFolderSummaries(mailboxId: string): Promise<MailFolderSummary[]> {
@@ -5103,6 +5473,7 @@ export class MailRepository {
     subject?: string;
     textBody?: string;
     htmlBody?: string | null;
+    bodyR2Key?: string | null;
     inReplyTo?: string | null;
     references?: string[];
     attachmentIds?: string[];
@@ -5121,6 +5492,92 @@ export class MailRepository {
 
       const scheduledAt =
         input.scheduledAt !== undefined ? normalizeUtcIso(input.scheduledAt) : existing.scheduledAt;
+      const bodyUpdated =
+        input.textBody !== undefined ||
+        input.htmlBody !== undefined ||
+        input.bodyR2Key !== undefined;
+
+      const selectUpdatedStmt = this.#db
+        .prepare("SELECT * FROM mail_drafts WHERE id = ? AND mailbox_id = ?")
+        .bind(id, input.mailboxId);
+
+      if (!bodyUpdated) {
+        // Metadata-only update: leave text_body, html_body, and body_r2_key untouched in SQL
+        // so concurrent body updates and their R2 keys are never clobbered.
+        const metaUpdateSql =
+          input.expectedRevision !== undefined
+            ? `UPDATE mail_drafts SET
+                from_address = ?,
+                to_json = ?,
+                cc_json = ?,
+                bcc_json = ?,
+                subject = ?,
+                in_reply_to = ?,
+                references_json = ?,
+                attachment_ids_json = ?,
+                scheduled_at = ?,
+                locked = ?,
+                version = version + 1,
+                updated_at = ?
+               WHERE id = ? AND mailbox_id = ? AND version = ?`
+            : `UPDATE mail_drafts SET
+                from_address = ?,
+                to_json = ?,
+                cc_json = ?,
+                bcc_json = ?,
+                subject = ?,
+                in_reply_to = ?,
+                references_json = ?,
+                attachment_ids_json = ?,
+                scheduled_at = ?,
+                locked = ?,
+                version = version + 1,
+                updated_at = ?
+               WHERE id = ? AND mailbox_id = ?`;
+
+        const metaParams: unknown[] = [
+          input.fromAddress ?? existing.fromAddress,
+          JSON.stringify(input.to ?? existing.to),
+          JSON.stringify(input.cc ?? existing.cc),
+          JSON.stringify(input.bcc ?? existing.bcc),
+          input.subject ?? existing.subject,
+          input.inReplyTo !== undefined ? input.inReplyTo : existing.inReplyTo,
+          JSON.stringify(input.references ?? existing.references),
+          JSON.stringify(input.attachmentIds ?? existing.attachmentIds),
+          scheduledAt,
+          fromBool(input.locked ?? existing.locked),
+          now,
+          id,
+          input.mailboxId,
+        ];
+        if (input.expectedRevision !== undefined) {
+          metaParams.push(input.expectedRevision);
+        }
+
+        const batchResults = await this.#db.batch([
+          this.#db.prepare(metaUpdateSql).bind(...metaParams),
+          selectUpdatedStmt,
+        ]);
+        const res = batchResults[0];
+        const updatedRow = (batchResults[1]?.results?.[0] ?? null) as RawDraftRow | null;
+
+        if ((res?.meta.changes ?? 0) === 0 && input.expectedRevision !== undefined) {
+          throw new DraftRevisionConflictError(updatedRow?.version ?? 0, input.expectedRevision);
+        }
+        if (!updatedRow) throw new Error("Failed to load updated draft.");
+        return mapDraft(updatedRow);
+      }
+
+      const nextTextBody = truncateUtf8(
+        input.textBody ?? existing.textBody,
+        MAIL_LIMITS.maxInlineBodyBytes,
+      );
+      const rawNextHtml = input.htmlBody !== undefined ? input.htmlBody : existing.htmlBody;
+      const nextHtmlBody =
+        rawNextHtml === null || rawNextHtml === undefined
+          ? null
+          : truncateUtf8(rawNextHtml, MAIL_LIMITS.maxInlineBodyBytes);
+      const nextBodyR2Key = input.bodyR2Key !== undefined ? input.bodyR2Key : existing.bodyR2Key;
 
       const updateSql =
         input.expectedRevision !== undefined
@@ -5132,6 +5589,7 @@ export class MailRepository {
               subject = ?,
               text_body = ?,
               html_body = ?,
+              body_r2_key = ?,
               in_reply_to = ?,
               references_json = ?,
               attachment_ids_json = ?,
@@ -5148,6 +5606,7 @@ export class MailRepository {
               subject = ?,
               text_body = ?,
               html_body = ?,
+              body_r2_key = ?,
               in_reply_to = ?,
               references_json = ?,
               attachment_ids_json = ?,
@@ -5163,8 +5622,9 @@ export class MailRepository {
         JSON.stringify(input.cc ?? existing.cc),
         JSON.stringify(input.bcc ?? existing.bcc),
         input.subject ?? existing.subject,
-        input.textBody ?? existing.textBody,
-        input.htmlBody !== undefined ? input.htmlBody : existing.htmlBody,
+        nextTextBody,
+        nextHtmlBody,
+        nextBodyR2Key,
         input.inReplyTo !== undefined ? input.inReplyTo : existing.inReplyTo,
         JSON.stringify(input.references ?? existing.references),
         JSON.stringify(input.attachmentIds ?? existing.attachmentIds),
@@ -5178,78 +5638,125 @@ export class MailRepository {
         bindParams.push(input.expectedRevision);
       }
 
-      const res = await this.#db
-        .prepare(updateSql)
-        .bind(...bindParams)
-        .run();
+      const outboxSql =
+        input.expectedRevision !== undefined
+          ? `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+             SELECT 'r2c_' || lower(hex(randomblob(8))), 'mail', body_r2_key, 'draft_replace', ?
+             FROM mail_drafts
+             WHERE id = ? AND mailbox_id = ? AND version = ?
+               AND body_r2_key IS NOT NULL
+               AND body_r2_key != ''
+               AND body_r2_key != COALESCE(?, '')`
+          : `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+             SELECT 'r2c_' || lower(hex(randomblob(8))), 'mail', body_r2_key, 'draft_replace', ?
+             FROM mail_drafts
+             WHERE id = ? AND mailbox_id = ?
+               AND body_r2_key IS NOT NULL
+               AND body_r2_key != ''
+               AND body_r2_key != COALESCE(?, '')`;
 
-      if ((res.meta.changes ?? 0) === 0 && input.expectedRevision !== undefined) {
-        const current = await this.getDraft(input.mailboxId, id);
-        throw new DraftRevisionConflictError(current?.version ?? 0, input.expectedRevision);
+      const outboxBindParams: unknown[] =
+        input.expectedRevision !== undefined
+          ? [now, id, input.mailboxId, input.expectedRevision, nextBodyR2Key]
+          : [now, id, input.mailboxId, nextBodyR2Key];
+
+      const batchResults = await this.#db.batch([
+        this.#db.prepare(outboxSql).bind(...outboxBindParams),
+        this.#db.prepare(updateSql).bind(...bindParams),
+        selectUpdatedStmt,
+      ]);
+      const res = batchResults[1];
+      const updatedRow = (batchResults[2]?.results?.[0] ?? null) as RawDraftRow | null;
+
+      if ((res?.meta.changes ?? 0) === 0 && input.expectedRevision !== undefined) {
+        throw new DraftRevisionConflictError(updatedRow?.version ?? 0, input.expectedRevision);
       }
 
-      const updated = await this.getDraft(input.mailboxId, id);
-      if (!updated) throw new Error("Failed to load updated draft.");
-      return updated;
+      if (!updatedRow) throw new Error("Failed to load updated draft.");
+      return mapDraft(updatedRow);
     }
 
     if (input.expectedRevision !== undefined && input.expectedRevision > 0) {
       throw new DraftRevisionConflictError(0, input.expectedRevision);
     }
 
-    const draftCountRow = await this.#db
-      .prepare("SELECT COUNT(*) AS total FROM mail_drafts WHERE mailbox_id = ?")
-      .bind(input.mailboxId)
-      .first<{ total: number }>();
-    if ((draftCountRow?.total ?? 0) >= MAX_DRAFTS_PER_MAILBOX) {
+    const cappedTextBody = truncateUtf8(input.textBody ?? "", MAIL_LIMITS.maxInlineBodyBytes);
+    const cappedHtmlBody =
+      input.htmlBody === undefined || input.htmlBody === null
+        ? null
+        : truncateUtf8(input.htmlBody, MAIL_LIMITS.maxInlineBodyBytes);
+
+    const insertBatch = await this.#db.batch([
+      this.#db
+        .prepare(
+          `INSERT INTO mail_drafts (
+            id, mailbox_id, owner_user_id, from_address, to_json, cc_json, bcc_json,
+            subject, text_body, html_body, body_r2_key, in_reply_to, references_json, attachment_ids_json,
+            scheduled_at, version, locked, created_at, updated_at
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?
+          WHERE (SELECT COUNT(*) FROM mail_drafts WHERE mailbox_id = ?) < ?`,
+        )
+        .bind(
+          id,
+          input.mailboxId,
+          input.ownerUserId,
+          input.fromAddress ?? "",
+          JSON.stringify(input.to ?? []),
+          JSON.stringify(input.cc ?? []),
+          JSON.stringify(input.bcc ?? []),
+          input.subject ?? "",
+          cappedTextBody,
+          cappedHtmlBody,
+          input.bodyR2Key ?? null,
+          input.inReplyTo ?? null,
+          JSON.stringify(input.references ?? []),
+          JSON.stringify(input.attachmentIds ?? []),
+          normalizeUtcIso(input.scheduledAt),
+          fromBool(Boolean(input.locked)),
+          now,
+          now,
+          input.mailboxId,
+          MAX_DRAFTS_PER_MAILBOX,
+        ),
+      this.#db
+        .prepare("SELECT * FROM mail_drafts WHERE id = ? AND mailbox_id = ?")
+        .bind(id, input.mailboxId),
+    ]);
+
+    if ((insertBatch[0]?.meta.changes ?? 0) === 0) {
       throw new DraftLimitExceededError(input.mailboxId, MAX_DRAFTS_PER_MAILBOX);
     }
 
-    await this.#db
-      .prepare(
-        `INSERT INTO mail_drafts (
-          id, mailbox_id, owner_user_id, from_address, to_json, cc_json, bcc_json,
-          subject, text_body, html_body, in_reply_to, references_json, attachment_ids_json,
-          scheduled_at, version, locked, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      )
-      .bind(
-        id,
-        input.mailboxId,
-        input.ownerUserId,
-        input.fromAddress ?? "",
-        JSON.stringify(input.to ?? []),
-        JSON.stringify(input.cc ?? []),
-        JSON.stringify(input.bcc ?? []),
-        input.subject ?? "",
-        input.textBody ?? "",
-        input.htmlBody ?? null,
-        input.inReplyTo ?? null,
-        JSON.stringify(input.references ?? []),
-        JSON.stringify(input.attachmentIds ?? []),
-        normalizeUtcIso(input.scheduledAt),
-        fromBool(Boolean(input.locked)),
-        now,
-        now,
-      )
-      .run();
-
-    const created = await this.getDraft(input.mailboxId, id);
-    if (!created) throw new Error("Failed to load created draft.");
-    return created;
+    const createdRow = (insertBatch[1]?.results?.[0] ?? null) as RawDraftRow | null;
+    if (!createdRow) throw new Error("Failed to load created draft.");
+    return mapDraft(createdRow);
   }
 
   async deleteDraft(mailboxId: string, draftId: string): Promise<boolean> {
     await this.assertMessagesNotOnLegalHold(mailboxId);
-    const res = await this.#db
-      .prepare(
-        `DELETE FROM mail_drafts
-         WHERE mailbox_id = ? AND id = ?
-           AND ${SQL_MAIL_DRAFT_NOT_ON_LEGAL_HOLD}`,
-      )
-      .bind(mailboxId, draftId)
-      .run();
-    const deleted = (res.meta.changes ?? 0) > 0;
+    const batchNow = nowIso();
+    const results = await this.#db.batch([
+      this.#db
+        .prepare(
+          `INSERT OR IGNORE INTO r2_cleanup_outbox (id, bucket, r2_key, reason, created_at)
+           SELECT 'r2c_' || lower(hex(randomblob(8))), 'mail', mail_drafts.body_r2_key, 'draft_delete', ?
+           FROM mail_drafts
+           WHERE mailbox_id = ? AND id = ?
+             AND body_r2_key IS NOT NULL
+             AND body_r2_key != ''
+             AND ${SQL_MAIL_DRAFT_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(batchNow, mailboxId, draftId),
+      this.#db
+        .prepare(
+          `DELETE FROM mail_drafts
+           WHERE mailbox_id = ? AND id = ?
+             AND ${SQL_MAIL_DRAFT_NOT_ON_LEGAL_HOLD}`,
+        )
+        .bind(mailboxId, draftId),
+    ]);
+    const deleted = (results[1]?.meta.changes ?? 0) > 0;
     if (!deleted) {
       const stillPresent = await this.#db
         .prepare("SELECT id FROM mail_drafts WHERE mailbox_id = ? AND id = ?")
@@ -5381,6 +5888,90 @@ export class MailRepository {
     return (results[0]?.meta.changes ?? 0) > 0;
   }
 
+  /**
+   * Builds atomic D1 batch statements that bind each requested uploaded attachment ID
+   * to `messageId` within `mailboxId`.
+   *
+   * Eligibility rules (enforced atomically inside SQL):
+   * - Unbound staged uploads (`mail_uploaded_attachments.message_id IS NULL`) belonging to `mailboxId`
+   *   with no conflicting `mail_attachments` row.
+   * - Existing `mail_attachments` rows already belonging to `messageId` itself, OR belonging to a
+   *   `draft` / `cancelled` message in the same `mailboxId`.
+   * - Rows belonging to another mailbox or to any active/completed message (`queued`, `submitting`,
+   *   `sent`, `received`, `awaiting_dlp`, `failed`, etc.) are never reassigned; the invariant guard
+   *   triggers `NOT NULL constraint failed: mail_attachments.message_id` and rolls back the batch.
+   */
+  #buildAtomicAttachmentBindStatements(
+    mailboxId: string,
+    uniqueAttachmentIds: string[],
+    messageId: string,
+    now: string,
+  ): D1PreparedStatement[] {
+    const stmts: D1PreparedStatement[] = [];
+    for (const attId of uniqueAttachmentIds) {
+      stmts.push(
+        this.#db
+          .prepare(
+            `UPDATE mail_attachments
+             SET message_id = ?
+             WHERE id = ?
+               AND EXISTS (
+                 SELECT 1 FROM mail_uploaded_attachments u
+                 WHERE u.id = mail_attachments.id AND u.mailbox_id = ?
+               )
+               AND EXISTS (
+                 SELECT 1 FROM mail_messages hm
+                 WHERE hm.id = mail_attachments.message_id
+                   AND hm.mailbox_id = ?
+                   AND (hm.id = ? OR hm.status IN ('draft', 'cancelled'))
+               )`,
+          )
+          .bind(messageId, attId, mailboxId, mailboxId, messageId),
+        this.#db
+          .prepare(
+            `INSERT OR IGNORE INTO mail_attachments (
+               id, message_id, filename, mime_type, size_bytes, content_id, is_inline, r2_key, sha256, created_at
+             )
+             SELECT u.id, ?, u.filename, u.mime_type, u.size_bytes, u.content_id, u.is_inline, u.r2_key, u.sha256, ?
+             FROM mail_uploaded_attachments u
+             WHERE u.id = ?
+               AND u.mailbox_id = ?
+               AND (
+                 u.message_id IS NULL
+                 OR u.message_id = ?
+                 OR EXISTS (
+                   SELECT 1 FROM mail_messages hm
+                   WHERE hm.id = u.message_id
+                     AND hm.mailbox_id = ?
+                     AND hm.status IN ('draft', 'cancelled')
+                 )
+               )`,
+          )
+          .bind(messageId, now, attId, mailboxId, messageId, mailboxId),
+        this.#db
+          .prepare(
+            `INSERT INTO mail_attachments (
+               id, message_id, filename, mime_type, size_bytes, content_id, is_inline, r2_key, sha256, created_at
+             )
+             SELECT ?, NULL, '', '', 0, NULL, 0, '', '', ?
+             WHERE NOT EXISTS (
+               SELECT 1 FROM mail_attachments a
+               WHERE a.id = ? AND a.message_id = ?
+             )`,
+          )
+          .bind(attId, now, attId, messageId),
+        this.#db
+          .prepare(
+            `UPDATE mail_uploaded_attachments
+             SET message_id = ?
+             WHERE id = ? AND mailbox_id = ?`,
+          )
+          .bind(messageId, attId, mailboxId),
+      );
+    }
+    return stmts;
+  }
+
   async bindUploadedAttachmentsToMessage(
     mailboxId: string,
     ids: string[],
@@ -5390,8 +5981,7 @@ export class MailRepository {
     if (requestedUniqueIds.length === 0) return [];
     const requestedSet = new Set(requestedUniqueIds);
 
-    // The target message must belong to the caller's mailbox; binding onto another
-    // mailbox's message would graft the caller's staged files across the boundary.
+    // Target message must exist and belong to the requested mailbox.
     const targetMsg = await this.#db
       .prepare("SELECT id, mailbox_id FROM mail_messages WHERE id = ?")
       .bind(messageId)
@@ -5411,101 +6001,62 @@ export class MailRepository {
       );
     }
 
-    // Ownership fence for ids that already exist as mail_attachments rows. Such a row may
-    // only be (re)bound when its current holder message belongs to THIS mailbox (the
-    // cancel-scheduled-send -> resend rebind, or a pre-bound upload on this message).
-    // A row held by another mailbox's message is never moved or claimed; the request
-    // fails openly instead of silently stealing the victim's attachment (or silently
-    // dropping it, which the previous INSERT OR IGNORE + unconditional move allowed).
-    const holdersById = new Map(
-      (
-        await this.#db
-          .prepare(
-            "SELECT a.id AS id, m.mailbox_id AS mailbox_id FROM mail_attachments a " +
-              "INNER JOIN mail_messages m ON m.id = a.message_id " +
-              "WHERE a.id IN (" +
-              requestedUniqueIds.map(() => "?").join(",") +
-              ")",
-          )
-          .bind(...requestedUniqueIds)
-          .all<{ id: string; mailbox_id: string }>()
-      ).results.map((r) => [String(r.id), String(r.mailbox_id)]),
-    );
-    for (const id of requestedUniqueIds) {
-      const holderMailboxId = holdersById.get(id);
-      if (holderMailboxId !== undefined && holderMailboxId !== mailboxId) {
+    // Ownership and lifecycle check for any existing mail_attachments rows:
+    // rows may only be bound if unbound, already on this target message, or held by
+    // a draft/cancelled message within the same mailbox.
+    const existingHolders = await this.#db
+      .prepare(
+        "SELECT a.id AS id, a.message_id AS message_id, m.mailbox_id AS mailbox_id, m.status AS status " +
+          "FROM mail_attachments a " +
+          "INNER JOIN mail_messages m ON m.id = a.message_id " +
+          "WHERE a.id IN (" +
+          requestedUniqueIds.map(() => "?").join(",") +
+          ")",
+      )
+      .bind(...requestedUniqueIds)
+      .all<{ id: string; message_id: string; mailbox_id: string; status: string }>();
+
+    for (const holder of existingHolders.results) {
+      if (holder.mailbox_id !== mailboxId) {
         throw new AttachmentBindingError(
           requestedUniqueIds.length,
           0,
-          "Attachment binding failed: a requested attachment is already bound to another mailbox.",
+          "Attachment binding failed: a requested attachment belongs to another mailbox.",
+        );
+      }
+      if (
+        holder.message_id !== messageId &&
+        holder.status !== "draft" &&
+        holder.status !== "cancelled"
+      ) {
+        throw new AttachmentBindingError(
+          requestedUniqueIds.length,
+          0,
+          `Attachment binding failed: attachment ${holder.id} is already bound to an active or completed message.`,
         );
       }
     }
 
-    const staged = await this.listUploadedAttachmentsByIds(mailboxId, requestedUniqueIds);
-    if (staged.length !== requestedUniqueIds.length) {
-      // Legit pre-bound path: every requested id is already a mail_attachments row on
-      // THIS message (mail.ts inserts those rows directly under fresh att ids, mirroring
-      // the staged uatt ids). Partial coverage still fails openly.
-      const alreadyBound = await this.listMessageAttachments(messageId);
-      const coveredRows = alreadyBound.filter((a) => requestedSet.has(a.id));
-      if (coveredRows.length === requestedUniqueIds.length) {
-        return coveredRows;
+    const now = nowIso();
+    const statements = this.#buildAtomicAttachmentBindStatements(
+      mailboxId,
+      requestedUniqueIds,
+      messageId,
+      now,
+    );
+    try {
+      await this.#db.batch(statements);
+    } catch (err) {
+      if (isAttachmentBindingConstraintError(err)) {
+        throw new AttachmentBindingError(requestedUniqueIds.length, 0);
       }
-      throw new AttachmentBindingError(requestedUniqueIds.length, staged.length);
+      throw err;
     }
 
-    const now = nowIso();
-    const statements: D1PreparedStatement[] = [];
-    for (const item of staged) {
-      statements.push(
-        this.#db
-          .prepare(
-            `INSERT OR IGNORE INTO mail_attachments (
-              id, message_id, filename, mime_type, size_bytes, content_id, is_inline, r2_key, sha256, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .bind(
-            item.id,
-            messageId,
-            item.filename,
-            item.mimeType,
-            item.sizeBytes,
-            item.contentId,
-            fromBool(item.isInline),
-            item.r2Key,
-            item.sha256,
-            now,
-          ),
-        this.#db
-          .prepare(
-            "UPDATE mail_uploaded_attachments SET message_id = ? WHERE id = ? AND mailbox_id = ?",
-          )
-          .bind(messageId, item.id, mailboxId),
-      );
-    }
-    await this.#db.batch(statements);
     const boundAll = await this.listMessageAttachments(messageId);
     const boundRequested = boundAll.filter((a) => requestedSet.has(a.id));
     if (boundRequested.length !== requestedUniqueIds.length) {
-      // INSERT OR IGNORE no-op'd because the id already existed (same-mailbox holder,
-      // confirmed above; cross-mailbox holders already threw). Move ONLY rows whose
-      // current holder message belongs to this mailbox — enforced in the UPDATE itself
-      // by joining mail_messages on the holder mailbox.
-      await this.#db
-        .prepare(
-          "UPDATE mail_attachments SET message_id = ? WHERE id IN (" +
-            requestedUniqueIds.map(() => "?").join(",") +
-            ") AND EXISTS (SELECT 1 FROM mail_messages hm WHERE hm.id = mail_attachments.message_id AND hm.mailbox_id = ?)",
-        )
-        .bind(messageId, ...requestedUniqueIds, mailboxId)
-        .run();
-      const moved = await this.listMessageAttachments(messageId);
-      const movedRequested = moved.filter((a) => requestedSet.has(a.id));
-      if (movedRequested.length !== requestedUniqueIds.length) {
-        throw new AttachmentBindingError(requestedUniqueIds.length, movedRequested.length);
-      }
-      return movedRequested;
+      throw new AttachmentBindingError(requestedUniqueIds.length, boundRequested.length);
     }
     return boundRequested;
   }
@@ -5548,6 +6099,74 @@ export class MailRepository {
       .first<RawAttachmentRow>();
     if (!row) throw new Error("Failed to load inserted attachment.");
     return mapAttachment(row);
+  }
+
+  /**
+   * Atomically inserts all copied/inbound attachment metadata rows for a message and charges
+   * their aggregate `size_bytes` to `mailboxes.storage_used_bytes` inside ONE D1 `batch()`.
+   * Guarantees partial failure leaves zero uncharged attachment rows in D1.
+   */
+  async insertInboundAttachmentsAtomic(
+    mailboxId: string,
+    messageId: string,
+    attachments: Array<{
+      id?: string;
+      filename: string;
+      mimeType: string;
+      sizeBytes: number;
+      contentId?: string | null;
+      isInline?: boolean;
+      r2Key: string;
+      sha256?: string;
+    }>,
+  ): Promise<void> {
+    if (attachments.length === 0) return;
+    const now = nowIso();
+    let totalBytes = 0;
+    const statements: D1PreparedStatement[] = [];
+    for (const att of attachments) {
+      const id = att.id ?? createId("att");
+      const sizeBytes =
+        Number.isFinite(att.sizeBytes) && att.sizeBytes > 0 ? Math.floor(att.sizeBytes) : 0;
+      totalBytes += sizeBytes;
+      statements.push(
+        this.#db
+          .prepare(
+            `INSERT INTO mail_attachments (
+              id, message_id, filename, mime_type, size_bytes, content_id, is_inline, r2_key, sha256, created_at
+            ) VALUES (
+              ?,
+              (SELECT m.id FROM mail_messages m INNER JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE m.id = ? AND m.mailbox_id = ?),
+              ?, ?, ?, ?, ?, ?, ?, ?
+            )`,
+          )
+          .bind(
+            id,
+            messageId,
+            mailboxId,
+            att.filename,
+            att.mimeType,
+            sizeBytes,
+            att.contentId ?? null,
+            fromBool(Boolean(att.isInline)),
+            att.r2Key,
+            att.sha256 ?? "",
+            now,
+          ),
+      );
+    }
+    if (totalBytes > 0) {
+      statements.push(
+        this.#db
+          .prepare(
+            `UPDATE mailboxes
+             SET storage_used_bytes = storage_used_bytes + ?, updated_at = ?
+             WHERE id = ? AND EXISTS (SELECT 1 FROM mail_messages WHERE id = ? AND mailbox_id = ?)`,
+          )
+          .bind(totalBytes, now, mailboxId, messageId, mailboxId),
+      );
+    }
+    await this.#db.batch(statements);
   }
 
   async listMessageAttachments(messageId: string): Promise<MailAttachmentRecord[]> {
@@ -6034,11 +6653,9 @@ export class MailRepository {
   }
 
   /**
-   * Reads purge metadata (body/attachment R2 keys + reclaimed bytes) for a message and
-   * decrements `storage_used_bytes`. CALL-ONCE CONTRACT: this helper decrements at read
-   * time and is NOT idempotent — callers must invoke it exactly once, immediately before
-   * deleting the rows/R2 objects, and never retry it for the same message. It deletes
-   * nothing itself.
+   * Read-only lookup of purge metadata (body/attachment R2 keys + reclaimable bytes)
+   * for a message. Does NOT mutate `storage_used_bytes` or delete rows; use
+   * `purgeMessageAtomic` for atomic deletion with retry-safe quota accounting.
    */
   async purgeMessageMetadata(
     mailboxId: string,
@@ -6060,7 +6677,6 @@ export class MailRepository {
     const attachmentR2Keys = results.map((r) => r.r2_key);
     const attachmentBytes = results.reduce((sum, r) => sum + (r.size_bytes || 0), 0);
     const reclaimedBytes = (msgRow.size_bytes || 0) + attachmentBytes;
-    await this.decrementStorageUsed(mailboxId, reclaimedBytes);
     return { bodyR2Key: msgRow.body_r2_key ?? null, attachmentR2Keys, reclaimedBytes };
   }
 
