@@ -1895,6 +1895,12 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           matchedRules,
           redactedEvidenceJson,
           contentHash,
+          sendRateLimit: {
+            userId: actor.user.id,
+            perMinute: workspaceSettings.sendingLimitPerMinute,
+            perHour: workspaceSettings.sendingLimitPerHour,
+            perDay: workspaceSettings.sendingLimitPerDay,
+          },
           buildResponseJson: ({ messageId, sendJobId, reviewId }) =>
             JSON.stringify({
               status: nextMailState,
@@ -1972,6 +1978,11 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           202,
         );
       } catch (err) {
+        if (err instanceof SendRateLimitExceededError) {
+          return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+            "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+          });
+        }
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: err.message }, 409);
         }
@@ -2467,6 +2478,25 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         response_json: string;
       }>();
 
+    const resolveRsvpReplayCalendarEventId = async (
+      storedResponse: Record<string, unknown>,
+    ): Promise<string | null> => {
+      if (
+        typeof storedResponse.calendarEventId === "string" &&
+        storedResponse.calendarEventId.length > 0
+      ) {
+        return storedResponse.calendarEventId;
+      }
+      if (parsed.data.status !== "accepted" && parsed.data.status !== "tentative") {
+        return null;
+      }
+      const userCalendars = await repos.cal.listCalendars(actor.user.id);
+      const primaryCal = userCalendars[0];
+      if (!primaryCal) return null;
+      const existingEvent = await repos.cal.getEventByUid(primaryCal.id, invite.event.uid);
+      return existingEvent?.id ?? null;
+    };
+
     if (existingIdem) {
       if (existingIdem.payload_hash !== payloadHash) {
         return c.json(
@@ -2501,6 +2531,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           202,
         );
       }
+      const replayCalendarEventId = await resolveRsvpReplayCalendarEventId(storedResponse);
       return c.json({
         ...storedResponse,
         ok: true,
@@ -2508,6 +2539,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         uid: invite.event.uid,
         status: parsed.data.status,
         replyIcs,
+        calendarEventId: replayCalendarEventId,
         replyMessageId: existingIdem.message_id,
         sendJobId: existingIdem.send_job_id,
       });
@@ -2691,6 +2723,12 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           matchedRules,
           redactedEvidenceJson,
           contentHash,
+          sendRateLimit: {
+            userId: actor.user.id,
+            perMinute: workspaceSettings.sendingLimitPerMinute,
+            perHour: workspaceSettings.sendingLimitPerHour,
+            perDay: workspaceSettings.sendingLimitPerDay,
+          },
           buildResponseJson: ({ messageId: heldMsgId, sendJobId: heldJobId, reviewId }) =>
             JSON.stringify({
               status: nextMailState,
@@ -2743,6 +2781,11 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           202,
         );
       } catch (err) {
+        if (err instanceof SendRateLimitExceededError) {
+          return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+            "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+          });
+        }
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: err.message, code: "RSVP_IDEMPOTENCY_CONFLICT" }, 409);
         }
@@ -2757,61 +2800,6 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       text: replyText,
       ...(msg.rfcMessageId ? { inReplyTo: msg.rfcMessageId } : {}),
     });
-
-    let calendarEventId: string | null = null;
-    if (parsed.data.status === "accepted" || parsed.data.status === "tentative") {
-      let userCalendars = await repos.cal.listCalendars(actor.user.id);
-      if (userCalendars.length === 0) {
-        const createdCal = await repos.cal.createCalendar({
-          mailboxId: mailbox.id,
-          ownerUserId: actor.user.id,
-          name: "Primary",
-        });
-        userCalendars = [createdCal];
-      }
-      const primaryCal = userCalendars[0];
-      if (primaryCal) {
-        const existingEvent = await repos.cal.getEventByUid(primaryCal.id, invite.event.uid);
-        const selfLower = fromAddress.trim().toLowerCase();
-        const attendees = (invite.event.attendees ?? []).map((a) => ({
-          email: a.email.trim().toLowerCase(),
-          status:
-            a.email.trim().toLowerCase() === selfLower
-              ? parsed.data.status
-              : mapIcalPartStatToStatus(a.partstat),
-        }));
-        if (!attendees.some((a) => a.email === selfLower)) {
-          attendees.push({ email: selfLower, status: parsed.data.status });
-        }
-
-        if (existingEvent) {
-          const updatedEvt = await repos.cal.updateEvent(existingEvent.id, {
-            title: invite.event.summary || existingEvent.title,
-            startsAt: invite.event.dtstart,
-            endsAt: invite.event.dtend,
-            location: invite.event.location ?? existingEvent.location,
-            description: invite.event.description ?? existingEvent.description,
-            attendees,
-          });
-          calendarEventId = updatedEvt.ok ? updatedEvt.event.id : existingEvent.id;
-        } else {
-          const createdEvt = await repos.cal.createEvent({
-            calendarId: primaryCal.id,
-            ownerUserId: actor.user.id,
-            uid: invite.event.uid,
-            title: invite.event.summary || msg.subject || "Calendar Event",
-            startsAt: invite.event.dtstart,
-            endsAt: invite.event.dtend,
-            allDay: Boolean(invite.event.allDay),
-            timezone: invite.event.tzid ?? "UTC",
-            location: invite.event.location ?? "",
-            description: invite.event.description ?? "",
-            attendees,
-          });
-          calendarEventId = createdEvt.id;
-        }
-      }
-    }
 
     const preReplyMessageId = createId("msg");
     const preSendJobId = createId("job");
@@ -2835,7 +2823,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           ok: true,
           uid: invite.event.uid,
           status: parsed.data.status,
-          calendarEventId,
+          calendarEventId: null,
           replyMessageId: preReplyMessageId,
           sendJobId: preSendJobId,
         }),
@@ -2860,8 +2848,96 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
 
     const replyMessageId = queuedReply.message.id;
     const sendJobId = queuedReply.sendJob.id;
+    let calendarEventId: string | null = null;
 
-    if (!queuedReply.replayed) {
+    if (queuedReply.replayed) {
+      let storedResponse: Record<string, unknown> = {};
+      if (queuedReply.responseJson) {
+        try {
+          storedResponse = JSON.parse(queuedReply.responseJson) as Record<string, unknown>;
+        } catch {
+          storedResponse = {};
+        }
+      }
+      calendarEventId = await resolveRsvpReplayCalendarEventId(storedResponse);
+    } else {
+      if (parsed.data.status === "accepted" || parsed.data.status === "tentative") {
+        let userCalendars = await repos.cal.listCalendars(actor.user.id);
+        if (userCalendars.length === 0) {
+          const createdCal = await repos.cal.createCalendar({
+            mailboxId: mailbox.id,
+            ownerUserId: actor.user.id,
+            name: "Primary",
+          });
+          userCalendars = [createdCal];
+        }
+        const primaryCal = userCalendars[0];
+        if (primaryCal) {
+          const existingEvent = await repos.cal.getEventByUid(primaryCal.id, invite.event.uid);
+          const selfLower = fromAddress.trim().toLowerCase();
+          const attendees = (invite.event.attendees ?? []).map((a) => ({
+            email: a.email.trim().toLowerCase(),
+            status:
+              a.email.trim().toLowerCase() === selfLower
+                ? parsed.data.status
+                : mapIcalPartStatToStatus(a.partstat),
+          }));
+          if (!attendees.some((a) => a.email === selfLower)) {
+            attendees.push({ email: selfLower, status: parsed.data.status });
+          }
+
+          if (existingEvent) {
+            const updatedEvt = await repos.cal.updateEvent(existingEvent.id, {
+              title: invite.event.summary || existingEvent.title,
+              startsAt: invite.event.dtstart,
+              endsAt: invite.event.dtend,
+              location: invite.event.location ?? existingEvent.location,
+              description: invite.event.description ?? existingEvent.description,
+              attendees,
+            });
+            calendarEventId = updatedEvt.ok ? updatedEvt.event.id : existingEvent.id;
+          } else {
+            const createdEvt = await repos.cal.createEvent({
+              calendarId: primaryCal.id,
+              ownerUserId: actor.user.id,
+              uid: invite.event.uid,
+              title: invite.event.summary || msg.subject || "Calendar Event",
+              startsAt: invite.event.dtstart,
+              endsAt: invite.event.dtend,
+              allDay: Boolean(invite.event.allDay),
+              timezone: invite.event.tzid ?? "UTC",
+              location: invite.event.location ?? "",
+              description: invite.event.description ?? "",
+              attendees,
+            });
+            calendarEventId = createdEvt.id;
+          }
+        }
+      }
+
+      if (idempotencyKey && calendarEventId) {
+        await repos.db
+          .prepare(
+            `UPDATE mail_idempotency_keys
+             SET response_json = ?
+             WHERE mailbox_id = ? AND idempotency_key = ?`,
+          )
+          .bind(
+            JSON.stringify({
+              ok: true,
+              uid: invite.event.uid,
+              status: parsed.data.status,
+              calendarEventId,
+              replyMessageId,
+              sendJobId,
+            }),
+            mailbox.id,
+            idempotencyKey,
+          )
+          .run()
+          .catch(() => {});
+      }
+
       const outboundQueue = getOutboundMailQueue(runtime.getEnv());
       if (outboundQueue) {
         await outboundQueue

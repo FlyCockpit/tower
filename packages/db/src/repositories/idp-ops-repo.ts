@@ -1,5 +1,14 @@
 import { MAIL_LIMITS } from "@tower/contracts";
 import { createId, fromBool, nowIso, parseJson, sha256Hex, toBool } from "../utils.ts";
+import {
+  buildConditionalSendRateInsertStatement,
+  isSendRateLimitConstraintError,
+  type NormalizedSendRateParams,
+  normalizeSendRateParams,
+  querySendRateCounts,
+  resolveExceededSendRateWindow,
+  SendRateLimitExceededError,
+} from "./send-rate-limit.ts";
 
 export class PushEndpointOwnershipError extends Error {
   constructor(message = "Push subscription endpoint is owned by another user.") {
@@ -387,6 +396,14 @@ export interface DecideDlpReviewAndUpdateLinkedInput {
   decidedAt?: string;
   nextJobStatus: string;
   nextMessageStatus: string;
+  sendRateLimit?: {
+    perMinute: number;
+    perHour: number;
+    perDay: number;
+    userId?: string;
+    mailboxId?: string;
+    recipientCount?: number;
+  };
 }
 
 export interface RecordFeedbackAndUpsertSuppressionInput {
@@ -3857,7 +3874,52 @@ export class IdpOpsRepository {
     }
 
     const decidedAt = normalizeUtcIso(input.decidedAt) ?? nowIso();
-    const results = await this.#db.batch([
+
+    let rateParams: NormalizedSendRateParams | null = null;
+    if (
+      input.decision === "approved" &&
+      input.nextJobStatus === "queued" &&
+      input.sendRateLimit &&
+      existing.send_job_id
+    ) {
+      const linkedRow = await this.#db
+        .prepare(
+          `SELECT j.mailbox_id, m.to_json, m.cc_json, m.bcc_json
+           FROM mail_send_jobs j
+           LEFT JOIN mail_messages m ON m.id = j.message_id
+           WHERE j.id = ?`,
+        )
+        .bind(existing.send_job_id)
+        .first<{
+          mailbox_id: string;
+          to_json: string | null;
+          cc_json: string | null;
+          bcc_json: string | null;
+        }>();
+      const rateMailboxId =
+        input.sendRateLimit.mailboxId ?? linkedRow?.mailbox_id ?? existing.mailbox_id;
+      const rateUserId = input.sendRateLimit.userId ?? existing.submitted_by_user_id;
+      if (rateMailboxId && rateUserId) {
+        const toList = parseJson<string[]>(linkedRow?.to_json, []);
+        const ccList = parseJson<string[]>(linkedRow?.cc_json, []);
+        const bccList = parseJson<string[]>(linkedRow?.bcc_json, []);
+        const recipientCount =
+          input.sendRateLimit.recipientCount !== undefined
+            ? Math.max(1, Math.trunc(input.sendRateLimit.recipientCount))
+            : Math.max(1, toList.length + ccList.length + bccList.length);
+        rateParams = normalizeSendRateParams({
+          userId: rateUserId,
+          mailboxId: rateMailboxId,
+          recipientCount,
+          perMinute: input.sendRateLimit.perMinute,
+          perHour: input.sendRateLimit.perHour,
+          perDay: input.sendRateLimit.perDay,
+          now: decidedAt,
+        });
+      }
+    }
+
+    const statements: D1PreparedStatement[] = [
       this.#db
         .prepare(
           `UPDATE dlp_reviews
@@ -3892,6 +3954,17 @@ export class IdpOpsRepository {
           input.reviewerUserId,
           decidedAt,
         ),
+    ];
+
+    if (rateParams) {
+      statements.push(
+        buildConditionalSendRateInsertStatement(this.#db, rateParams, {
+          requirePriorChanges: true,
+        }),
+      );
+    }
+
+    statements.push(
       this.#db
         .prepare(
           `UPDATE mail_messages
@@ -3913,7 +3986,31 @@ export class IdpOpsRepository {
           input.reviewerUserId,
           decidedAt,
         ),
-    ]);
+    );
+
+    let results: D1Result<unknown>[];
+    try {
+      results = await this.#db.batch(statements);
+    } catch (err) {
+      if (rateParams && isSendRateLimitConstraintError(err)) {
+        const counts = await querySendRateCounts(
+          this.#db,
+          rateParams.userId,
+          rateParams.mailboxId,
+          rateParams.nowMs,
+        );
+        throw new SendRateLimitExceededError({
+          exceededWindow: resolveExceededSendRateWindow(
+            counts,
+            rateParams.recipientCount,
+            rateParams.limits,
+          ),
+          counts,
+          limits: rateParams.limits,
+        });
+      }
+      throw err;
+    }
 
     const step1Changes = results[0]?.meta.changes ?? 0;
     const latest = await this.#db

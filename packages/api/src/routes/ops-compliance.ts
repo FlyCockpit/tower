@@ -612,6 +612,10 @@ function getOutboundMailQueue(env: TowerEnvBindings): OutboundMailQueueBinding |
   return null;
 }
 
+function sendRateLimitRetryAfter(window: "minute" | "hour" | "day"): string {
+  return window === "minute" ? "60" : window === "hour" ? "3600" : "86400";
+}
+
 interface QueueSendBinding {
   send(message: unknown): Promise<void>;
 }
@@ -4543,7 +4547,9 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     );
 
     try {
-      // SEC-11: Single atomic D1 batch updates dlp_reviews + mail_send_jobs + mail_messages together
+      const workspaceSettings =
+        nextMailState === "queued" ? await repos.ops.getWorkspaceSettings() : null;
+      // SEC-11: Single atomic D1 batch updates dlp_reviews + mail_send_jobs + rate reservation + mail_messages together
       const result = await repos.ops.decideDlpReviewAndUpdateLinkedAtomic({
         reviewId,
         decision: nextReviewDecision,
@@ -4551,6 +4557,15 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         note,
         nextJobStatus: nextMailState,
         nextMessageStatus: nextMailState,
+        ...(workspaceSettings
+          ? {
+              sendRateLimit: {
+                perMinute: workspaceSettings.sendingLimitPerMinute,
+                perHour: workspaceSettings.sendingLimitPerHour,
+                perDay: workspaceSettings.sendingLimitPerDay,
+              },
+            }
+          : {}),
       });
       if (!result.review) {
         return c.json({ error: "DLP review not found" }, 404);
@@ -4635,6 +4650,19 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           { reason: "self_approval_forbidden" },
         );
         return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof SendRateLimitExceededError) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "compliance.dlp.reviews.decide",
+          `dlp_review:${reviewId}`,
+          "denied",
+          { reason: "rate_limit_exceeded", exceededWindow: err.exceededWindow },
+        );
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
       }
       throw err;
     }
@@ -6182,6 +6210,12 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         htmlBody: parsed.data.html ?? null,
         transportId: selectedTransport?.id ?? account.transportId ?? null,
         idempotencyKey: scopedIdempotencyKey,
+        sendRateLimit: {
+          userId: actor?.user.id ?? account.ownerUserId,
+          perMinute: workspaceSettings.sendingLimitPerMinute,
+          perHour: workspaceSettings.sendingLimitPerHour,
+          perDay: workspaceSettings.sendingLimitPerDay,
+        },
       });
     } catch (err) {
       if (reservedLog) {
@@ -6192,6 +6226,11 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
             acceptedRecipients.length,
           )
           .catch(() => {});
+      }
+      if (err instanceof SendRateLimitExceededError) {
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
       }
       throw err;
     }

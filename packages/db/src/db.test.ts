@@ -3587,7 +3587,7 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
 
     // Sequential replay at the cap returns the accepted send without another charge
     const firstQueued = queuedResults.find((r) => r.status === "fulfilled");
-    if (!firstQueued || firstQueued.status !== "fulfilled") {
+    if (firstQueued?.status !== "fulfilled") {
       throw new Error("Expected one fulfilled queued send");
     }
     const firstKey =
@@ -3663,6 +3663,213 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
         .bind(failureNow)
         .first("count"),
     ).toBe(0);
+
+    // Deterministic interleaved same-key requests right at the cap replay instead of returning 429
+    const interleavedNowMs = Date.UTC(2026, 10, 19, 15, 0, 0);
+    const interleavedNow = new Date(interleavedNowMs).toISOString();
+    let initialIdemChecks = 0;
+    let releaseBarrier!: () => void;
+    const barrierPromise = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const interleavedDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        const inner = db.prepare(query);
+        if (
+          !query.trimStart().startsWith("SELECT") ||
+          !query.includes("FROM mail_idempotency_keys")
+        ) {
+          return inner;
+        }
+        return {
+          bind(...values: unknown[]) {
+            const bound = inner.bind(...values);
+            return {
+              ...bound,
+              bind: (...next: unknown[]) => bound.bind(...next),
+              async first<T = unknown>(colName?: string): Promise<T | null> {
+                const res =
+                  colName !== undefined ? await bound.first<T>(colName) : await bound.first<T>();
+                if (res === null && initialIdemChecks < 2) {
+                  initialIdemChecks += 1;
+                  if (initialIdemChecks === 2) {
+                    releaseBarrier();
+                  }
+                  await barrierPromise;
+                }
+                return res;
+              },
+              run: () => bound.run(),
+              all: <T = unknown>() => bound.all<T>(),
+              raw: bound.raw.bind(bound),
+            } as D1PreparedStatement;
+          },
+          first: inner.first.bind(inner),
+          run: inner.run.bind(inner),
+          all: inner.all.bind(inner),
+          raw: inner.raw.bind(inner),
+        } as D1PreparedStatement;
+      },
+      batch: <T = unknown>(stmts: D1PreparedStatement[]) => db.batch<T>(stmts),
+      exec: (q: string) => db.exec(q),
+      withSession: db.withSession.bind(db),
+      dump: () => db.dump(),
+    };
+    const interleavedMailRepo = new MailRepository(interleavedDb);
+    const interleavedInput = {
+      mailboxId: mailbox.id,
+      idempotencyKey: "rate-interleaved-same-key",
+      payloadHash: "sha256-interleaved-same-key",
+      fromName: "Rate Sender",
+      fromAddress: "rate@suite.tower.local",
+      to: ["interleaved@example.org"],
+      subject: "Interleaved same key at cap",
+      textBody: "Both concurrent requests miss initial lookup at cap",
+      now: interleavedNow,
+      sendRateLimit: { userId: user.id, perMinute: 1, perHour: 100, perDay: 100 },
+    };
+    const [interleavedA, interleavedB] = await Promise.all([
+      interleavedMailRepo.createQueuedSendAtomic(interleavedInput),
+      interleavedMailRepo.createQueuedSendAtomic(interleavedInput),
+    ]);
+    expect(initialIdemChecks).toBe(2);
+    expect(interleavedA.message.id).toBe(interleavedB.message.id);
+    expect(interleavedA.sendJob.id).toBe(interleavedB.sendJob.id);
+    expect([interleavedA.replayed, interleavedB.replayed].sort()).toEqual([false, true]);
+    expect(
+      (await mailRepo.getSendRateCounts(user.id, mailbox.id, interleavedNowMs)).userLastMinute,
+    ).toBe(1);
+
+    // Pre-commit failures (IMAP UID assignment or FTS lookup) leave zero rate reservations behind
+    const precommitNowMs = Date.UTC(2026, 10, 20, 15, 0, 0);
+    const precommitNow = new Date(precommitNowMs).toISOString();
+    const makeFailingDb = (failPattern: string): D1Database => ({
+      prepare(query: string): D1PreparedStatement {
+        if (query.includes(failPattern)) {
+          throw new Error(`Simulated pre-commit failure on ${failPattern}`);
+        }
+        return db.prepare(query);
+      },
+      batch: <T = unknown>(stmts: D1PreparedStatement[]) => db.batch<T>(stmts),
+      exec: (q: string) => db.exec(q),
+      withSession: db.withSession.bind(db),
+      dump: () => db.dump(),
+    });
+    for (const pattern of ["mailbox_uid_counters", "mail_fts_meta"]) {
+      const failingMailRepo = new MailRepository(makeFailingDb(pattern));
+      await expect(
+        failingMailRepo.createQueuedSendAtomic({
+          mailboxId: mailbox.id,
+          idempotencyKey: `rate-precommit-${pattern}`,
+          fromName: "Rate Sender",
+          fromAddress: "rate@suite.tower.local",
+          to: ["precommit@example.org"],
+          subject: "Pre-commit failure check",
+          textBody: "Must not charge rate quota on pre-commit error",
+          now: precommitNow,
+          sendRateLimit: { userId: user.id, perMinute: 10, perHour: 100, perDay: 100 },
+        }),
+      ).rejects.toThrow(`Simulated pre-commit failure on ${pattern}`);
+    }
+    expect(
+      await db
+        .prepare("SELECT COUNT(*) AS count FROM mail_send_rate_events WHERE created_at = ?")
+        .bind(precommitNow)
+        .first("count"),
+    ).toBe(0);
+
+    // DLP review approval enforces atomic send-rate limits and preserves awaiting_dlp state on denial
+    const dlpOpsRepo = new IdpOpsRepository(db);
+    const dlpReviewer = await authRepo.createUser({
+      email: "rate-dlp-reviewer@tower.local",
+      displayName: "Rate DLP Reviewer",
+    });
+    const dlpNowMs = Date.UTC(2026, 10, 21, 15, 0, 0);
+    const dlpNow = new Date(dlpNowMs).toISOString();
+    const heldOne = await mailRepo.createHeldDlpSendAtomic({
+      mailboxId: mailbox.id,
+      fromName: "Rate Sender",
+      fromAddress: "rate@suite.tower.local",
+      to: ["dlp1@example.org"],
+      subject: "Held send 1",
+      textBody: "Held body 1",
+      submittedByUserId: user.id,
+      matchedRules: ["rule:approval"],
+      contentHash: "hash-dlp-rate-1",
+      now: dlpNow,
+      sendRateLimit: { userId: user.id, perMinute: 1, perHour: 100, perDay: 100 },
+    });
+    const heldTwo = await mailRepo.createHeldDlpSendAtomic({
+      mailboxId: mailbox.id,
+      fromName: "Rate Sender",
+      fromAddress: "rate@suite.tower.local",
+      to: ["dlp2@example.org"],
+      subject: "Held send 2",
+      textBody: "Held body 2",
+      submittedByUserId: user.id,
+      matchedRules: ["rule:approval"],
+      contentHash: "hash-dlp-rate-2",
+      now: dlpNow,
+      sendRateLimit: { userId: user.id, perMinute: 1, perHour: 100, perDay: 100 },
+    });
+    if (!heldOne.review || !heldTwo.review) {
+      throw new Error("Expected held DLP reviews");
+    }
+    const dlpApprovalResults = await Promise.allSettled([
+      dlpOpsRepo.decideDlpReviewAndUpdateLinkedAtomic({
+        reviewId: heldOne.review.id,
+        decision: "approved",
+        reviewerUserId: dlpReviewer.id,
+        decidedAt: dlpNow,
+        nextJobStatus: "queued",
+        nextMessageStatus: "queued",
+        sendRateLimit: { perMinute: 1, perHour: 100, perDay: 100 },
+      }),
+      dlpOpsRepo.decideDlpReviewAndUpdateLinkedAtomic({
+        reviewId: heldTwo.review.id,
+        decision: "approved",
+        reviewerUserId: dlpReviewer.id,
+        decidedAt: dlpNow,
+        nextJobStatus: "queued",
+        nextMessageStatus: "queued",
+        sendRateLimit: { perMinute: 1, perHour: 100, perDay: 100 },
+      }),
+    ]);
+    expect(dlpApprovalResults.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const dlpRejected = dlpApprovalResults.filter((r) => r.status === "rejected");
+    expect(dlpRejected).toHaveLength(1);
+    expect(
+      dlpRejected.every(
+        (r) => r.status === "rejected" && r.reason instanceof SendRateLimitExceededError,
+      ),
+    ).toBe(true);
+    expect((await mailRepo.getSendRateCounts(user.id, mailbox.id, dlpNowMs)).userLastMinute).toBe(
+      1,
+    );
+    const rejectedReviewId =
+      dlpApprovalResults[0]?.status === "rejected" ? heldOne.review.id : heldTwo.review.id;
+    const rejectedJobId =
+      dlpApprovalResults[0]?.status === "rejected" ? heldOne.sendJob.id : heldTwo.sendJob.id;
+    const rejectedMsgId =
+      dlpApprovalResults[0]?.status === "rejected" ? heldOne.message.id : heldTwo.message.id;
+    expect(
+      await db
+        .prepare("SELECT status FROM dlp_reviews WHERE id = ?")
+        .bind(rejectedReviewId)
+        .first<{ status: string }>(),
+    ).toEqual({ status: "pending" });
+    expect(
+      await db
+        .prepare("SELECT status FROM mail_send_jobs WHERE id = ?")
+        .bind(rejectedJobId)
+        .first<{ status: string }>(),
+    ).toEqual({ status: "awaiting_dlp" });
+    expect(
+      await db
+        .prepare("SELECT status FROM mail_messages WHERE id = ?")
+        .bind(rejectedMsgId)
+        .first<{ status: string }>(),
+    ).toEqual({ status: "awaiting_dlp" });
 
     // Storage quotas recount + Snooze wake + Dual-slot FTS5 rebuild
     const storageBeforeRate = await mailRepo.recountMailboxStorageUsed(mailbox.id);

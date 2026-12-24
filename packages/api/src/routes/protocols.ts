@@ -1316,6 +1316,12 @@ async function executeOutboundSendPipeline(
         matchedRules,
         redactedEvidenceJson,
         contentHash,
+        sendRateLimit: {
+          userId: actor.user.id,
+          perMinute: settings.sendingLimitPerMinute,
+          perHour: settings.sendingLimitPerHour,
+          perDay: settings.sendingLimitPerDay,
+        },
         buildResponseJson: ({ messageId, sendJobId, reviewId }) =>
           JSON.stringify({
             status: nextMailState,
@@ -1402,6 +1408,14 @@ async function executeOutboundSendPipeline(
     } catch (err) {
       if (quotaReserve.reserved) {
         await releaseTransactionalQuota();
+      }
+      if (err instanceof SendRateLimitExceededError) {
+        return {
+          ok: false,
+          status: 429,
+          error: "Outbound sending rate limit exceeded",
+          code: "SEND_RATE_LIMIT_EXCEEDED",
+        };
       }
       if (err instanceof IdempotencyConflictError) {
         return {

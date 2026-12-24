@@ -5638,34 +5638,60 @@ export default {
               domainRecord?.defaultTransportId,
             ]);
             if (resolvedTransport.ok) {
-              const oooSubject =
-                mailbox.oooSubject.trim() || `Out of Office: ${subject.slice(0, 120)}`;
-              const oooText =
-                mailbox.oooBody.trim() ||
-                "Thank you for your email. I am currently out of the office and will respond when I return.";
-              const composedOoo = composeMimeMessage({
-                from: { name: mailbox.displayName || mailbox.localPart, address: mailboxAddress },
-                to: [fromAddress],
-                subject: oooSubject,
-                text: oooText,
-                ...(rfcMessageId ? { inReplyTo: rfcMessageId } : {}),
-                extraHeaders: {
-                  "Auto-Submitted": "auto-replied",
-                  "X-Auto-Response-Suppress": "All",
-                },
+              const oooSettings = workspaceSettings ?? (await idpOpsRepo.getWorkspaceSettings());
+              const rateReservation = await mailRepo.reserveSendRateAtomic({
+                userId: mailbox.ownerUserId,
+                mailboxId: mailbox.id,
+                recipientCount: 1,
+                perMinute: oooSettings.sendingLimitPerMinute,
+                perHour: oooSettings.sendingLimitPerHour,
+                perDay: oooSettings.sendingLimitPerDay,
               });
-              await runtimeEnv.OUTBOUND_MAIL_QUEUE.send({
-                type: "outbound_mail",
-                payload: {
-                  from: mailboxAddress,
+              if (!rateReservation.reserved) {
+                console.warn(
+                  JSON.stringify({
+                    event: "email.inbound.ooo_rate_limited",
+                    mailboxId: mailbox.id,
+                    exceededWindow: rateReservation.exceededWindow,
+                  }),
+                );
+              } else {
+                const oooSubject =
+                  mailbox.oooSubject.trim() || `Out of Office: ${subject.slice(0, 120)}`;
+                const oooText =
+                  mailbox.oooBody.trim() ||
+                  "Thank you for your email. I am currently out of the office and will respond when I return.";
+                const composedOoo = composeMimeMessage({
+                  from: { name: mailbox.displayName || mailbox.localPart, address: mailboxAddress },
                   to: [fromAddress],
                   subject: oooSubject,
                   text: oooText,
-                  rawMime: composedOoo.raw,
-                },
-                transport: resolvedTransport.spec,
-              });
-              await mailRepo.recordOooReply(mailbox.id, fromAddress);
+                  ...(rfcMessageId ? { inReplyTo: rfcMessageId } : {}),
+                  extraHeaders: {
+                    "Auto-Submitted": "auto-replied",
+                    "X-Auto-Response-Suppress": "All",
+                  },
+                });
+                try {
+                  await runtimeEnv.OUTBOUND_MAIL_QUEUE.send({
+                    type: "outbound_mail",
+                    payload: {
+                      from: mailboxAddress,
+                      to: [fromAddress],
+                      subject: oooSubject,
+                      text: oooText,
+                      rawMime: composedOoo.raw,
+                    },
+                    transport: resolvedTransport.spec,
+                  });
+                } catch (sendErr) {
+                  await mailRepo
+                    .releaseSendRateReservation(rateReservation.eventId)
+                    .catch(() => {});
+                  throw sendErr;
+                }
+                await mailRepo.recordOooReply(mailbox.id, fromAddress);
+              }
             }
           }
         } catch (err) {
