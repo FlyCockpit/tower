@@ -9,6 +9,27 @@ import {
   toBool,
 } from "../utils.ts";
 import type { DlpReviewRecord } from "./idp-ops-repo.ts";
+import {
+  assertSendRateWithinLimits,
+  buildConditionalSendRateInsertStatement,
+  buildSendRateCountStatements,
+  isSendRateLimitConstraintError,
+  normalizeSendRateParams,
+  parseSendRateCountRows,
+  querySendRateCounts,
+  resolveExceededSendRateWindow,
+  type SendRateCounts,
+  SendRateLimitExceededError,
+  type SendRateLimits,
+  type SendRateWindow,
+} from "./send-rate-limit.ts";
+
+export {
+  type SendRateCounts,
+  SendRateLimitExceededError,
+  type SendRateLimits,
+  type SendRateWindow,
+};
 
 export class IdempotencyConflictError extends Error {
   constructor(message = "Idempotency key was already used with a different payload.") {
@@ -439,6 +460,12 @@ export interface CreateQueuedSendAtomicInput {
   transportId?: string | null;
   maxAttempts?: number;
   now?: string;
+  sendRateLimit?: {
+    userId: string;
+    perMinute: number;
+    perHour: number;
+    perDay: number;
+  };
 }
 
 export interface CreateQueuedSendAtomicResult {
@@ -481,6 +508,12 @@ export interface CreateHeldDlpSendAtomicInput {
   redactedEvidenceJson?: string;
   contentHash: string;
   now?: string;
+  sendRateLimit?: {
+    userId: string;
+    perMinute: number;
+    perHour: number;
+    perDay: number;
+  };
 }
 
 export interface CreateHeldDlpSendAtomicResult {
@@ -650,13 +683,24 @@ export interface SenderReputationResult {
   scoreAdjustment: number;
 }
 
-export interface SendRateCounts {
-  userLastMinute: number;
-  userLastHour: number;
-  userLastDay: number;
-  mailboxLastHour: number;
-  mailboxLastDay: number;
+export interface ReserveSendRateAtomicInput {
+  userId: string;
+  mailboxId: string;
+  recipientCount: number;
+  perMinute: number;
+  perHour: number;
+  perDay: number;
+  now?: string;
 }
+
+export type ReserveSendRateAtomicResult =
+  | { reserved: true; eventId: string; counts: SendRateCounts }
+  | {
+      reserved: false;
+      eventId: null;
+      counts: SendRateCounts;
+      exceededWindow: SendRateWindow;
+    };
 
 export interface JmapStateRecord {
   mailboxId: string;
@@ -3553,6 +3597,18 @@ export class MailRepository {
     const existingReplay = await loadWinningIdempotency();
     if (existingReplay) return existingReplay;
 
+    const rateParams = input.sendRateLimit
+      ? normalizeSendRateParams({
+          userId: input.sendRateLimit.userId,
+          mailboxId: input.mailboxId,
+          recipientCount: input.to.length + (input.cc?.length ?? 0) + (input.bcc?.length ?? 0),
+          perMinute: input.sendRateLimit.perMinute,
+          perHour: input.sendRateLimit.perHour,
+          perDay: input.sendRateLimit.perDay,
+          now,
+        })
+      : null;
+
     const messageId = input.messageId ?? createId("msg");
     const sendJobId = input.sendJobId ?? createId("job");
     const threadId = input.threadId ?? createId("thr");
@@ -3687,12 +3743,35 @@ export class MailRepository {
       );
     }
 
+    if (rateParams) {
+      statements.push(buildConditionalSendRateInsertStatement(this.#db, rateParams));
+    }
+
     try {
       await this.#db.batch(statements);
     } catch (err) {
-      if (idempotencyKey && isIdempotencyUniqueError(err)) {
+      const rateConstraintHit = Boolean(rateParams) && isSendRateLimitConstraintError(err);
+      if (idempotencyKey && (isIdempotencyUniqueError(err) || rateConstraintHit)) {
         const winner = await loadWinningIdempotency();
-        if (winner) return winner;
+        if (winner) {
+          return winner;
+        }
+      }
+      if (rateParams && rateConstraintHit) {
+        const counts = await this.getSendRateCounts(
+          rateParams.userId,
+          rateParams.mailboxId,
+          rateParams.nowMs,
+        );
+        throw new SendRateLimitExceededError({
+          exceededWindow: resolveExceededSendRateWindow(
+            counts,
+            rateParams.recipientCount,
+            rateParams.limits,
+          ),
+          counts,
+          limits: rateParams.limits,
+        });
       }
       throw err;
     }
@@ -3815,6 +3894,21 @@ export class MailRepository {
 
     const existingReplay = await loadWinningHeld();
     if (existingReplay) return existingReplay;
+
+    if (input.sendRateLimit) {
+      await assertSendRateWithinLimits(
+        this.#db,
+        normalizeSendRateParams({
+          userId: input.sendRateLimit.userId,
+          mailboxId: input.mailboxId,
+          recipientCount: input.to.length + (input.cc?.length ?? 0) + (input.bcc?.length ?? 0),
+          perMinute: input.sendRateLimit.perMinute,
+          perHour: input.sendRateLimit.perHour,
+          perDay: input.sendRateLimit.perDay,
+          now,
+        }),
+      );
+    }
 
     const messageId = input.messageId ?? createId("msg");
     const sendJobId = input.sendJobId ?? createId("job");
@@ -5698,40 +5792,7 @@ export class MailRepository {
     mailboxId: string,
     nowMs: number = Date.now(),
   ): Promise<SendRateCounts> {
-    const minuteAgo = new Date(nowMs - 60_000).toISOString();
-    const hourAgo = new Date(nowMs - 3_600_000).toISOString();
-    const dayAgo = new Date(nowMs - 86_400_000).toISOString();
-
-    const userRow = await this.#db
-      .prepare(
-        `SELECT
-          COALESCE(SUM(CASE WHEN created_at >= ? THEN recipient_count ELSE 0 END), 0) AS last_minute,
-          COALESCE(SUM(CASE WHEN created_at >= ? THEN recipient_count ELSE 0 END), 0) AS last_hour,
-          COALESCE(SUM(recipient_count), 0) AS last_day
-         FROM mail_send_rate_events
-         WHERE user_id = ? AND created_at >= ?`,
-      )
-      .bind(minuteAgo, hourAgo, userId, dayAgo)
-      .first<{ last_minute: number; last_hour: number; last_day: number }>();
-
-    const mailboxRow = await this.#db
-      .prepare(
-        `SELECT
-          COALESCE(SUM(CASE WHEN created_at >= ? THEN recipient_count ELSE 0 END), 0) AS last_hour,
-          COALESCE(SUM(recipient_count), 0) AS last_day
-         FROM mail_send_rate_events
-         WHERE mailbox_id = ? AND created_at >= ?`,
-      )
-      .bind(hourAgo, mailboxId, dayAgo)
-      .first<{ last_hour: number; last_day: number }>();
-
-    return {
-      userLastMinute: userRow?.last_minute ?? 0,
-      userLastHour: userRow?.last_hour ?? 0,
-      userLastDay: userRow?.last_day ?? 0,
-      mailboxLastHour: mailboxRow?.last_hour ?? 0,
-      mailboxLastDay: mailboxRow?.last_day ?? 0,
-    };
+    return querySendRateCounts(this.#db, userId, mailboxId, nowMs);
   }
 
   async recountMailboxStorageUsed(mailboxId: string): Promise<number> {
@@ -5778,6 +5839,135 @@ export class MailRepository {
       totals[mbx.id] = await this.recountMailboxStorageUsed(mbx.id);
     }
     return totals;
+  }
+
+  async reserveSendRateAtomic(
+    input: ReserveSendRateAtomicInput,
+  ): Promise<ReserveSendRateAtomicResult> {
+    const params = normalizeSendRateParams(input);
+    const {
+      eventId,
+      userId,
+      mailboxId,
+      recipientCount: count,
+      limits,
+      now,
+      nowMs,
+      minuteAgo,
+      hourAgo,
+      dayAgo,
+    } = params;
+    const [userCountStmt, mailboxCountStmt] = buildSendRateCountStatements(
+      this.#db,
+      userId,
+      mailboxId,
+      nowMs,
+    );
+
+    const results = await this.#db.batch([
+      this.#db
+        .prepare(
+          `INSERT INTO mail_send_rate_events (id, user_id, mailbox_id, recipient_count, created_at)
+           SELECT ?, ?, ?, ?, ?
+           WHERE (
+             ? <= 0
+             OR (
+               SELECT COALESCE(SUM(recipient_count), 0)
+               FROM mail_send_rate_events
+               WHERE user_id = ? AND created_at >= ?
+             ) + ? <= ?
+           )
+           AND (
+             ? <= 0
+             OR (
+               SELECT COALESCE(SUM(recipient_count), 0)
+               FROM mail_send_rate_events
+               WHERE user_id = ? AND created_at >= ?
+             ) + ? <= ?
+           )
+           AND (
+             ? <= 0
+             OR (
+               SELECT COALESCE(SUM(recipient_count), 0)
+               FROM mail_send_rate_events
+               WHERE user_id = ? AND created_at >= ?
+             ) + ? <= ?
+           )
+           AND (
+             ? <= 0
+             OR (
+               SELECT COALESCE(SUM(recipient_count), 0)
+               FROM mail_send_rate_events
+               WHERE mailbox_id = ? AND created_at >= ?
+             ) + ? <= ?
+           )
+           AND (
+             ? <= 0
+             OR (
+               SELECT COALESCE(SUM(recipient_count), 0)
+               FROM mail_send_rate_events
+               WHERE mailbox_id = ? AND created_at >= ?
+             ) + ? <= ?
+           )
+           RETURNING id`,
+        )
+        .bind(
+          eventId,
+          userId,
+          mailboxId,
+          count,
+          now,
+          limits.perMinute,
+          userId,
+          minuteAgo,
+          count,
+          limits.perMinute,
+          limits.perHour,
+          userId,
+          hourAgo,
+          count,
+          limits.perHour,
+          limits.perDay,
+          userId,
+          dayAgo,
+          count,
+          limits.perDay,
+          limits.perHour,
+          mailboxId,
+          hourAgo,
+          count,
+          limits.perHour,
+          limits.perDay,
+          mailboxId,
+          dayAgo,
+          count,
+          limits.perDay,
+        ),
+      userCountStmt,
+      mailboxCountStmt,
+    ]);
+
+    const rows = (results[0]?.results ?? []) as Array<{ id: string }>;
+    const userRow = (results[1]?.results?.[0] ?? null) as {
+      last_minute?: number;
+      last_hour?: number;
+      last_day?: number;
+    } | null;
+    const mailboxRow = (results[2]?.results?.[0] ?? null) as {
+      last_hour?: number;
+      last_day?: number;
+    } | null;
+    const counts = parseSendRateCountRows(userRow, mailboxRow);
+    if (rows.length === 1) {
+      return { reserved: true, eventId, counts };
+    }
+
+    const exceededWindow = resolveExceededSendRateWindow(counts, count, limits);
+    return { reserved: false, eventId: null, counts, exceededWindow };
+  }
+
+  async releaseSendRateReservation(eventId: string): Promise<void> {
+    await this.#db.prepare("DELETE FROM mail_send_rate_events WHERE id = ?").bind(eventId).run();
   }
 
   async wakeExpiredSnoozes(nowIsoStr: string = nowIso()): Promise<number> {

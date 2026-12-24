@@ -3602,4 +3602,112 @@ describe("Lane G3: Codex Pass 7 Security Remediation Regressions", () => {
       }>();
     expect(afterSecondFeedback).toEqual(beforeSecondFeedback);
   });
+
+  it("enforces workspace send rate limits for Out-of-Office auto-replies without disrupting inbound delivery", async () => {
+    const db = createLocalD1Database({ migrate: true });
+    const mailBucket = new MemoryR2Bucket();
+    const archiveBucket = new MemoryR2Bucket();
+    const outboundQueue = makeMockQueue();
+    const mailRepo = new MailRepository(db);
+    const opsRepo = new IdpOpsRepository(db);
+    const authRepo = new AuthRepository(db);
+
+    const domain = await mailRepo.createDomain({
+      hostname: "acme.io",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+
+    const oooUser = await authRepo.createUser({
+      email: "ooo@acme.io",
+      displayName: "OOO User",
+      role: "user",
+    });
+    const oooMbx = await mailRepo.createMailbox({
+      ownerUserId: oooUser.id,
+      domainId: domain.id,
+      localPart: "ooo",
+      displayName: "OOO User",
+    });
+    await mailRepo.updateMailbox(oooMbx.id, {
+      oooEnabled: true,
+      oooSubject: "Away from desk",
+      oooBody: "I am currently out of the office.",
+    });
+
+    await db
+      .prepare(
+        `INSERT INTO outbound_transports (id, name, kind, config_json, is_default, enabled, data_residency_accepted, created_at, updated_at)
+         VALUES ('tr_ooo_edge', 'OOO Edge', 'edge_email', '{"mode":"binding"}', 1, 1, 1, ?, ?)`,
+      )
+      .bind(nowIso(), nowIso())
+      .run();
+
+    await opsRepo.updateWorkspaceSettings({
+      sendingLimitPerMinute: 1,
+      sendingLimitPerHour: 0,
+      sendingLimitPerDay: 0,
+    });
+
+    const workerEnv = {
+      TOWER_DB: db,
+      MAIL_BUCKET: mailBucket,
+      ARCHIVE_BUCKET: archiveBucket,
+      TOWER_ENCRYPTION_KEY: TEST_KEK_V1,
+      TOWER_BOOTSTRAP_SECRET: TEST_BOOTSTRAP_SECRET,
+      TOWER_TRUSTED_AUTHSERV_ID: "mx.tower.test",
+      OUTBOUND_MAIL_QUEUE: outboundQueue,
+    } as unknown as TowerEnvBindings;
+
+    const workerMod = await import("../../../apps/web/src/worker.ts");
+
+    const inbound1 = makeInboundEmail({
+      from: "sender1@partner.org",
+      to: "ooo@acme.io",
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+        composeMimeMessage({
+          from: { name: "Sender One", address: "sender1@partner.org" },
+          to: ["ooo@acme.io"],
+          messageId: "<ooo-rate-in-1@partner.org>",
+          subject: "Question 1",
+          text: "First inbound message",
+        }).raw,
+      ].join("\r\n"),
+    });
+    const inbound2 = makeInboundEmail({
+      from: "sender2@partner.org",
+      to: "ooo@acme.io",
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+        composeMimeMessage({
+          from: { name: "Sender Two", address: "sender2@partner.org" },
+          to: ["ooo@acme.io"],
+          messageId: "<ooo-rate-in-2@partner.org>",
+          subject: "Question 2",
+          text: "Second inbound message",
+        }).raw,
+      ].join("\r\n"),
+    });
+
+    await workerMod.default.email(inbound1.message, workerEnv);
+    await workerMod.default.email(inbound2.message, workerEnv);
+
+    // Both inbound messages are delivered cleanly despite the OOO rate limit
+    const inboxCount = await db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM mail_messages WHERE mailbox_id = ? AND direction = 'inbound'",
+      )
+      .bind(oooMbx.id)
+      .first<{ cnt: number }>();
+    expect(inboxCount?.cnt).toBe(2);
+
+    // Only the first OOO reply is enqueued and charged against workspace limits
+    expect(outboundQueue.sent).toHaveLength(1);
+    const counts = await mailRepo.getSendRateCounts(oooUser.id, oooMbx.id);
+    expect(counts.userLastMinute).toBe(1);
+    expect(await mailRepo.canSendOooReply(oooMbx.id, "sender1@partner.org")).toBe(false);
+    expect(await mailRepo.canSendOooReply(oooMbx.id, "sender2@partner.org")).toBe(true);
+  });
 });

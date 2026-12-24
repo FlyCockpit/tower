@@ -130,6 +130,7 @@ import {
   type OutboundTransportRecord,
   ProtectedAccountErasureError,
   PushEndpointOwnershipError,
+  SendRateLimitExceededError,
   sanitizeDlqPayloadJson,
   type TowerEnvBindings,
 } from "@tower/db";
@@ -609,6 +610,10 @@ function getOutboundMailQueue(env: TowerEnvBindings): OutboundMailQueueBinding |
     return candidate as OutboundMailQueueBinding;
   }
   return null;
+}
+
+function sendRateLimitRetryAfter(window: "minute" | "hour" | "day"): string {
+  return window === "minute" ? "60" : window === "hour" ? "3600" : "86400";
 }
 
 interface QueueSendBinding {
@@ -3317,21 +3322,9 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
       return { imipEnqueued: 0, invitationsSkippedReason: "storage_quota_exceeded" };
     }
 
+    // Send rate limits are reserved atomically per recipient inside
+    // createQueuedSendAtomic below; the loop breaks when a limit is hit.
     const workspaceSettings = await repos.ops.getWorkspaceSettings();
-    const rateCounts = await repos.mail.getSendRateCounts(actor.user.id, senderMailbox.id);
-    const deliverableCount = deliverableAttendees.length;
-    const rateLimitExceeded =
-      (workspaceSettings.sendingLimitPerMinute > 0 &&
-        rateCounts.userLastMinute + deliverableCount > workspaceSettings.sendingLimitPerMinute) ||
-      (workspaceSettings.sendingLimitPerHour > 0 &&
-        (rateCounts.userLastHour + deliverableCount > workspaceSettings.sendingLimitPerHour ||
-          rateCounts.mailboxLastHour + deliverableCount > workspaceSettings.sendingLimitPerHour)) ||
-      (workspaceSettings.sendingLimitPerDay > 0 &&
-        (rateCounts.userLastDay + deliverableCount > workspaceSettings.sendingLimitPerDay ||
-          rateCounts.mailboxLastDay + deliverableCount > workspaceSettings.sendingLimitPerDay));
-    if (rateLimitExceeded) {
-      return { imipEnqueued: 0, invitationsSkippedReason: "sending_rate_limit_exceeded" };
-    }
 
     const subjectPrefix =
       method === "CANCEL" ? "Cancelled" : sequence > 0 ? "Updated Invitation" : "Invitation";
@@ -3413,6 +3406,7 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     }
 
     let imipEnqueued = 0;
+    let rateLimitExceeded = false;
     const parsedRrule = parseRruleStringToIcal(event.rrule);
     for (const attendeeEmail of deliverableAttendees) {
       const token = rsvpTokens?.[attendeeEmail];
@@ -3464,6 +3458,12 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           subject: subjectLine,
           textBody: bodyLines.join("\n"),
           transportId: activeTransport?.id ?? null,
+          sendRateLimit: {
+            userId: actor.user.id,
+            perMinute: workspaceSettings.sendingLimitPerMinute,
+            perHour: workspaceSettings.sendingLimitPerHour,
+            perDay: workspaceSettings.sendingLimitPerDay,
+          },
         });
         const icsBytes = new TextEncoder().encode(icsContent);
         const icsSha = await sha256Hex(icsBytes);
@@ -3488,7 +3488,6 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           r2Key: icsR2Key,
           sha256: icsSha,
         });
-        await repos.mail.recordSendRateEvent(actor.user.id, senderMailbox.id, 1);
         await outboundQueue.send({
           type: "outbound_mail",
           jobId: queued.sendJob.id,
@@ -3496,11 +3495,18 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           mailboxId: senderMailbox.id,
         });
         imipEnqueued += 1;
-      } catch {
+      } catch (err) {
+        if (err instanceof SendRateLimitExceededError) {
+          rateLimitExceeded = true;
+          break;
+        }
         // Non-fatal: event state is already durably persisted
       }
     }
 
+    if (rateLimitExceeded && imipEnqueued === 0) {
+      return { imipEnqueued: 0, invitationsSkippedReason: "sending_rate_limit_exceeded" };
+    }
     return { imipEnqueued };
   };
 
@@ -4541,7 +4547,9 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
     );
 
     try {
-      // SEC-11: Single atomic D1 batch updates dlp_reviews + mail_send_jobs + mail_messages together
+      const workspaceSettings =
+        nextMailState === "queued" ? await repos.ops.getWorkspaceSettings() : null;
+      // SEC-11: Single atomic D1 batch updates dlp_reviews + mail_send_jobs + rate reservation + mail_messages together
       const result = await repos.ops.decideDlpReviewAndUpdateLinkedAtomic({
         reviewId,
         decision: nextReviewDecision,
@@ -4549,6 +4557,15 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         note,
         nextJobStatus: nextMailState,
         nextMessageStatus: nextMailState,
+        ...(workspaceSettings
+          ? {
+              sendRateLimit: {
+                perMinute: workspaceSettings.sendingLimitPerMinute,
+                perHour: workspaceSettings.sendingLimitPerHour,
+                perDay: workspaceSettings.sendingLimitPerDay,
+              },
+            }
+          : {}),
       });
       if (!result.review) {
         return c.json({ error: "DLP review not found" }, 404);
@@ -4633,6 +4650,19 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
           { reason: "self_approval_forbidden" },
         );
         return c.json({ error: err.message }, 403);
+      }
+      if (err instanceof SendRateLimitExceededError) {
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "compliance.dlp.reviews.decide",
+          `dlp_review:${reviewId}`,
+          "denied",
+          { reason: "rate_limit_exceeded", exceededWindow: err.exceededWindow },
+        );
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
       }
       throw err;
     }
@@ -6180,6 +6210,12 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
         htmlBody: parsed.data.html ?? null,
         transportId: selectedTransport?.id ?? account.transportId ?? null,
         idempotencyKey: scopedIdempotencyKey,
+        sendRateLimit: {
+          userId: actor?.user.id ?? account.ownerUserId,
+          perMinute: workspaceSettings.sendingLimitPerMinute,
+          perHour: workspaceSettings.sendingLimitPerHour,
+          perDay: workspaceSettings.sendingLimitPerDay,
+        },
       });
     } catch (err) {
       if (reservedLog) {
@@ -6190,6 +6226,11 @@ export function registerOpsComplianceRoutes(app: Hono, runtime: TowerRuntime): v
             acceptedRecipients.length,
           )
           .catch(() => {});
+      }
+      if (err instanceof SendRateLimitExceededError) {
+        return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
+          "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
+        });
       }
       throw err;
     }
