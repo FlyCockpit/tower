@@ -36,7 +36,7 @@
     "@tower/config": "workspace:*",
     "@types/node": "^26.6.12",
     "lefthook": "^2.3.3",
-    "turbo": "^2.11.14",
+    "turbo": "^2.11.16",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
