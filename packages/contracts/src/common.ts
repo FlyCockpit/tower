@@ -62,6 +62,7 @@ export const MAIL_LIMITS = {
   maxRecipients: 50,
   maxSubjectLength: 998,
   maxBodyLength: 200_000,
+  maxInlineBodyBytes: 256 * 1024,
   maxSignatureLength: 10_000,
   maxReferencesChain: 30,
   maxBulkActionItems: 100,

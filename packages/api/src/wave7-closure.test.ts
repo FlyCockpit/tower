@@ -1142,7 +1142,10 @@ describe("@tower/api Wave 7 Closure (Pass 3 Security & Cost Findings)", () => {
     await seedDemoWorkspace(db);
 
     const mailRepo = new MailRepository(db);
-    // Insert 5 large messages (~600 KiB each => ~3 MiB total > 2 MiB MAX_BACKUP_CHUNK_PLAINTEXT_BYTES)
+    // Insert 5 large messages. Inline text/html bodies are each capped at
+    // 256 KiB when stored, so pass an oversized body for both parts: each row
+    // legitimately stores ~512 KiB and 5 rows total ~2.5 MiB, still above the
+    // 2 MiB MAX_BACKUP_CHUNK_PLAINTEXT_BYTES bound the chunker must enforce.
     const largeBody = "A".repeat(600 * 1024);
     for (let i = 0; i < 5; i++) {
       await mailRepo.insertMessage({
@@ -1154,6 +1157,7 @@ describe("@tower/api Wave 7 Closure (Pass 3 Security & Cost Findings)", () => {
         to: ["admin@tower.local"],
         subject: `Oversized Backup Row ${i}`,
         textBody: largeBody,
+        htmlBody: largeBody,
       });
     }
 

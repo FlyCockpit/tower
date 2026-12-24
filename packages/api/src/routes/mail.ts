@@ -64,11 +64,13 @@ import {
 } from "@tower/core";
 import {
   type AddressBookRecord,
+  AttachmentBindingError,
   ContactCardEtagConflictError,
   type ContactCardRecord,
   createId,
   type DistributionListRecord,
   type DlpPolicyRecord,
+  DraftLimitExceededError,
   type DraftRecord,
   DraftRevisionConflictError,
   EncryptedObjectIntegrityError,
@@ -78,6 +80,7 @@ import {
   exportMessagesAsMboxrd,
   generateStorageDek,
   IdempotencyConflictError,
+  isBodyOffloadR2Key,
   LegalHoldActiveError,
   MAIL_EXPORT_LIMITS,
   type MailAttachmentRecord,
@@ -110,6 +113,15 @@ import {
   type TowerRuntime,
   unauthorizedResponse,
 } from "../context.ts";
+import {
+  BodyStorageUnavailableError,
+  checkOutboundSenderDomainAllowed,
+  cleanupPurgedR2Keys,
+  cleanupUnreferencedBodyKey,
+  hydrateDraftBodyFromR2,
+  hydrateMessageBodyFromR2,
+  offloadBodyToR2IfNeeded,
+} from "./mail-body-storage.ts";
 
 const VALID_MAIL_STATUSES = new Set<string>([
   "received",
@@ -637,7 +649,29 @@ function sanitizeAttachmentFilename(filename: string): string {
     .replace(/[\r\n\0"\\]/g, "")
     .replace(/[/]/g, "_")
     .trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 200) : "attachment";
+  // Truncate by code point: UTF-16 .slice() can split a surrogate pair and
+  // leave a lone high surrogate, which later makes encodeURIComponent throw.
+  const truncated = Array.from(cleaned).slice(0, 200).join("");
+  return truncated.length > 0 ? truncated : "attachment";
+}
+
+function buildContentDisposition(
+  dispositionType: "attachment" | "inline",
+  filename: string,
+): string {
+  const safe = sanitizeAttachmentFilename(filename);
+  const isAscii = /^[\x20-\x7E]*$/.test(safe);
+  if (isAscii) return dispositionType + '; filename="' + safe + '"';
+  const fallback = Array.from(safe, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code >= 0x20 && code <= 0x7e && ch !== '"' ? ch : "_";
+  }).join("");
+  const asciiName = fallback.length > 0 ? fallback : "attachment";
+  const encoded = encodeURIComponent(safe).replace(
+    /['()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
+  );
+  return dispositionType + '; filename="' + asciiName + "\"; filename*=UTF-8''" + encoded;
 }
 
 function decodeBase64Attachment(
@@ -702,7 +736,7 @@ async function loadRawMimeForMessage(
   mailboxId: string,
   msg: MailMessageRecord,
 ): Promise<Uint8Array | null> {
-  if (!msg.bodyR2Key) return null;
+  if (!msg.bodyR2Key || isBodyOffloadR2Key(msg.bodyR2Key)) return null;
   try {
     const dek = await runtime.getOrCreateMailboxDek(repos, mailboxId);
     const stores = runtime.getObjectStores();
@@ -1412,18 +1446,28 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
 
     const threadId = c.req.param("threadId");
     const messages = await repos.mail.listThreadMessages(mailbox.id, threadId);
-    const views = await Promise.all(
-      messages.map(async (msg) => {
-        const attachments = await repos.mail.listMessageAttachments(msg.id);
-        return formatMailMessageView(msg, attachments);
-      }),
-    );
+    try {
+      const views = await Promise.all(
+        messages.map(async (msg) => {
+          const [hydratedMsg, attachments] = await Promise.all([
+            hydrateMessageBodyFromR2(runtime, repos, mailbox.id, msg),
+            repos.mail.listMessageAttachments(msg.id),
+          ]);
+          return formatMailMessageView(hydratedMsg, attachments);
+        }),
+      );
 
-    return c.json({
-      mailboxId: mailbox.id,
-      threadId,
-      messages: views,
-    });
+      return c.json({
+        mailboxId: mailbox.id,
+        threadId,
+        messages: views,
+      });
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   // GET /api/v1/mail/messages/:id (full message body lazy-load endpoint with attachments)
@@ -1443,12 +1487,22 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const msg = await repos.mail.getMessageById(mailbox.id, messageId);
     if (!msg) return c.json({ error: "Message not found" }, 404);
 
-    const attachments = await repos.mail.listMessageAttachments(msg.id);
+    try {
+      const [hydratedMsg, attachments] = await Promise.all([
+        hydrateMessageBodyFromR2(runtime, repos, mailbox.id, msg),
+        repos.mail.listMessageAttachments(msg.id),
+      ]);
 
-    return c.json({
-      mailboxId: mailbox.id,
-      message: formatMailMessageView(msg, attachments),
-    });
+      return c.json({
+        mailboxId: mailbox.id,
+        message: formatMailMessageView(hydratedMsg, attachments),
+      });
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   // POST /api/v1/mail/messages/send (RFC 5322 + send-as + attachments + quota/rate limits + fail-closed DLP + WORM + queued delivery + Idempotency-Key)
@@ -1492,6 +1546,18 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         );
       }
       fromAddress = requestedFrom;
+    }
+
+    // Enforce outbound domain controls on the effective sender domain (covers both primary and send-as).
+    const senderDomainCheck = await checkOutboundSenderDomainAllowed(repos, fromAddress);
+    if (!senderDomainCheck.allowed) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this sender domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
     }
 
     // RFC 5322 header safety check
@@ -1545,6 +1611,8 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     }
 
     // Expand local distribution lists (cycle-safe) and filter suppressed recipients
+    let distributionListTruncated = false;
+    let distributionListTotal = 0;
     const expandRecipientList = async (list: string[]): Promise<string[]> => {
       const expanded: string[] = [];
       const seen = new Set<string>();
@@ -1562,9 +1630,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
               senderEmail: fromAddress,
               isOrgSender: true,
             });
+            if (dlExpanded.truncated) distributionListTruncated = true;
+            if (dlExpanded.totalRecipientCount > distributionListTotal) {
+              distributionListTotal = dlExpanded.totalRecipientCount;
+            }
             for (const memberEmail of dlExpanded.emails) {
               const memberLower = memberEmail.trim().toLowerCase();
-              if (!seen.has(memberLower) && expanded.length < MAIL_LIMITS.maxRecipients) {
+              if (!seen.has(memberLower)) {
                 seen.add(memberLower);
                 expanded.push(memberLower);
               }
@@ -1572,7 +1644,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
             continue;
           }
         }
-        if (!seen.has(lower) && expanded.length < MAIL_LIMITS.maxRecipients) {
+        if (!seen.has(lower)) {
           seen.add(lower);
           expanded.push(rawAddr);
         }
@@ -1583,6 +1655,22 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const expandedTo = await expandRecipientList(parsed.data.to);
     const expandedCc = await expandRecipientList(parsed.data.cc);
     const expandedBcc = await expandRecipientList(parsed.data.bcc);
+
+    const combinedRecipientCount = expandedTo.length + expandedCc.length + expandedBcc.length;
+    const cappedRecipientCount = distributionListTruncated
+      ? Math.max(combinedRecipientCount, distributionListTotal)
+      : combinedRecipientCount;
+    if (distributionListTruncated || cappedRecipientCount > MAIL_LIMITS.maxRecipients) {
+      return c.json(
+        {
+          error: `Combined recipients exceed the ${MAIL_LIMITS.maxRecipients} recipient limit`,
+          code: "BAD_REQUEST",
+          recipientCount: cappedRecipientCount,
+          maxRecipients: MAIL_LIMITS.maxRecipients,
+        },
+        400,
+      );
+    }
 
     const allRecipients = [...expandedTo, ...expandedCc, ...expandedBcc];
     const allowedTo: string[] = [];
@@ -1648,6 +1736,36 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         storedResponse = JSON.parse(existingIdem.response_json || "{}") as Record<string, unknown>;
       } catch {
         storedResponse = {};
+      }
+      if (uniqueAttachmentIds.length > 0) {
+        const replayBound = await repos.mail.listMessageAttachments(existingIdem.message_id);
+        const replayJob = await repos.db
+          .prepare("SELECT status FROM mail_send_jobs WHERE id = ?")
+          .bind(existingIdem.send_job_id)
+          .first();
+        const replayMsg = await repos.db
+          .prepare("SELECT status FROM mail_messages WHERE id = ?")
+          .bind(existingIdem.message_id)
+          .first();
+        const replayFailed =
+          (replayMsg && replayMsg.status === "failed") ||
+          (replayJob && replayJob.status === "failed") ||
+          replayBound.length !== uniqueAttachmentIds.length;
+        if (replayFailed) {
+          const replayError = new AttachmentBindingError(
+            uniqueAttachmentIds.length,
+            replayBound.length,
+          );
+          return c.json(
+            {
+              error: replayError.message,
+              code: replayError.code,
+              requestedCount: replayError.requestedCount,
+              boundCount: replayError.boundCount,
+            },
+            replayError.status,
+          );
+        }
       }
       if (storedResponse.status === "awaiting_dlp") {
         return c.json(
@@ -1872,9 +1990,32 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       };
       const redactedEvidenceJson = JSON.stringify(redactedEvidencePayload);
 
+      const preHeldMessageId = createId("msg");
+      let heldBodyR2Key: string | null = null;
+      let heldBodyUploaded = false;
       try {
-        // SEC-11: Single atomic D1 batch writes message + FTS + send job + DLP review + idempotency key
-        const held = await repos.mail.createHeldDlpSendAtomic({
+        const offload = await offloadBodyToR2IfNeeded(
+          runtime,
+          repos,
+          mailbox.id,
+          preHeldMessageId,
+          parsed.data.text,
+          sanitized?.html ?? null,
+        );
+        heldBodyR2Key = offload.bodyR2Key;
+        heldBodyUploaded = offload.uploaded;
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, err.status);
+        }
+        throw err;
+      }
+
+      let held: Awaited<ReturnType<typeof repos.mail.createHeldDlpSendAtomic>>;
+      try {
+        // SEC-11: Single atomic D1 batch writes message + FTS + send job + DLP review + attachments + idempotency key
+        held = await repos.mail.createHeldDlpSendAtomic({
+          messageId: preHeldMessageId,
           mailboxId: mailbox.id,
           threadId: resolvedThreadId,
           inReplyTo: parsed.data.inReplyTo ?? null,
@@ -1889,6 +2030,8 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           subject: parsed.data.subject,
           textBody: parsed.data.text,
           htmlBody: sanitized?.html ?? null,
+          bodyR2Key: heldBodyR2Key,
+          attachmentIds: uniqueAttachmentIds,
           scheduledAt: normalizedScheduledAt,
           policyId: matchedPolicyId,
           submittedByUserId: actor.user.id,
@@ -1914,70 +2057,10 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
               matches: dlpResult?.matches ?? [],
             }),
         });
-
-        let storedResponse: Record<string, unknown> = {};
-        if (held.responseJson) {
-          try {
-            storedResponse = JSON.parse(held.responseJson) as Record<string, unknown>;
-          } catch {
-            storedResponse = {};
-          }
-        }
-
-        if (!held.replayed) {
-          if (uniqueAttachmentIds.length > 0) {
-            await repos.mail.bindUploadedAttachmentsToMessage(
-              mailbox.id,
-              uniqueAttachmentIds,
-              held.message.id,
-            );
-          }
-          if (parsed.data.draftId) {
-            try {
-              await repos.mail.deleteDraft(mailbox.id, parsed.data.draftId);
-            } catch (draftErr) {
-              if (!(draftErr instanceof LegalHoldActiveError)) throw draftErr;
-            }
-          }
-          await repos.mail.bumpJmapState(mailbox.id, "email");
-          await runtime.appendAudit(
-            repos,
-            actor,
-            "mail.send.dlp_review_queued",
-            `dlp_review:${held.review?.id ?? held.sendJob.id}`,
-            "ok",
-            {
-              sendJobId: held.sendJob.id,
-              messageId: held.message.id,
-              budgetTruncated: dlpResult?.budgetTruncated ?? false,
-              ...(holdReason ? { reason: holdReason } : {}),
-              nextState: nextMailState,
-            },
-          );
-        }
-
-        return c.json(
-          {
-            ...storedResponse,
-            replayed: held.replayed,
-            status: nextMailState,
-            deliveryState: "pending_review" as const,
-            verdict: "require-approval" as const,
-            budgetTruncated:
-              typeof storedResponse.budgetTruncated === "boolean"
-                ? storedResponse.budgetTruncated
-                : (dlpResult?.budgetTruncated ?? false),
-            ...(holdReason ? { reason: holdReason } : {}),
-            ...(held.review?.id ? { reviewId: held.review.id } : {}),
-            sendJobId: held.sendJob.id,
-            messageId: held.message.id,
-            ...(Array.isArray(storedResponse.matches)
-              ? { matches: storedResponse.matches }
-              : { matches: dlpResult?.matches ?? [] }),
-          },
-          202,
-        );
       } catch (err) {
+        if (heldBodyUploaded && heldBodyR2Key) {
+          await cleanupUnreferencedBodyKey(runtime, repos, heldBodyR2Key, "dlp_send_rollback");
+        }
         if (err instanceof SendRateLimitExceededError) {
           return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
             "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
@@ -1986,8 +2069,106 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: err.message }, 409);
         }
+        if (err instanceof AttachmentBindingError) {
+          return c.json(
+            {
+              error: err.message,
+              code: err.code,
+              requestedCount: err.requestedCount,
+              boundCount: err.boundCount,
+            },
+            err.status,
+          );
+        }
         throw err;
       }
+
+      if (
+        held.replayed &&
+        heldBodyUploaded &&
+        heldBodyR2Key &&
+        held.message.id !== preHeldMessageId
+      ) {
+        await cleanupUnreferencedBodyKey(runtime, repos, heldBodyR2Key, "dlp_send_replay_unused");
+      }
+
+      let storedResponse: Record<string, unknown> = {};
+      if (held.responseJson) {
+        try {
+          storedResponse = JSON.parse(held.responseJson) as Record<string, unknown>;
+        } catch {
+          storedResponse = {};
+        }
+      }
+
+      if (held.replayed && uniqueAttachmentIds.length > 0) {
+        const boundOnReplay = await repos.mail.listMessageAttachments(held.message.id);
+        const bindingFailedOnReplay =
+          held.message.status === "failed" ||
+          held.sendJob.status === "failed" ||
+          boundOnReplay.length !== uniqueAttachmentIds.length;
+        if (bindingFailedOnReplay) {
+          const replayError = new AttachmentBindingError(
+            uniqueAttachmentIds.length,
+            boundOnReplay.length,
+          );
+          return c.json(
+            {
+              error: replayError.message,
+              code: replayError.code,
+              requestedCount: replayError.requestedCount,
+              boundCount: replayError.boundCount,
+            },
+            replayError.status,
+          );
+        }
+      }
+      if (!held.replayed) {
+        if (parsed.data.draftId) {
+          try {
+            await repos.mail.deleteDraft(mailbox.id, parsed.data.draftId);
+          } catch (draftErr) {
+            if (!(draftErr instanceof LegalHoldActiveError)) throw draftErr;
+          }
+        }
+        await repos.mail.bumpJmapState(mailbox.id, "email");
+        await runtime.appendAudit(
+          repos,
+          actor,
+          "mail.send.dlp_review_queued",
+          `dlp_review:${held.review?.id ?? held.sendJob.id}`,
+          "ok",
+          {
+            sendJobId: held.sendJob.id,
+            messageId: held.message.id,
+            budgetTruncated: dlpResult?.budgetTruncated ?? false,
+            ...(holdReason ? { reason: holdReason } : {}),
+            nextState: nextMailState,
+          },
+        );
+      }
+
+      return c.json(
+        {
+          ...storedResponse,
+          replayed: held.replayed,
+          status: nextMailState,
+          deliveryState: "pending_review" as const,
+          verdict: "require-approval" as const,
+          budgetTruncated:
+            typeof storedResponse.budgetTruncated === "boolean"
+              ? storedResponse.budgetTruncated
+              : (dlpResult?.budgetTruncated ?? false),
+          ...(holdReason ? { reason: holdReason } : {}),
+          ...(held.review?.id ? { reviewId: held.review.id } : {}),
+          sendJobId: held.sendJob.id,
+          messageId: held.message.id,
+          ...(Array.isArray(storedResponse.matches)
+            ? { matches: storedResponse.matches }
+            : { matches: dlpResult?.matches ?? [] }),
+        },
+        202,
+      );
     }
 
     const nextMailState = assertTransition(OUTBOUND_MAIL_MACHINE, "draft", "SUBMIT");
@@ -2009,10 +2190,30 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
 
     // Outbound WORM compliance journaling is performed once in the worker delivery finalization step
     // (after attachments are bound and the final MIME is composed) to prevent duplicate entries.
-
+    let queuedBodyR2Key: string | null = null;
+    let queuedBodyUploaded = false;
     try {
-      // COST-04: Single atomic D1 batch writes message ('queued') + FTS + send job ('queued') + idempotency key
-      const result = await repos.mail.createQueuedSendAtomic({
+      const offload = await offloadBodyToR2IfNeeded(
+        runtime,
+        repos,
+        mailbox.id,
+        preMessageId,
+        parsed.data.text,
+        sanitized?.html ?? null,
+      );
+      queuedBodyR2Key = offload.bodyR2Key;
+      queuedBodyUploaded = offload.uploaded;
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+
+    let result: Awaited<ReturnType<typeof repos.mail.createQueuedSendAtomic>>;
+    try {
+      // COST-04: Single atomic D1 batch writes message ('queued') + FTS + send job ('queued') + attachments + idempotency key
+      result = await repos.mail.createQueuedSendAtomic({
         messageId: preMessageId,
         mailboxId: mailbox.id,
         threadId: resolvedThreadId,
@@ -2029,6 +2230,8 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         subject: parsed.data.subject,
         textBody: parsed.data.text,
         htmlBody: sanitized?.html ?? null,
+        bodyR2Key: queuedBodyR2Key,
+        attachmentIds: uniqueAttachmentIds,
         scheduledAt: normalizedScheduledAt,
         sendRateLimit: {
           userId: actor.user.id,
@@ -2037,91 +2240,10 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           perDay: workspaceSettings.sendingLimitPerDay,
         },
       });
-
-      let boundAttachments: MailAttachmentRecord[] = [];
-      let enqueued = false;
-      let enqueuePendingRecovery = false;
-      if (!result.replayed) {
-        if (uniqueAttachmentIds.length > 0) {
-          boundAttachments = await repos.mail.bindUploadedAttachmentsToMessage(
-            mailbox.id,
-            uniqueAttachmentIds,
-            result.message.id,
-          );
-        }
-        if (parsed.data.draftId) {
-          try {
-            await repos.mail.deleteDraft(mailbox.id, parsed.data.draftId);
-          } catch (draftErr) {
-            if (!(draftErr instanceof LegalHoldActiveError)) throw draftErr;
-          }
-        }
-        await repos.mail.bumpJmapState(mailbox.id, "email");
-
-        const outboundQueue = getOutboundMailQueue(runtime.getEnv());
-        if (outboundQueue) {
-          try {
-            await outboundQueue.send({
-              type: "outbound_mail",
-              jobId: result.sendJob.id,
-              messageId: result.message.id,
-              mailboxId: mailbox.id,
-            });
-            enqueued = true;
-          } catch {
-            // COST-04: Keep `queued` rows intact in D1 so the Worker cron outbox sweep recovers delivery
-            enqueuePendingRecovery = true;
-          }
-        }
-
-        await enqueueOutboundMailWebhooks(
-          repos,
-          runtime,
-          mailbox.id,
-          {
-            event: "message.outbound",
-            timestamp: nowIso(),
-            mailboxId: mailbox.id,
-            messageId: result.message.id,
-            sendJobId: result.sendJob.id,
-            fromAddress,
-            to: allowedTo,
-            cc: allowedCc,
-            subject: parsed.data.subject,
-            rfcMessageId: composed.messageId,
-            scheduledAt: result.sendJob.scheduledAt,
-          },
-          { textBody: parsed.data.text, htmlBody: sanitized?.html ?? null },
-        );
-
-        await runtime.appendAudit(repos, actor, "mail.send", `message:${result.message.id}`, "ok", {
-          rfcMessageId: composed.messageId,
-          recipientCount: composed.envelopeRecipients.length,
-          deliveryState: nextMailState,
-          enqueued,
-          ...(enqueuePendingRecovery ? { enqueuePendingRecovery: true } : {}),
-        });
-      } else if (uniqueAttachmentIds.length > 0) {
-        boundAttachments = await repos.mail.listMessageAttachments(result.message.id);
-      }
-
-      return c.json(
-        {
-          replayed: result.replayed,
-          queued: result.message.status === nextMailState,
-          messageId: result.message.id,
-          sendJobId: result.sendJob.id,
-          status: result.message.status,
-          deliveryState: result.message.status,
-          scheduledAt: result.sendJob.scheduledAt,
-          enqueued,
-          ...(enqueuePendingRecovery ? { enqueuePendingRecovery: true } : {}),
-          rfcMessageId: composed.messageId,
-          message: formatMailMessageView(result.message, boundAttachments),
-        },
-        result.replayed ? 200 : 201,
-      );
     } catch (err) {
+      if (queuedBodyUploaded && queuedBodyR2Key) {
+        await cleanupUnreferencedBodyKey(runtime, repos, queuedBodyR2Key, "send_rollback");
+      }
       if (err instanceof SendRateLimitExceededError) {
         return c.json({ error: err.message, code: "RATE_LIMIT_EXCEEDED" }, 429, {
           "Retry-After": sendRateLimitRetryAfter(err.exceededWindow),
@@ -2130,8 +2252,139 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       if (err instanceof IdempotencyConflictError) {
         return c.json({ error: err.message }, 409);
       }
+      if (err instanceof AttachmentBindingError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            requestedCount: err.requestedCount,
+            boundCount: err.boundCount,
+          },
+          err.status,
+        );
+      }
       throw err;
     }
+
+    // D1 has committed. Clean up the newly uploaded R2 key ONLY when an existing idempotent row won.
+    // Never delete a committed message's R2 body if post-commit work (draft delete/queue/webhook/audit) throws.
+    if (
+      result.replayed &&
+      queuedBodyUploaded &&
+      queuedBodyR2Key &&
+      result.message.id !== preMessageId
+    ) {
+      await cleanupUnreferencedBodyKey(runtime, repos, queuedBodyR2Key, "send_replay_unused");
+    }
+
+    let boundAttachments: MailAttachmentRecord[] = result.boundAttachments ?? [];
+    let enqueued = false;
+    let enqueuePendingRecovery = false;
+    if (!result.replayed) {
+      if (parsed.data.draftId) {
+        try {
+          await repos.mail.deleteDraft(mailbox.id, parsed.data.draftId);
+        } catch (draftErr) {
+          if (!(draftErr instanceof LegalHoldActiveError)) throw draftErr;
+        }
+      }
+      await repos.mail.bumpJmapState(mailbox.id, "email");
+
+      const outboundQueue = getOutboundMailQueue(runtime.getEnv());
+      if (outboundQueue) {
+        try {
+          await outboundQueue.send({
+            type: "outbound_mail",
+            jobId: result.sendJob.id,
+            messageId: result.message.id,
+            mailboxId: mailbox.id,
+          });
+          enqueued = true;
+        } catch {
+          // COST-04: Keep `queued` rows intact in D1 so the Worker cron outbox sweep recovers delivery
+          enqueuePendingRecovery = true;
+        }
+      }
+
+      await enqueueOutboundMailWebhooks(
+        repos,
+        runtime,
+        mailbox.id,
+        {
+          event: "message.outbound",
+          timestamp: nowIso(),
+          mailboxId: mailbox.id,
+          messageId: result.message.id,
+          sendJobId: result.sendJob.id,
+          fromAddress,
+          to: allowedTo,
+          cc: allowedCc,
+          subject: parsed.data.subject,
+          rfcMessageId: composed.messageId,
+          scheduledAt: result.sendJob.scheduledAt,
+        },
+        { textBody: parsed.data.text, htmlBody: sanitized?.html ?? null },
+      );
+
+      await runtime.appendAudit(repos, actor, "mail.send", `message:${result.message.id}`, "ok", {
+        rfcMessageId: composed.messageId,
+        recipientCount: composed.envelopeRecipients.length,
+        deliveryState: nextMailState,
+        enqueued,
+        ...(enqueuePendingRecovery ? { enqueuePendingRecovery: true } : {}),
+      });
+    } else if (uniqueAttachmentIds.length > 0) {
+      boundAttachments = await repos.mail.listMessageAttachments(result.message.id);
+      const bindingFailed =
+        result.message.status === "failed" ||
+        result.sendJob.status === "failed" ||
+        boundAttachments.length !== uniqueAttachmentIds.length;
+      if (bindingFailed) {
+        const replayError = new AttachmentBindingError(
+          uniqueAttachmentIds.length,
+          boundAttachments.length,
+        );
+        return c.json(
+          {
+            error: replayError.message,
+            code: replayError.code,
+            requestedCount: replayError.requestedCount,
+            boundCount: replayError.boundCount,
+          },
+          replayError.status,
+        );
+      }
+    }
+
+    let hydratedMessage: MailMessageRecord;
+    try {
+      hydratedMessage =
+        result.message.bodyR2Key && !result.replayed
+          ? { ...result.message, textBody: parsed.data.text, htmlBody: sanitized?.html ?? null }
+          : await hydrateMessageBodyFromR2(runtime, repos, mailbox.id, result.message);
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+
+    return c.json(
+      {
+        replayed: result.replayed,
+        queued: result.message.status === nextMailState,
+        messageId: result.message.id,
+        sendJobId: result.sendJob.id,
+        status: result.message.status,
+        deliveryState: result.message.status,
+        scheduledAt: result.sendJob.scheduledAt,
+        enqueued,
+        ...(enqueuePendingRecovery ? { enqueuePendingRecovery: true } : {}),
+        rfcMessageId: composed.messageId,
+        message: formatMailMessageView(hydratedMessage, boundAttachments),
+      },
+      result.replayed ? 200 : 201,
+    );
   });
 
   // POST /api/v1/mail/jobs/:id/cancel (cancel a queued scheduled send)
@@ -2207,21 +2460,69 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     let restoredDraft: DraftRecord | null = null;
     if (cancelledMsg) {
       const boundAtts = await repos.mail.listMessageAttachments(cancelledMsg.id);
-      restoredDraft = await repos.mail.upsertDraft({
-        mailboxId: mailbox.id,
-        ownerUserId: actor.user.id,
-        fromAddress: cancelledMsg.fromAddress,
-        to: cancelledMsg.to,
-        cc: cancelledMsg.cc,
-        bcc: cancelledMsg.bcc,
-        subject: cancelledMsg.subject,
-        textBody: cancelledMsg.textBody,
-        htmlBody: cancelledMsg.htmlBody,
-        inReplyTo: cancelledMsg.inReplyTo,
-        references: cancelledMsg.references,
-        attachmentIds: boundAtts.map((a) => a.id),
-        scheduledAt: null,
-      });
+      const restoreDraftId = createId("drf");
+      let restoreBodyR2Key: string | null = null;
+      let restoreDraftCommitted = false;
+      try {
+        const hydratedCancelled = await hydrateMessageBodyFromR2(
+          runtime,
+          repos,
+          mailbox.id,
+          cancelledMsg,
+        );
+        const offload = await offloadBodyToR2IfNeeded(
+          runtime,
+          repos,
+          mailbox.id,
+          restoreDraftId,
+          hydratedCancelled.textBody,
+          hydratedCancelled.htmlBody,
+          { immutableVersion: true },
+        );
+        restoreBodyR2Key = offload.bodyR2Key;
+        restoredDraft = await repos.mail.upsertDraft({
+          id: restoreDraftId,
+          mailboxId: mailbox.id,
+          ownerUserId: actor.user.id,
+          fromAddress: hydratedCancelled.fromAddress,
+          to: hydratedCancelled.to,
+          cc: hydratedCancelled.cc,
+          bcc: hydratedCancelled.bcc,
+          subject: hydratedCancelled.subject,
+          textBody: hydratedCancelled.textBody,
+          htmlBody: hydratedCancelled.htmlBody,
+          bodyR2Key: restoreBodyR2Key,
+          inReplyTo: hydratedCancelled.inReplyTo,
+          references: hydratedCancelled.references,
+          attachmentIds: boundAtts.map((a) => a.id),
+          scheduledAt: null,
+        });
+        restoreDraftCommitted = true;
+        if (restoredDraft && restoreBodyR2Key) {
+          restoredDraft = {
+            ...restoredDraft,
+            textBody: hydratedCancelled.textBody,
+            htmlBody: hydratedCancelled.htmlBody,
+          };
+        }
+      } catch (restoreErr) {
+        if (!restoreDraftCommitted && restoreBodyR2Key) {
+          await cleanupUnreferencedBodyKey(
+            runtime,
+            repos,
+            restoreBodyR2Key,
+            "cancel_draft_restore_rollback",
+          );
+        }
+        // Draft cap reached or body storage unavailable: the send is already cancelled;
+        // never mask that success with a 500. The cancelled message snapshot stays in mail_messages.
+        if (
+          !(restoreErr instanceof DraftLimitExceededError) &&
+          !(restoreErr instanceof BodyStorageUnavailableError)
+        ) {
+          throw restoreErr;
+        }
+      }
     }
 
     await repos.mail.bumpJmapState(mailbox.id, "email");
@@ -2263,8 +2564,15 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
 
     const messageId = c.req.param("id");
     try {
-      const deleted = await repos.mail.deleteMessage(mailbox.id, messageId);
-      if (!deleted) return c.json({ error: "Message not found" }, 404);
+      const purgeRes = await repos.mail.purgeMessageAtomic(mailbox.id, messageId, "user_delete");
+      if (!purgeRes.deleted) return c.json({ error: "Message not found" }, 404);
+      const purgeKeys = [
+        ...(purgeRes.bodyR2Key ? [purgeRes.bodyR2Key] : []),
+        ...purgeRes.attachmentR2Keys,
+      ];
+      if (purgeKeys.length > 0) {
+        await cleanupPurgedR2Keys(runtime, repos, purgeKeys);
+      }
     } catch (err) {
       if (err instanceof LegalHoldActiveError) {
         return c.json({ error: err.message, code: err.code, holdIds: err.holdIds }, err.status);
@@ -2358,6 +2666,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     if (!authMbx.mailbox) return c.json({ error: authMbx.error }, authMbx.status);
     const mailbox = authMbx.mailbox;
 
+    const outboundDomain = await repos.mail.getDomainById(mailbox.domainId);
+    if (!outboundDomain || outboundDomain.status !== "active" || !outboundDomain.outboundEnabled) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this mailbox domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
+    }
+
     const parsed = mailRsvpSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
       return c.json({ error: "Invalid RSVP payload", details: parsed.error.flatten() }, 400);
@@ -2404,6 +2723,16 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       mailbox,
       actor.user.displayName,
     );
+    const rsvpSenderDomainCheck = await checkOutboundSenderDomainAllowed(repos, fromAddress);
+    if (!rsvpSenderDomainCheck.allowed) {
+      return c.json(
+        {
+          error: "Outbound sending is disabled for this sender domain",
+          code: "DOMAIN_OUTBOUND_DISABLED",
+        },
+        403,
+      );
+    }
 
     // Verify this mailbox (or one of its send-as aliases) is an invited attendee or message recipient
     const mailboxAddresses = new Set(
@@ -2997,6 +3326,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const existing = await repos.mail.getMessageById(mailbox.id, messageId);
     if (!existing) return c.json({ error: "Message not found" }, 404);
 
+    if (parsed.data.folderId) {
+      const ownedFolders = await repos.mail.listFolders(mailbox.id);
+      if (!ownedFolders.some((f) => f.id === parsed.data.folderId)) {
+        return c.json({ error: "Folder not found", code: "FOLDER_NOT_FOUND" }, 404);
+      }
+    }
+
     let nextFolderId = parsed.data.folderId;
     if (
       parsed.data.status === "archived" ||
@@ -3062,6 +3398,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       }
     }
 
+    if (parsed.data.action === "folder" && parsed.data.targetFolderId) {
+      const ownedFolders = await repos.mail.listFolders(mailbox.id);
+      if (!ownedFolders.some((f) => f.id === parsed.data.targetFolderId)) {
+        return c.json({ error: "Folder not found", code: "FOLDER_NOT_FOUND" }, 404);
+      }
+    }
+
     const processedIds: string[] = [];
     const conflictedIds: string[] = [];
     const skippedIds: string[] = [];
@@ -3113,16 +3456,35 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           break;
       }
 
-      let updated: MailMessageRecord | null;
+      let updated: MailMessageRecord | null = null;
+      let purged = false;
       try {
-        updated = await repos.mail.updateMessage(mailbox.id, msgId, patch);
+        if (parsed.data.action === "purge") {
+          const purgeRes = await repos.mail.purgeMessageAtomic(
+            mailbox.id,
+            msgId,
+            "user_bulk_purge",
+          );
+          if (purgeRes.deleted) {
+            purged = true;
+            const purgeKeys = [
+              ...(purgeRes.bodyR2Key ? [purgeRes.bodyR2Key] : []),
+              ...purgeRes.attachmentR2Keys,
+            ];
+            if (purgeKeys.length > 0) {
+              await cleanupPurgedR2Keys(runtime, repos, purgeKeys);
+            }
+          }
+        } else {
+          updated = await repos.mail.updateMessage(mailbox.id, msgId, patch);
+        }
       } catch (err) {
         if (err instanceof LegalHoldActiveError) {
           return c.json({ error: err.message, code: err.code, holdIds: err.holdIds }, err.status);
         }
         throw err;
       }
-      if (updated || patch.status === "deleted") {
+      if (updated || purged) {
         processedIds.push(msgId);
         await applySpamFeedbackTransition(repos, mailbox.id, existing, patch.status);
       } else {
@@ -4244,9 +4606,10 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         ACTIVE_ATTACHMENT_MIMES.has(baseMime) ||
         !SAFE_INLINE_ATTACHMENT_MIMES.has(baseMime);
 
-      const disposition = forceDownload
-        ? `attachment; filename="${safeFilename}"`
-        : `inline; filename="${safeFilename}"`;
+      const disposition = buildContentDisposition(
+        forceDownload ? "attachment" : "inline",
+        safeFilename,
+      );
 
       const bodyBytes = new Uint8Array(new ArrayBuffer(decrypted.data.byteLength));
       bodyBytes.set(decrypted.data);
@@ -4295,7 +4658,18 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const includePrivateBcc = await canViewPrivateBcc(repos, actor, mailbox.id, redactRequested);
 
     const rawMimeBytes = await loadRawMimeForMessage(runtime, repos, mailbox.id, msg);
-    const exported = exportMessageAsEml(toExportableMailMessage(msg, rawMimeBytes), {
+    let exportSource: MailMessageRecord = msg;
+    if (rawMimeBytes === null && msg.bodyR2Key) {
+      try {
+        exportSource = await hydrateMessageBodyFromR2(runtime, repos, mailbox.id, msg);
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, err.status);
+        }
+        throw err;
+      }
+    }
+    const exported = exportMessageAsEml(toExportableMailMessage(exportSource, rawMimeBytes), {
       includePrivateBcc,
     });
     const safeFileId = sanitizeAttachmentFilename(messageId);
@@ -4431,12 +4805,18 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         }
 
         const rawMimeBytes = await loadRawMimeForMessage(runtime, repos, mailbox.id, msg);
+        const exportMsg =
+          rawMimeBytes === null && msg.bodyR2Key
+            ? await hydrateMessageBodyFromR2(runtime, repos, mailbox.id, msg)
+            : msg;
         const msgBytes =
           rawMimeBytes !== null
             ? rawMimeBytes.byteLength
             : Math.max(
                 estimatedBytes,
-                encoder.encode(`${msg.subject}\n${msg.textBody}\n${msg.htmlBody ?? ""}`).byteLength,
+                encoder.encode(
+                  `${exportMsg.subject}\n${exportMsg.textBody}\n${exportMsg.htmlBody ?? ""}`,
+                ).byteLength,
               );
         accumulatedBytes += msgBytes;
         if (accumulatedBytes > maxExportBytes) {
@@ -4449,7 +4829,7 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           );
         }
 
-        exportables.push(toExportableMailMessage(msg, rawMimeBytes));
+        exportables.push(toExportableMailMessage(exportMsg, rawMimeBytes));
       }
 
       const exported = exportMessagesAsMboxrd(exportables, {
@@ -4472,6 +4852,9 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         "X-Tower-Bcc-Included": exported.bccIncluded ? "true" : "false",
       });
     } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
       if (err instanceof MailExportLimitError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -4620,8 +5003,6 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         read: true,
         receivedAt,
       });
-
-      totalImportedBytes += inserted.sizeBytes;
 
       if (parsedMime && parsedMime.attachments.length > 0) {
         for (const att of parsedMime.attachments) {
@@ -5141,11 +5522,25 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const authMbx = await resolveAuthorizedMailbox(repos, actor, c.req.query("mailboxId"), "read");
     if (!authMbx.mailbox) return c.json({ error: authMbx.error }, authMbx.status);
 
-    const drafts = await repos.mail.listDrafts(authMbx.mailbox.id);
-    return c.json({
-      mailboxId: authMbx.mailbox.id,
-      drafts: drafts.map(formatDraftResponse),
-    });
+    const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
+    const drafts = await repos.mail.listDrafts(
+      authMbx.mailbox.id,
+      Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 500,
+    );
+    try {
+      const hydratedDrafts = await Promise.all(
+        drafts.map((d) => hydrateDraftBodyFromR2(runtime, repos, authMbx.mailbox.id, d)),
+      );
+      return c.json({
+        mailboxId: authMbx.mailbox.id,
+        drafts: hydratedDrafts.map(formatDraftResponse),
+      });
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/v1/mail/drafts", async (c) => {
@@ -5203,9 +5598,36 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           ? null
           : undefined;
 
+    const targetDraftId = parsed.data.draftId ?? createId("drf");
+    let draftBodyR2Key: string | null = null;
+    let draftBodyUploaded = false;
     try {
-      const saved = await repos.mail.upsertDraft({
-        draftId: parsed.data.draftId,
+      const offload = await offloadBodyToR2IfNeeded(
+        runtime,
+        repos,
+        mailbox.id,
+        targetDraftId,
+        parsed.data.text,
+        parsed.data.html ?? null,
+        { immutableVersion: true },
+      );
+      draftBodyR2Key = offload.bodyR2Key;
+      draftBodyUploaded = offload.uploaded;
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+
+    const previousDraft = parsed.data.draftId
+      ? await repos.mail.getDraft(mailbox.id, parsed.data.draftId)
+      : null;
+
+    let saved: DraftRecord;
+    try {
+      saved = await repos.mail.upsertDraft({
+        draftId: targetDraftId,
         mailboxId: mailbox.id,
         ownerUserId: actor.user.id,
         fromAddress,
@@ -5215,19 +5637,17 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         subject: parsed.data.subject,
         textBody: parsed.data.text,
         htmlBody: parsed.data.html ?? null,
+        bodyR2Key: draftBodyR2Key,
         inReplyTo: parsed.data.inReplyTo ?? null,
         references: parsed.data.references,
         attachmentIds: parsed.data.attachmentIds,
         scheduledAt,
         expectedRevision: parsed.data.expectedRevision,
       });
-
-      await runtime.appendAudit(repos, actor, "mail.drafts.save", `draft:${saved.id}`);
-      return c.json(
-        { draft: formatDraftResponse(saved) },
-        saved.version === 1 && !parsed.data.draftId ? 201 : 200,
-      );
     } catch (err) {
+      if (draftBodyUploaded && draftBodyR2Key) {
+        await cleanupUnreferencedBodyKey(runtime, repos, draftBodyR2Key, "draft_save_rollback");
+      }
       if (err instanceof DraftRevisionConflictError) {
         return c.json(
           {
@@ -5239,8 +5659,25 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           409,
         );
       }
+      if (err instanceof DraftLimitExceededError) {
+        return c.json({ error: err.message, code: err.code, limit: err.limit }, err.status);
+      }
       throw err;
     }
+
+    if (previousDraft?.bodyR2Key && previousDraft.bodyR2Key !== draftBodyR2Key) {
+      await cleanupPurgedR2Keys(runtime, repos, [previousDraft.bodyR2Key]);
+    }
+
+    const hydratedSaved = draftBodyR2Key
+      ? { ...saved, textBody: parsed.data.text, htmlBody: parsed.data.html ?? null }
+      : saved;
+
+    await runtime.appendAudit(repos, actor, "mail.drafts.save", `draft:${saved.id}`);
+    return c.json(
+      { draft: formatDraftResponse(hydratedSaved) },
+      saved.version === 1 && !parsed.data.draftId ? 201 : 200,
+    );
   });
 
   app.get("/api/v1/mail/drafts/:id", async (c) => {
@@ -5268,7 +5705,15 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
     const draft = await repos.mail.getDraft(authMbx.mailbox.id, draftId);
     if (!draft) return c.json({ error: "Draft not found" }, 404);
 
-    return c.json({ draft: formatDraftResponse(draft) });
+    try {
+      const hydratedDraft = await hydrateDraftBodyFromR2(runtime, repos, authMbx.mailbox.id, draft);
+      return c.json({ draft: formatDraftResponse(hydratedDraft) });
+    } catch (err) {
+      if (err instanceof BodyStorageUnavailableError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.patch("/api/v1/mail/drafts/:id", async (c) => {
@@ -5316,8 +5761,57 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
       }
     }
 
+    const bodyModified =
+      parsed.data.text !== undefined ||
+      parsed.data.textBody !== undefined ||
+      parsed.data.html !== undefined ||
+      parsed.data.htmlBody !== undefined;
+
+    let hydratedExisting = existing;
+    if (bodyModified && existing.bodyR2Key) {
+      try {
+        hydratedExisting = await hydrateDraftBodyFromR2(runtime, repos, mailbox.id, existing);
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, err.status);
+        }
+        throw err;
+      }
+    }
+    const nextTextBody = parsed.data.text ?? parsed.data.textBody ?? hydratedExisting.textBody;
+    const nextHtmlBody =
+      parsed.data.html !== undefined
+        ? parsed.data.html
+        : parsed.data.htmlBody !== undefined
+          ? parsed.data.htmlBody
+          : hydratedExisting.htmlBody;
+
+    let nextDraftBodyR2Key: string | null = null;
+    let nextDraftBodyUploaded = false;
+    if (bodyModified) {
+      try {
+        const offload = await offloadBodyToR2IfNeeded(
+          runtime,
+          repos,
+          mailbox.id,
+          draftId,
+          nextTextBody,
+          nextHtmlBody,
+          { immutableVersion: true },
+        );
+        nextDraftBodyR2Key = offload.bodyR2Key;
+        nextDraftBodyUploaded = offload.uploaded;
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, err.status);
+        }
+        throw err;
+      }
+    }
+
+    let updated: DraftRecord;
     try {
-      const updated = await repos.mail.upsertDraft({
+      updated = await repos.mail.upsertDraft({
         id: draftId,
         mailboxId: mailbox.id,
         ownerUserId: actor.user.id,
@@ -5326,8 +5820,13 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         cc: parsed.data.cc,
         bcc: parsed.data.bcc,
         subject: parsed.data.subject,
-        textBody: parsed.data.text ?? parsed.data.textBody,
-        htmlBody: parsed.data.html !== undefined ? parsed.data.html : parsed.data.htmlBody,
+        ...(bodyModified
+          ? {
+              textBody: nextTextBody,
+              htmlBody: nextHtmlBody,
+              bodyR2Key: nextDraftBodyR2Key,
+            }
+          : {}),
         inReplyTo: parsed.data.inReplyTo,
         references: parsed.data.references,
         attachmentIds: parsed.data.attachmentIds,
@@ -5335,10 +5834,15 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
         expectedRevision: parsed.data.expectedRevision,
         locked: parsed.data.locked,
       });
-
-      await runtime.appendAudit(repos, actor, "mail.drafts.update", `draft:${draftId}`);
-      return c.json({ draft: formatDraftResponse(updated) });
     } catch (err) {
+      if (nextDraftBodyUploaded && nextDraftBodyR2Key) {
+        await cleanupUnreferencedBodyKey(
+          runtime,
+          repos,
+          nextDraftBodyR2Key,
+          "draft_patch_rollback",
+        );
+      }
       if (err instanceof DraftRevisionConflictError) {
         return c.json(
           {
@@ -5350,8 +5854,34 @@ export function registerMailRoutes(app: Hono, runtime: TowerRuntime): void {
           409,
         );
       }
+      if (err instanceof DraftLimitExceededError) {
+        return c.json({ error: err.message, code: err.code, limit: err.limit }, err.status);
+      }
       throw err;
     }
+
+    if (bodyModified && existing.bodyR2Key && existing.bodyR2Key !== nextDraftBodyR2Key) {
+      await cleanupPurgedR2Keys(runtime, repos, [existing.bodyR2Key]);
+    }
+
+    let hydratedUpdated: DraftRecord;
+    if (!bodyModified) {
+      try {
+        hydratedUpdated = await hydrateDraftBodyFromR2(runtime, repos, mailbox.id, updated);
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, err.status);
+        }
+        throw err;
+      }
+    } else {
+      hydratedUpdated = nextDraftBodyR2Key
+        ? { ...updated, textBody: nextTextBody, htmlBody: nextHtmlBody }
+        : updated;
+    }
+
+    await runtime.appendAudit(repos, actor, "mail.drafts.update", `draft:${draftId}`);
+    return c.json({ draft: formatDraftResponse(hydratedUpdated) });
   });
 
   app.delete("/api/v1/mail/drafts/:id", async (c) => {

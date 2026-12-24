@@ -41,6 +41,7 @@ import {
   type ContactCardRecord,
   createId,
   type DomainRecord,
+  DraftLimitExceededError,
   type DraftRecord,
   DraftRevisionConflictError,
   EncryptedObjectIntegrityError,
@@ -79,6 +80,14 @@ import {
   type TowerRuntime,
   VALID_SCOPE_SET,
 } from "../context.ts";
+import {
+  BodyStorageUnavailableError,
+  cleanupPurgedR2Keys,
+  cleanupUnreferencedBodyKey,
+  hydrateDraftBodyFromR2,
+  hydrateMessageBodyFromR2,
+  offloadBodyToR2IfNeeded,
+} from "../routes/mail-body-storage.ts";
 import { validateStagedChatAttachments } from "../routes/media-utils.ts";
 
 export interface TowerOrpcContext {
@@ -1301,11 +1310,24 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
           if (!msg) {
             throw errors.NOT_FOUND({ message: "Message not found" });
           }
-          const attachments = await repos.mail.listMessageAttachments(msg.id);
-          return {
-            mailboxId: authMbx.mailbox.id,
-            message: formatMailMessageView(msg, attachments) as unknown as Record<string, unknown>,
-          };
+          try {
+            const [hydratedMsg, attachments] = await Promise.all([
+              hydrateMessageBodyFromR2(runtime, repos, authMbx.mailbox.id, msg),
+              repos.mail.listMessageAttachments(msg.id),
+            ]);
+            return {
+              mailboxId: authMbx.mailbox.id,
+              message: formatMailMessageView(hydratedMsg, attachments) as unknown as Record<
+                string,
+                unknown
+              >,
+            };
+          } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              throw errors.SERVICE_UNAVAILABLE({ message: err.message });
+            }
+            throw err;
+          }
         }),
 
         update: os.mail.messages.update.handler(async ({ context, input, errors }) => {
@@ -1507,10 +1529,20 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
           }
 
           const drafts = await repos.mail.listDrafts(authMbx.mailbox.id);
-          return {
-            mailboxId: authMbx.mailbox.id,
-            drafts: drafts.map(formatDraftResponse),
-          };
+          try {
+            const hydratedDrafts = await Promise.all(
+              drafts.map((d) => hydrateDraftBodyFromR2(runtime, repos, authMbx.mailbox.id, d)),
+            );
+            return {
+              mailboxId: authMbx.mailbox.id,
+              drafts: hydratedDrafts.map(formatDraftResponse),
+            };
+          } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              throw errors.SERVICE_UNAVAILABLE({ message: err.message });
+            }
+            throw err;
+          }
         }),
 
         save: os.mail.drafts.save.handler(async ({ context, input, errors }) => {
@@ -1539,9 +1571,53 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
           const mailbox = authMbx.mailbox;
           const fromAddress = await resolveMailboxFromAddress(repos, mailbox);
 
+          const targetDraftId = input.id ?? createId("drf");
+          const previousDraft = input.id ? await repos.mail.getDraft(mailbox.id, input.id) : null;
+          const bodyModified = input.bodyText !== undefined || input.bodyHtml !== undefined;
+          const preserveExistingBody = Boolean(previousDraft && !bodyModified);
+          let resolvedTextBody = input.bodyText ?? previousDraft?.textBody ?? "";
+          let resolvedHtmlBody =
+            input.bodyHtml !== undefined ? input.bodyHtml : (previousDraft?.htmlBody ?? null);
+          let draftBodyR2Key: string | null = null;
+          let draftBodyUploaded = false;
           try {
-            const saved = await repos.mail.upsertDraft({
-              id: input.id,
+            if (!preserveExistingBody) {
+              if (
+                previousDraft?.bodyR2Key &&
+                (input.bodyText === undefined || input.bodyHtml === undefined)
+              ) {
+                const hydratedPrev = await hydrateDraftBodyFromR2(
+                  runtime,
+                  repos,
+                  mailbox.id,
+                  previousDraft,
+                );
+                if (input.bodyText === undefined) resolvedTextBody = hydratedPrev.textBody;
+                if (input.bodyHtml === undefined) resolvedHtmlBody = hydratedPrev.htmlBody;
+              }
+              const offload = await offloadBodyToR2IfNeeded(
+                runtime,
+                repos,
+                mailbox.id,
+                targetDraftId,
+                resolvedTextBody,
+                resolvedHtmlBody,
+                { immutableVersion: true },
+              );
+              draftBodyR2Key = offload.bodyR2Key;
+              draftBodyUploaded = offload.uploaded;
+            }
+          } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              throw errors.SERVICE_UNAVAILABLE({ message: err.message });
+            }
+            throw err;
+          }
+
+          let saved: DraftRecord;
+          try {
+            saved = await repos.mail.upsertDraft({
+              id: targetDraftId,
               mailboxId: mailbox.id,
               ownerUserId: actor.user.id,
               fromAddress,
@@ -1549,20 +1625,60 @@ export function createTowerOrpcRouter(runtime: TowerRuntime) {
               cc: input.cc,
               bcc: input.bcc,
               subject: input.subject,
-              textBody: input.bodyText,
-              htmlBody: input.bodyHtml,
+              ...(preserveExistingBody
+                ? {}
+                : {
+                    textBody: resolvedTextBody,
+                    htmlBody: resolvedHtmlBody,
+                    bodyR2Key: draftBodyR2Key,
+                  }),
               inReplyTo: input.inReplyTo,
             });
-            await runtime.appendAudit(repos, actor, "mail.drafts.save", `draft:${saved.id}`);
-            return {
-              draft: formatDraftResponse(saved),
-            };
           } catch (err) {
+            if (draftBodyUploaded && draftBodyR2Key) {
+              await cleanupUnreferencedBodyKey(
+                runtime,
+                repos,
+                draftBodyR2Key,
+                "orpc_draft_save_rollback",
+              );
+            }
             if (err instanceof DraftRevisionConflictError) {
+              throw errors.CONFLICT({ message: err.message });
+            }
+            if (err instanceof DraftLimitExceededError) {
               throw errors.CONFLICT({ message: err.message });
             }
             throw err;
           }
+
+          if (
+            !preserveExistingBody &&
+            previousDraft?.bodyR2Key &&
+            previousDraft.bodyR2Key !== draftBodyR2Key
+          ) {
+            await cleanupPurgedR2Keys(runtime, repos, [previousDraft.bodyR2Key]);
+          }
+          let hydratedSaved: DraftRecord;
+          if (preserveExistingBody) {
+            try {
+              hydratedSaved = await hydrateDraftBodyFromR2(runtime, repos, mailbox.id, saved);
+            } catch (err) {
+              if (err instanceof BodyStorageUnavailableError) {
+                throw errors.SERVICE_UNAVAILABLE({ message: err.message });
+              }
+              throw err;
+            }
+          } else {
+            hydratedSaved = draftBodyR2Key
+              ? { ...saved, textBody: resolvedTextBody, htmlBody: resolvedHtmlBody }
+              : saved;
+          }
+
+          await runtime.appendAudit(repos, actor, "mail.drafts.save", `draft:${saved.id}`);
+          return {
+            draft: formatDraftResponse(hydratedSaved),
+          };
         }),
 
         delete: os.mail.drafts.delete.handler(async ({ context, input, errors }) => {

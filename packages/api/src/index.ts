@@ -1,4 +1,9 @@
-import { nowIso, type TowerEnvBindings } from "@tower/db";
+import {
+  AttachmentBindingError,
+  DraftLimitExceededError,
+  nowIso,
+  type TowerEnvBindings,
+} from "@tower/db";
 import { Hono } from "hono";
 import {
   type CreateTowerApiOptions,
@@ -116,6 +121,22 @@ export function createTowerApi(
   app.onError((err, c) => {
     if (err instanceof TowerHttpError) {
       return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    // DB-layer client errors carry their own status/code contract (LegalHold pattern):
+    // surface them cleanly instead of masking known client faults as generic 500s.
+    if (
+      err instanceof AttachmentBindingError ||
+      err instanceof DraftLimitExceededError ||
+      "status" in err
+    ) {
+      const status = (err as { status?: unknown }).status;
+      if (typeof status === "number" && status >= 400 && status === Math.trunc(status)) {
+        const code = (err as { code?: unknown }).code;
+        return c.json(
+          { error: err.message, ...(typeof code === "string" ? { code } : {}) },
+          status as 400 | 401 | 403 | 404 | 409 | 422 | 429 | 507,
+        );
+      }
     }
     return c.json({ error: "Internal Server Error" }, 500);
   });

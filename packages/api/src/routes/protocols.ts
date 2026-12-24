@@ -35,6 +35,7 @@ import {
 } from "@tower/core";
 import {
   type AddressBookRecord,
+  buildMessageBodyR2Key,
   type CalendarEventAttendee,
   CalendarEventConflictError,
   type CalendarEventRecord,
@@ -46,11 +47,14 @@ import {
   createId,
   type DavCollectionType,
   type DlpPolicyRecord,
+  DraftLimitExceededError,
   DraftRevisionConflictError,
   type EffectiveCalendarPermission,
   EncryptedObjectIntegrityError,
   EncryptedObjectNotFoundError,
   IdempotencyConflictError,
+  isBodyOffloadR2Key,
+  isMailboxBodyR2Key,
   LegalHoldActiveError,
   type MailboxRecord,
   type MailMessageRecord,
@@ -80,6 +84,15 @@ import {
   unauthorizedResponse,
 } from "../context.ts";
 import { ROUTE_POLICY_MANIFEST } from "../manifest.ts";
+import {
+  BodyStorageUnavailableError,
+  checkOutboundSenderDomainAllowed,
+  cleanupPurgedR2Keys,
+  cleanupUnreferencedBodyKey,
+  hydrateDraftBodyFromR2,
+  hydrateMessageBodyFromR2,
+  offloadBodyToR2IfNeeded,
+} from "./mail-body-storage.ts";
 
 const utf8Encoder = new TextEncoder();
 
@@ -907,7 +920,7 @@ type OutboundSendExecutionResult =
     }
   | {
       ok: false;
-      status: 400 | 403 | 409 | 413 | 422 | 429;
+      status: 400 | 403 | 409 | 413 | 422 | 429 | 503;
       error: string;
       code: string;
     };
@@ -931,6 +944,20 @@ async function executeOutboundSendPipeline(
       status: 422,
       error: (err as Error).message,
       code: "INVALID_HEADER",
+    };
+  }
+
+  // 1b. Enforce outbound domain controls on the effective sender domain.
+  const senderDomainCheck = await checkOutboundSenderDomainAllowed(repos, input.fromAddress, {
+    fallbackMailboxDomainId: mailbox.domainId,
+    allowFallbackWhenDomainUnconfigured: Boolean(input.transactional),
+  });
+  if (!senderDomainCheck.allowed) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Outbound sending is disabled for this sender domain",
+      code: "DOMAIN_OUTBOUND_DISABLED",
     };
   }
 
@@ -1298,8 +1325,34 @@ async function executeOutboundSendPipeline(
         })
       : "{}";
 
+    const preHeldMessageId = createId("msg");
+    let heldBodyR2Key: string | null = null;
+    let heldBodyUploaded = false;
     try {
-      const held = await repos.mail.createHeldDlpSendAtomic({
+      const offload = await offloadBodyToR2IfNeeded(
+        runtime,
+        repos,
+        mailbox.id,
+        preHeldMessageId,
+        input.text,
+        sanitized?.html ?? null,
+      );
+      heldBodyR2Key = offload.bodyR2Key;
+      heldBodyUploaded = offload.uploaded;
+    } catch (err) {
+      if (quotaReserve.reserved) {
+        await releaseTransactionalQuota();
+      }
+      if (err instanceof BodyStorageUnavailableError) {
+        return { ok: false, status: err.status, error: err.message, code: err.code };
+      }
+      throw err;
+    }
+
+    let held: Awaited<ReturnType<typeof repos.mail.createHeldDlpSendAtomic>>;
+    try {
+      held = await repos.mail.createHeldDlpSendAtomic({
+        messageId: preHeldMessageId,
         mailboxId: mailbox.id,
         idempotencyKey: trimmedKey,
         payloadHash,
@@ -1311,6 +1364,7 @@ async function executeOutboundSendPipeline(
         subject: input.subject,
         textBody: input.text,
         htmlBody: sanitized?.html ?? null,
+        bodyR2Key: heldBodyR2Key,
         policyId: matchedPolicyId,
         submittedByUserId: actor.user.id,
         matchedRules,
@@ -1331,81 +1385,10 @@ async function executeOutboundSendPipeline(
             messageId,
           }),
       });
-      if (held.replayed) {
-        if (quotaReserve.reserved) {
-          await releaseTransactionalQuota();
-        }
-      } else {
-        if (parsedAttachments.length > 0) {
-          await persistOutboundParsedAttachments(
-            runtime,
-            repos,
-            mailbox.id,
-            held.message.id,
-            parsedAttachments,
-          );
-        }
-        if (input.transactional) {
-          const stampNow = nowIso();
-          await repos.db.batch([
-            repos.db
-              .prepare(
-                `UPDATE mail_send_jobs
-                 SET transactional_account_id = ?,
-                     transport_id = COALESCE(?, transport_id),
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .bind(
-                input.transactional.accountId,
-                input.transactional.transportId,
-                stampNow,
-                held.sendJob.id,
-              ),
-            repos.db
-              .prepare(
-                `INSERT INTO transactional_send_logs (
-                  id, account_id, credential_id, from_address, to_count, status, transport_kind, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-              )
-              .bind(
-                createId("txl"),
-                input.transactional.accountId,
-                input.transactional.credentialId,
-                input.fromAddress,
-                deliverableCount,
-                nextMailState,
-                input.transactional.transportKind,
-                stampNow,
-              ),
-          ]);
-        }
-        await runtime.appendAudit(
-          repos,
-          actor,
-          `${input.auditAction}.dlp_held`,
-          `dlp_review:${held.review?.id ?? held.sendJob.id}`,
-          "ok",
-          {
-            sendJobId: held.sendJob.id,
-            messageId: held.message.id,
-            ...(holdReason ? { reason: holdReason } : {}),
-          },
-        );
-      }
-      return {
-        ok: true,
-        status: 202,
-        jobId: held.sendJob.id,
-        messageId: held.message.id,
-        deliveryStatus: nextMailState,
-        rfcMessageId: "",
-        enqueued: false,
-        replay: held.replayed,
-        ...(held.review?.id ? { reviewId: held.review.id } : {}),
-        ...(holdReason ? { reason: holdReason } : {}),
-      };
     } catch (err) {
+      if (heldBodyUploaded && heldBodyR2Key) {
+        await cleanupUnreferencedBodyKey(runtime, repos, heldBodyR2Key, "proto_dlp_send_rollback");
+      }
       if (quotaReserve.reserved) {
         await releaseTransactionalQuota();
       }
@@ -1427,6 +1410,89 @@ async function executeOutboundSendPipeline(
       }
       throw err;
     }
+
+    if (held.replayed) {
+      if (heldBodyUploaded && heldBodyR2Key && held.message.id !== preHeldMessageId) {
+        await cleanupUnreferencedBodyKey(
+          runtime,
+          repos,
+          heldBodyR2Key,
+          "proto_dlp_send_replay_unused",
+        );
+      }
+      if (quotaReserve.reserved) {
+        await releaseTransactionalQuota();
+      }
+    } else {
+      if (parsedAttachments.length > 0) {
+        await persistOutboundParsedAttachments(
+          runtime,
+          repos,
+          mailbox.id,
+          held.message.id,
+          parsedAttachments,
+        );
+      }
+      if (input.transactional) {
+        const stampNow = nowIso();
+        await repos.db.batch([
+          repos.db
+            .prepare(
+              `UPDATE mail_send_jobs
+               SET transactional_account_id = ?,
+                   transport_id = COALESCE(?, transport_id),
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .bind(
+              input.transactional.accountId,
+              input.transactional.transportId,
+              stampNow,
+              held.sendJob.id,
+            ),
+          repos.db
+            .prepare(
+              `INSERT INTO transactional_send_logs (
+                id, account_id, credential_id, from_address, to_count, status, transport_kind, error_message, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+            )
+            .bind(
+              createId("txl"),
+              input.transactional.accountId,
+              input.transactional.credentialId,
+              input.fromAddress,
+              deliverableCount,
+              nextMailState,
+              input.transactional.transportKind,
+              stampNow,
+            ),
+        ]);
+      }
+      await runtime.appendAudit(
+        repos,
+        actor,
+        `${input.auditAction}.dlp_held`,
+        `dlp_review:${held.review?.id ?? held.sendJob.id}`,
+        "ok",
+        {
+          sendJobId: held.sendJob.id,
+          messageId: held.message.id,
+          ...(holdReason ? { reason: holdReason } : {}),
+        },
+      );
+    }
+    return {
+      ok: true,
+      status: 202,
+      jobId: held.sendJob.id,
+      messageId: held.message.id,
+      deliveryStatus: nextMailState,
+      rfcMessageId: "",
+      enqueued: false,
+      replay: held.replayed,
+      ...(held.review?.id ? { reviewId: held.review.id } : {}),
+      ...(holdReason ? { reason: holdReason } : {}),
+    };
   }
 
   // 6. Compose RFC 5322 MIME & atomic queued send
@@ -1459,8 +1525,34 @@ async function executeOutboundSendPipeline(
     return quotaReserve;
   }
 
+  const preQueuedMessageId = createId("msg");
+  let queuedBodyR2Key: string | null = null;
+  let queuedBodyUploaded = false;
   try {
-    const result = await repos.mail.createQueuedSendAtomic({
+    const offload = await offloadBodyToR2IfNeeded(
+      runtime,
+      repos,
+      mailbox.id,
+      preQueuedMessageId,
+      input.text,
+      sanitized?.html ?? null,
+    );
+    queuedBodyR2Key = offload.bodyR2Key;
+    queuedBodyUploaded = offload.uploaded;
+  } catch (err) {
+    if (quotaReserve.reserved) {
+      await releaseTransactionalQuota();
+    }
+    if (err instanceof BodyStorageUnavailableError) {
+      return { ok: false, status: err.status, error: err.message, code: err.code };
+    }
+    throw err;
+  }
+
+  let result: Awaited<ReturnType<typeof repos.mail.createQueuedSendAtomic>>;
+  try {
+    result = await repos.mail.createQueuedSendAtomic({
+      messageId: preQueuedMessageId,
       mailboxId: mailbox.id,
       idempotencyKey: trimmedKey,
       payloadHash,
@@ -1475,6 +1567,7 @@ async function executeOutboundSendPipeline(
       subject: input.subject,
       textBody: input.text,
       htmlBody: sanitized?.html ?? null,
+      bodyR2Key: queuedBodyR2Key,
       transportId: input.transactional?.transportId ?? null,
       sendRateLimit: {
         userId: actor.user.id,
@@ -1483,99 +1576,10 @@ async function executeOutboundSendPipeline(
         perDay: settings.sendingLimitPerDay,
       },
     });
-
-    let enqueued = false;
-    if (result.replayed) {
-      if (quotaReserve.reserved) {
-        await releaseTransactionalQuota();
-      }
-    } else {
-      if (parsedAttachments.length > 0) {
-        await persistOutboundParsedAttachments(
-          runtime,
-          repos,
-          mailbox.id,
-          result.message.id,
-          parsedAttachments,
-        );
-      }
-      if (input.transactional) {
-        // Stamp transactional_account_id + transport_id AND record transactional_send_logs
-        // durably BEFORE publishing to OUTBOUND_MAIL_QUEUE so the queue consumer never races policy!
-        const stampNow = nowIso();
-        await repos.db.batch([
-          repos.db
-            .prepare(
-              `UPDATE mail_send_jobs
-               SET transactional_account_id = ?,
-                   transport_id = COALESCE(?, transport_id),
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .bind(
-              input.transactional.accountId,
-              input.transactional.transportId,
-              stampNow,
-              result.sendJob.id,
-            ),
-          repos.db
-            .prepare(
-              `INSERT INTO transactional_send_logs (
-                id, account_id, credential_id, from_address, to_count, status, transport_kind, error_message, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-            )
-            .bind(
-              createId("txl"),
-              input.transactional.accountId,
-              input.transactional.credentialId,
-              input.fromAddress,
-              deliverableCount,
-              result.message.status,
-              input.transactional.transportKind,
-              stampNow,
-            ),
-        ]);
-      }
-      await repos.mail.bumpJmapState(mailbox.id, "email");
-      const outboundQueue = getOutboundMailQueue(runtime.getEnv());
-      if (outboundQueue) {
-        try {
-          await outboundQueue.send({
-            type: "outbound_mail",
-            jobId: result.sendJob.id,
-            messageId: result.message.id,
-            mailboxId: mailbox.id,
-          });
-          enqueued = true;
-        } catch {
-          // Outbox cron sweep recovers delivery
-        }
-      }
-      await runtime.appendAudit(
-        repos,
-        actor,
-        input.auditAction,
-        `message:${result.message.id}`,
-        "ok",
-        {
-          jobId: result.sendJob.id,
-          recipientCount: deliverableCount,
-          enqueued,
-        },
-      );
-    }
-
-    return {
-      ok: true,
-      status: result.replayed ? 200 : 201,
-      jobId: result.sendJob.id,
-      messageId: result.message.id,
-      deliveryStatus: result.message.status,
-      rfcMessageId: composed.messageId,
-      enqueued,
-      replay: result.replayed,
-    };
   } catch (err) {
+    if (queuedBodyUploaded && queuedBodyR2Key) {
+      await cleanupUnreferencedBodyKey(runtime, repos, queuedBodyR2Key, "proto_send_rollback");
+    }
     if (quotaReserve.reserved) {
       await releaseTransactionalQuota();
     }
@@ -1597,6 +1601,101 @@ async function executeOutboundSendPipeline(
     }
     throw err;
   }
+
+  let enqueued = false;
+  if (result.replayed) {
+    if (queuedBodyUploaded && queuedBodyR2Key && result.message.id !== preQueuedMessageId) {
+      await cleanupUnreferencedBodyKey(runtime, repos, queuedBodyR2Key, "proto_send_replay_unused");
+    }
+    if (quotaReserve.reserved) {
+      await releaseTransactionalQuota();
+    }
+  } else {
+    if (parsedAttachments.length > 0) {
+      await persistOutboundParsedAttachments(
+        runtime,
+        repos,
+        mailbox.id,
+        result.message.id,
+        parsedAttachments,
+      );
+    }
+    if (input.transactional) {
+      // Stamp transactional_account_id + transport_id AND record transactional_send_logs
+      // durably BEFORE publishing to OUTBOUND_MAIL_QUEUE so the queue consumer never races policy!
+      const stampNow = nowIso();
+      await repos.db.batch([
+        repos.db
+          .prepare(
+            `UPDATE mail_send_jobs
+             SET transactional_account_id = ?,
+                 transport_id = COALESCE(?, transport_id),
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(
+            input.transactional.accountId,
+            input.transactional.transportId,
+            stampNow,
+            result.sendJob.id,
+          ),
+        repos.db
+          .prepare(
+            `INSERT INTO transactional_send_logs (
+              id, account_id, credential_id, from_address, to_count, status, transport_kind, error_message, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          )
+          .bind(
+            createId("txl"),
+            input.transactional.accountId,
+            input.transactional.credentialId,
+            input.fromAddress,
+            deliverableCount,
+            result.message.status,
+            input.transactional.transportKind,
+            stampNow,
+          ),
+      ]);
+    }
+    await repos.mail.bumpJmapState(mailbox.id, "email");
+    const outboundQueue = getOutboundMailQueue(runtime.getEnv());
+    if (outboundQueue) {
+      try {
+        await outboundQueue.send({
+          type: "outbound_mail",
+          jobId: result.sendJob.id,
+          messageId: result.message.id,
+          mailboxId: mailbox.id,
+        });
+        enqueued = true;
+      } catch {
+        // Outbox cron sweep recovers delivery
+      }
+    }
+    await runtime.appendAudit(
+      repos,
+      actor,
+      input.auditAction,
+      `message:${result.message.id}`,
+      "ok",
+      {
+        jobId: result.sendJob.id,
+        recipientCount: deliverableCount,
+        enqueued,
+      },
+    );
+  }
+
+  return {
+    ok: true,
+    status: result.replayed ? 200 : 201,
+    jobId: result.sendJob.id,
+    messageId: result.message.id,
+    deliveryStatus: result.message.status,
+    rfcMessageId: composed.messageId,
+    enqueued,
+    replay: result.replayed,
+  };
 }
 
 // ============================================================================
@@ -3618,7 +3717,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     }
 
     type RpcResult = {
-      status: 200 | 400 | 403 | 404 | 409 | 413 | 422 | 429;
+      status: 200 | 400 | 403 | 404 | 409 | 413 | 422 | 429 | 503;
       payload: Record<string, unknown>;
     };
 
@@ -3992,9 +4091,61 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             mbx.mailbox,
             actor.user.displayName,
           );
+          const targetDraftId = parsed.data.draftId ?? createId("drf");
+          const previousDraft = parsed.data.draftId
+            ? await repos.mail.getDraft(mbx.mailbox.id, parsed.data.draftId)
+            : null;
+          const sanitizedHtml =
+            parsed.data.html !== undefined
+              ? parsed.data.html
+                ? sanitizeEmailHtml(parsed.data.html).html
+                : null
+              : undefined;
+          const bodyModified = parsed.data.text !== undefined || sanitizedHtml !== undefined;
+          const preserveExistingBody = Boolean(previousDraft && !bodyModified);
+          let resolvedTextBody = parsed.data.text ?? previousDraft?.textBody ?? "";
+          let resolvedHtmlBody =
+            sanitizedHtml !== undefined ? sanitizedHtml : (previousDraft?.htmlBody ?? null);
+          let draftBodyR2Key: string | null = null;
+          let draftBodyUploaded = false;
           try {
-            const draft = await repos.mail.upsertDraft({
-              draftId: parsed.data.draftId,
+            if (!preserveExistingBody) {
+              if (
+                previousDraft?.bodyR2Key &&
+                (parsed.data.text === undefined || sanitizedHtml === undefined)
+              ) {
+                const hydratedPrev = await hydrateDraftBodyFromR2(
+                  runtime,
+                  repos,
+                  mbx.mailbox.id,
+                  previousDraft,
+                );
+                if (parsed.data.text === undefined) resolvedTextBody = hydratedPrev.textBody;
+                if (sanitizedHtml === undefined) resolvedHtmlBody = hydratedPrev.htmlBody;
+              }
+              const offload = await offloadBodyToR2IfNeeded(
+                runtime,
+                repos,
+                mbx.mailbox.id,
+                targetDraftId,
+                resolvedTextBody,
+                resolvedHtmlBody,
+                { immutableVersion: true },
+              );
+              draftBodyR2Key = offload.bodyR2Key;
+              draftBodyUploaded = offload.uploaded;
+            }
+          } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              return makeRpcError(rpcId, -32000, err.message, 503);
+            }
+            throw err;
+          }
+
+          let draft: Awaited<ReturnType<typeof repos.mail.upsertDraft>>;
+          try {
+            draft = await repos.mail.upsertDraft({
+              draftId: targetDraftId,
               mailboxId: mbx.mailbox.id,
               ownerUserId: actor.user.id,
               fromAddress,
@@ -4002,30 +4153,54 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               cc: parsed.data.cc,
               bcc: parsed.data.bcc,
               subject: parsed.data.subject,
-              textBody: parsed.data.text,
-              htmlBody: parsed.data.html ? sanitizeEmailHtml(parsed.data.html).html : undefined,
+              ...(preserveExistingBody
+                ? {}
+                : {
+                    textBody: resolvedTextBody,
+                    htmlBody: resolvedHtmlBody,
+                    bodyR2Key: draftBodyR2Key,
+                  }),
               inReplyTo: parsed.data.inReplyTo,
               expectedRevision: parsed.data.expectedRevision,
             });
-            await runtime.appendAudit(
-              repos,
-              actor,
-              "mcp.mail.create_draft",
-              `draft:${draft.id}`,
-              "ok",
-              { mailboxId: mbx.mailbox.id, revision: draft.revision },
-            );
-            return makeToolOk(rpcId, {
-              draftId: draft.id,
-              revision: draft.revision,
-              mailboxId: mbx.mailbox.id,
-            });
           } catch (err) {
+            if (draftBodyUploaded && draftBodyR2Key) {
+              await cleanupUnreferencedBodyKey(
+                runtime,
+                repos,
+                draftBodyR2Key,
+                "mcp_draft_save_rollback",
+              );
+            }
             if (err instanceof DraftRevisionConflictError) {
+              return makeRpcError(rpcId, -32000, err.message, 409);
+            }
+            if (err instanceof DraftLimitExceededError) {
               return makeRpcError(rpcId, -32000, err.message, 409);
             }
             throw err;
           }
+
+          if (
+            !preserveExistingBody &&
+            previousDraft?.bodyR2Key &&
+            previousDraft.bodyR2Key !== draftBodyR2Key
+          ) {
+            await cleanupPurgedR2Keys(runtime, repos, [previousDraft.bodyR2Key]);
+          }
+          await runtime.appendAudit(
+            repos,
+            actor,
+            "mcp.mail.create_draft",
+            `draft:${draft.id}`,
+            "ok",
+            { mailboxId: mbx.mailbox.id, revision: draft.revision },
+          );
+          return makeToolOk(rpcId, {
+            draftId: draft.id,
+            revision: draft.revision,
+            mailboxId: mbx.mailbox.id,
+          });
         }
 
         // ---- 5. send_message ----
@@ -5573,7 +5748,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     };
 
     // 6. Execute single request or JSON-RPC batch array
-    let responseStatus: 200 | 202 | 400 | 403 | 404 | 409 | 413 | 422 | 429 = 200;
+    let responseStatus: 200 | 202 | 400 | 403 | 404 | 409 | 413 | 422 | 429 | 503 = 200;
     let responseBodyPayload: unknown = null;
     let isEmptyNotificationResponse = false;
 
@@ -6361,13 +6536,23 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
 
         const list = [];
         const notFound: string[] = [];
-        for (const id of requestedIds) {
-          const msg = byId.get(id);
-          if (!msg) {
-            notFound.push(id);
-            continue;
+        try {
+          for (const id of requestedIds) {
+            const msg = byId.get(id);
+            if (!msg) {
+              notFound.push(id);
+              continue;
+            }
+            const resolvedMsg = includeBody
+              ? await hydrateMessageBodyFromR2(runtime, repos, accountId, msg)
+              : msg;
+            list.push(jmapMessageToObject(resolvedMsg, includeBody, uidMap.get(msg.id)));
           }
-          list.push(jmapMessageToObject(msg, includeBody, uidMap.get(msg.id)));
+        } catch (err) {
+          if (err instanceof BodyStorageUnavailableError) {
+            return c.json({ error: err.message, code: err.code }, err.status);
+          }
+          throw err;
         }
         methodResponses.push([
           "Email/get",
@@ -6515,24 +6700,48 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             }
             if (!textBody && htmlBody) textBody = htmlToPlainText(htmlBody);
 
-            const inserted = await repos.mail.insertMessage({
-              mailboxId: accountId,
-              direction: status === "sent" || isDraft ? "outbound" : "inbound",
-              status,
-              folderId,
-              fromName,
-              fromAddress,
-              to: extractEmails(spec.to),
-              cc: extractEmails(spec.cc),
-              bcc: extractEmails(spec.bcc),
-              subject: typeof spec.subject === "string" ? spec.subject : "",
+            const preCreateId = createId("msg");
+            const bodyOffload = await offloadBodyToR2IfNeeded(
+              runtime,
+              repos,
+              accountId,
+              preCreateId,
               textBody,
               htmlBody,
-              read: Boolean(kwMap.$seen),
-              starred: Boolean(kwMap.$flagged),
-              draft: isDraft,
-              receivedAt: typeof spec.receivedAt === "string" ? spec.receivedAt : undefined,
-            });
+            );
+            let inserted: MailMessageRecord;
+            try {
+              inserted = await repos.mail.insertMessage({
+                id: preCreateId,
+                mailboxId: accountId,
+                direction: status === "sent" || isDraft ? "outbound" : "inbound",
+                status,
+                folderId,
+                fromName,
+                fromAddress,
+                to: extractEmails(spec.to),
+                cc: extractEmails(spec.cc),
+                bcc: extractEmails(spec.bcc),
+                subject: typeof spec.subject === "string" ? spec.subject : "",
+                textBody,
+                htmlBody,
+                bodyR2Key: bodyOffload.bodyR2Key,
+                read: Boolean(kwMap.$seen),
+                starred: Boolean(kwMap.$flagged),
+                draft: isDraft,
+                receivedAt: typeof spec.receivedAt === "string" ? spec.receivedAt : undefined,
+              });
+            } catch (insertErr) {
+              if (bodyOffload.uploaded && bodyOffload.bodyR2Key) {
+                await cleanupUnreferencedBodyKey(
+                  runtime,
+                  repos,
+                  bodyOffload.bodyR2Key,
+                  "jmap_email_create_rollback",
+                );
+              }
+              throw insertErr;
+            }
             const uidMap = await ensureMessageImapUids(repos.db, accountId, [inserted.id]);
             const imapUid = uidMap.get(inserted.id);
             createdIds.set(cid, inserted.id);
@@ -6545,6 +6754,9 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             };
             mutated = true;
           } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              return c.json({ error: err.message, code: err.code }, err.status);
+            }
             notCreated[cid] = { type: "invalidProperties", description: (err as Error).message };
           }
         }
@@ -6738,32 +6950,58 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             const firstKey = Object.keys(mboxMap).find((k) => Boolean(mboxMap[k]));
             const resolvedKey = firstKey ? resolveCreationIdRef(firstKey, createdIds) : "inbox";
             const mappedStatus = JMAP_SYSTEM_FOLDER_TO_STATUS[resolvedKey];
+            const importTextBody =
+              parsedMime.text || (parsedMime.html ? htmlToPlainText(parsedMime.html) : "");
+            const importHtmlBody = parsedMime.html ? sanitizeEmailHtml(parsedMime.html).html : null;
+            const importMessageId = createId("msg");
+            const importBodyOffload = await offloadBodyToR2IfNeeded(
+              runtime,
+              repos,
+              accountId,
+              importMessageId,
+              importTextBody,
+              importHtmlBody,
+            );
 
-            const inserted = await repos.mail.insertMessage({
-              mailboxId: accountId,
-              rfcMessageId: parsedMime.messageId,
-              inReplyTo: parsedMime.inReplyTo,
-              references: parsedMime.references,
-              direction: mappedStatus === "sent" ? "outbound" : "inbound",
-              status: mappedStatus ?? "received",
-              folderId: mappedStatus ? null : resolvedKey,
-              fromName: parsedMime.from?.name ?? "",
-              fromAddress: parsedMime.from?.address ?? "unknown@tower.local",
-              to: parsedMime.to.map((a) => a.address),
-              cc: parsedMime.cc.map((a) => a.address),
-              bcc: parsedMime.bcc.map((a) => a.address),
-              subject: parsedMime.subject,
-              textBody:
-                parsedMime.text || (parsedMime.html ? htmlToPlainText(parsedMime.html) : ""),
-              htmlBody: parsedMime.html ? sanitizeEmailHtml(parsedMime.html).html : null,
-              read: Boolean(kwMap.$seen),
-              starred: Boolean(kwMap.$flagged),
-              draft: Boolean(kwMap.$draft),
-              receivedAt:
-                typeof spec.receivedAt === "string"
-                  ? spec.receivedAt
-                  : (parsedMime.date ?? undefined),
-            });
+            let inserted: MailMessageRecord;
+            try {
+              inserted = await repos.mail.insertMessage({
+                id: importMessageId,
+                mailboxId: accountId,
+                rfcMessageId: parsedMime.messageId,
+                inReplyTo: parsedMime.inReplyTo,
+                references: parsedMime.references,
+                direction: mappedStatus === "sent" ? "outbound" : "inbound",
+                status: mappedStatus ?? "received",
+                folderId: mappedStatus ? null : resolvedKey,
+                fromName: parsedMime.from?.name ?? "",
+                fromAddress: parsedMime.from?.address ?? "unknown@tower.local",
+                to: parsedMime.to.map((a) => a.address),
+                cc: parsedMime.cc.map((a) => a.address),
+                bcc: parsedMime.bcc.map((a) => a.address),
+                subject: parsedMime.subject,
+                textBody: importTextBody,
+                htmlBody: importHtmlBody,
+                bodyR2Key: importBodyOffload.bodyR2Key,
+                read: Boolean(kwMap.$seen),
+                starred: Boolean(kwMap.$flagged),
+                draft: Boolean(kwMap.$draft),
+                receivedAt:
+                  typeof spec.receivedAt === "string"
+                    ? spec.receivedAt
+                    : (parsedMime.date ?? undefined),
+              });
+            } catch (insertErr) {
+              if (importBodyOffload.uploaded && importBodyOffload.bodyR2Key) {
+                await cleanupUnreferencedBodyKey(
+                  runtime,
+                  repos,
+                  importBodyOffload.bodyR2Key,
+                  "jmap_email_import_rollback",
+                );
+              }
+              throw insertErr;
+            }
             const uidMap = await ensureMessageImapUids(repos.db, accountId, [inserted.id]);
             const imapUid = uidMap.get(inserted.id);
             createdIds.set(cid, inserted.id);
@@ -6776,6 +7014,9 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             };
             mutated = true;
           } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              return c.json({ error: err.message, code: err.code }, 503);
+            }
             const isNotFound = err instanceof EncryptedObjectNotFoundError;
             notCreated[cid] = {
               type: isNotFound ? "blobNotFound" : "invalidEmail",
@@ -6899,14 +7140,20 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
           }
 
           const srcAttachments = await repos.mail.listMessageAttachments(srcMsg.id);
+          const copyMessageId = createId("msg");
           const uploadedR2Keys: string[] = [];
           const cleanupUploadedR2 = async () => {
             for (const key of uploadedR2Keys) {
-              await stores.mail.deleteEncryptedObject(key).catch(() => {});
+              if (isBodyOffloadR2Key(key)) {
+                await cleanupUnreferencedBodyKey(runtime, repos, key, "jmap_email_copy_rollback");
+              } else {
+                await stores.mail.deleteEncryptedObject(key).catch(() => {});
+              }
             }
           };
 
           let destBodyR2Key: string | null = null;
+          let copiedSizeBytes: number | undefined;
           const preparedAttachments: Array<{
             filename: string;
             mimeType: string;
@@ -6922,30 +7169,71 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               const { srcDek, dstDek } = await ensureCopyDeks();
 
               if (srcMsg.bodyR2Key) {
-                try {
-                  const rawObj = await stores.mail.getEncryptedObject(
-                    fromAccountId,
-                    srcDek,
-                    "raw_mime",
-                    srcMsg.bodyR2Key,
-                  );
-                  const rawBytes = includeSourceBcc
-                    ? rawObj.bytes
-                    : stripBccHeaderFromRawMime(rawObj.bytes);
-                  const storedRaw = await stores.mail.putEncryptedObject(
-                    accountId,
-                    dstDek,
-                    "raw_mime",
-                    rawBytes,
-                    rawObj.contentType || "message/rfc822",
-                  );
-                  destBodyR2Key = storedRaw.key;
-                  uploadedR2Keys.push(storedRaw.key);
-                } catch (err) {
-                  if (!(err instanceof EncryptedObjectNotFoundError)) {
-                    throw err;
+                if (isBodyOffloadR2Key(srcMsg.bodyR2Key)) {
+                  if (!isMailboxBodyR2Key(fromAccountId, srcMsg.bodyR2Key)) {
+                    throw new BodyStorageUnavailableError(
+                      "Offloaded message body key does not belong to source mailbox.",
+                    );
                   }
-                  destBodyR2Key = null;
+                  if (!runtime.hasConfiguredMailBucket()) {
+                    throw new BodyStorageUnavailableError(
+                      "Encrypted body storage is unavailable: MAIL_BUCKET binding is not configured.",
+                    );
+                  }
+                  try {
+                    const bodyObj = await stores.mail.getEncryptedObject(
+                      fromAccountId,
+                      srcDek,
+                      "body",
+                      srcMsg.bodyR2Key,
+                    );
+                    const destKey = buildMessageBodyR2Key(accountId, copyMessageId);
+                    const storedBody = await stores.mail.putEncryptedObject(
+                      accountId,
+                      dstDek,
+                      "body",
+                      bodyObj.bytes,
+                      "application/json",
+                      { key: destKey },
+                    );
+                    destBodyR2Key = storedBody.key;
+                    copiedSizeBytes = srcMsg.sizeBytes;
+                    uploadedR2Keys.push(storedBody.key);
+                  } catch (err) {
+                    if (err instanceof BodyStorageUnavailableError) throw err;
+                    throw new BodyStorageUnavailableError(
+                      err instanceof Error
+                        ? `Unable to copy offloaded message body: ${err.message.slice(0, 200)}`
+                        : "Unable to copy offloaded message body.",
+                    );
+                  }
+                } else {
+                  try {
+                    const rawObj = await stores.mail.getEncryptedObject(
+                      fromAccountId,
+                      srcDek,
+                      "raw_mime",
+                      srcMsg.bodyR2Key,
+                    );
+                    const rawBytes = includeSourceBcc
+                      ? rawObj.bytes
+                      : stripBccHeaderFromRawMime(rawObj.bytes);
+                    const storedRaw = await stores.mail.putEncryptedObject(
+                      accountId,
+                      dstDek,
+                      "raw_mime",
+                      rawBytes,
+                      rawObj.contentType || "message/rfc822",
+                    );
+                    destBodyR2Key = storedRaw.key;
+                    copiedSizeBytes = rawBytes.byteLength;
+                    uploadedR2Keys.push(storedRaw.key);
+                  } catch (err) {
+                    if (!(err instanceof EncryptedObjectNotFoundError)) {
+                      throw err;
+                    }
+                    destBodyR2Key = null;
+                  }
                 }
               }
 
@@ -6991,8 +7279,30 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
                 }
               }
             }
+            if (destBodyR2Key === null) {
+              const copyOffload = await offloadBodyToR2IfNeeded(
+                runtime,
+                repos,
+                accountId,
+                copyMessageId,
+                srcMsg.textBody,
+                srcMsg.htmlBody,
+              );
+              if (copyOffload.bodyR2Key) {
+                destBodyR2Key = copyOffload.bodyR2Key;
+                if (copyOffload.uploaded) {
+                  uploadedR2Keys.push(copyOffload.bodyR2Key);
+                }
+              }
+              copiedSizeBytes = utf8Encoder.encode(
+                srcMsg.textBody + (srcMsg.htmlBody ?? ""),
+              ).byteLength;
+            }
           } catch (err) {
             await cleanupUploadedR2();
+            if (err instanceof BodyStorageUnavailableError) {
+              return c.json({ error: err.message, code: err.code }, err.status);
+            }
             notCreated[cid] = {
               type: "serverFail",
               description: `Failed to copy message storage objects: ${(err as Error).message}`,
@@ -7014,6 +7324,7 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
           let inserted: MailMessageRecord | null = null;
           try {
             inserted = await repos.mail.insertMessage({
+              id: copyMessageId,
               mailboxId: accountId,
               rfcMessageId: srcMsg.rfcMessageId,
               inReplyTo: srcMsg.inReplyTo,
@@ -7030,23 +7341,19 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
               textBody: srcMsg.textBody,
               htmlBody: srcMsg.htmlBody,
               bodyR2Key: destBodyR2Key,
+              sizeBytes: copiedSizeBytes,
               read: hasKwOverride ? Boolean(kwMap.$seen) : srcMsg.read,
               starred: hasKwOverride ? Boolean(kwMap.$flagged) : srcMsg.starred,
               draft: hasKwOverride ? Boolean(kwMap.$draft) : srcMsg.draft,
               receivedAt: typeof spec.receivedAt === "string" ? spec.receivedAt : srcMsg.receivedAt,
             });
 
-            for (const att of preparedAttachments) {
-              await repos.mail.insertInboundAttachment({
-                messageId: inserted.id,
-                filename: att.filename,
-                mimeType: att.mimeType,
-                sizeBytes: att.sizeBytes,
-                contentId: att.contentId,
-                isInline: att.isInline,
-                r2Key: att.r2Key,
-                sha256: att.sha256,
-              });
+            if (preparedAttachments.length > 0) {
+              await repos.mail.insertInboundAttachmentsAtomic(
+                accountId,
+                inserted.id,
+                preparedAttachments,
+              );
             }
           } catch (err) {
             if (inserted) {
@@ -7343,11 +7650,28 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
             continue;
           }
 
-          const existingMsg = await repos.mail.getMessageById(accountId, emailId);
-          const existingDraft = existingMsg ? null : await repos.mail.getDraft(accountId, emailId);
-          if (!existingMsg && !existingDraft) {
+          const rawExistingMsg = await repos.mail.getMessageById(accountId, emailId);
+          const rawExistingDraft = rawExistingMsg
+            ? null
+            : await repos.mail.getDraft(accountId, emailId);
+          if (!rawExistingMsg && !rawExistingDraft) {
             notCreated[cid] = { type: "invalidEmail", description: "Referenced email not found" };
             continue;
+          }
+          let existingMsg: MailMessageRecord | null = null;
+          let existingDraft: Awaited<ReturnType<typeof repos.mail.getDraft>> = null;
+          try {
+            existingMsg = rawExistingMsg
+              ? await hydrateMessageBodyFromR2(runtime, repos, accountId, rawExistingMsg)
+              : null;
+            existingDraft = rawExistingDraft
+              ? await hydrateDraftBodyFromR2(runtime, repos, accountId, rawExistingDraft)
+              : null;
+          } catch (err) {
+            if (err instanceof BodyStorageUnavailableError) {
+              return c.json({ error: err.message, code: err.code }, err.status);
+            }
+            throw err;
           }
 
           const envelope = (spec.envelope ?? null) as {
@@ -7628,13 +7952,22 @@ export function registerProtocolRoutes(app: Hono, runtime: TowerRuntime): void {
     // Fallback: allow downloading an email's RFC 5322 source when blobId matches a message ID
     const msg = await repos.mail.getMessageById(mbx.mailbox.id, blobId);
     if (msg) {
+      let hydratedMsg = msg;
+      try {
+        hydratedMsg = await hydrateMessageBodyFromR2(runtime, repos, mbx.mailbox.id, msg);
+      } catch (err) {
+        if (err instanceof BodyStorageUnavailableError) {
+          return c.json({ error: err.message, code: err.code }, 503);
+        }
+        throw err;
+      }
       const composed = composeMimeMessage({
-        from: { name: msg.fromName, address: msg.fromAddress },
-        to: msg.to,
-        cc: msg.cc,
-        subject: msg.subject,
-        text: msg.textBody,
-        html: msg.htmlBody ?? undefined,
+        from: { name: hydratedMsg.fromName, address: hydratedMsg.fromAddress },
+        to: hydratedMsg.to,
+        cc: hydratedMsg.cc,
+        subject: hydratedMsg.subject,
+        text: hydratedMsg.textBody,
+        html: hydratedMsg.htmlBody ?? undefined,
       });
       return new Response(composed.raw, {
         status: 200,
@@ -8478,7 +8811,10 @@ ${buildCalendarCollectionPropsXml(cal, calSyncToken, canWrite)}
       const workspaceSettings = await repos.ops.getWorkspaceSettings();
 
       const domain = await repos.mail.getDomainById(senderMailbox.domainId);
-      const organizerEmail = `${senderMailbox.localPart}@${domain?.hostname ?? "tower.local"}`;
+      if (domain?.status !== "active" || !domain.outboundEnabled) {
+        return 0;
+      }
+      const organizerEmail = `${senderMailbox.localPart}@${domain.hostname}`;
       const subjectPrefix =
         method === "CANCEL" ? "Cancelled" : method === "REPLY" ? "Invitation Reply" : "Invitation";
       const subjectLine = `${subjectPrefix}: ${event.title}`;
