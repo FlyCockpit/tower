@@ -326,26 +326,421 @@ const GLOBAL_ATTRS = new Set([
 const ANCHOR_ATTRS = new Set(["href", "name"]);
 const IMG_ATTRS = new Set(["alt", "title", "width", "height", "align", "border"]);
 
-function isSafeStyleValue(decodedStyle: string): boolean {
-  const check = stripControlsForSchemeCheck(decodedStyle);
-  if (check.includes("url(")) return false;
-  if (check.includes("expression(")) return false;
-  if (check.includes("@import")) return false;
-  if (check.includes("javascript:")) return false;
-  if (check.includes("vbscript:")) return false;
-  if (check.includes("-moz-binding")) return false;
-  if (check.includes("behavior:")) return false;
-  return true;
+const ALLOWED_STYLE_PROPERTIES = new Set([
+  "color",
+  "background-color",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "font-variant",
+  "text-align",
+  "text-decoration",
+  "text-decoration-color",
+  "text-decoration-line",
+  "text-decoration-style",
+  "text-indent",
+  "text-transform",
+  "line-height",
+  "letter-spacing",
+  "word-spacing",
+  "white-space",
+  "word-break",
+  "word-wrap",
+  "overflow-wrap",
+  "direction",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "border",
+  "border-top",
+  "border-right",
+  "border-bottom",
+  "border-left",
+  "border-width",
+  "border-top-width",
+  "border-right-width",
+  "border-bottom-width",
+  "border-left-width",
+  "border-style",
+  "border-top-style",
+  "border-right-style",
+  "border-bottom-style",
+  "border-left-style",
+  "border-color",
+  "border-top-color",
+  "border-right-color",
+  "border-bottom-color",
+  "border-left-color",
+  "border-radius",
+  "border-top-left-radius",
+  "border-top-right-radius",
+  "border-bottom-right-radius",
+  "border-bottom-left-radius",
+  "border-collapse",
+  "border-spacing",
+  "width",
+  "max-width",
+  "min-width",
+  "height",
+  "max-height",
+  "min-height",
+  "box-sizing",
+  "display",
+  "vertical-align",
+  "list-style-type",
+  "opacity",
+  "table-layout",
+  "text-overflow",
+  "overflow",
+  "overflow-x",
+  "overflow-y",
+]);
+
+function isCssHexDigit(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function isCssWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+interface DecodedCssText {
+  decoded: string;
+  hasInvalidEscape: boolean;
+  hasUnclosedQuote: boolean;
+}
+
+/**
+ * Strips CSS comments outside quoted strings and decodes CSS Syntax Level 3
+ * backslash escapes in a single O(N) pass.
+ */
+function decodeCssText(input: string): DecodedCssText {
+  let out = "";
+  let quote: "" | "'" | '"' = "";
+  let hasInvalidEscape = false;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input.charAt(i);
+    if (quote === "" && ch === "/" && i + 1 < input.length && input.charAt(i + 1) === "*") {
+      const end = input.indexOf("*/", i + 2);
+      out += " ";
+      i = end === -1 ? input.length : end + 2;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= input.length) {
+        hasInvalidEscape = true;
+        out += "\\";
+        i += 1;
+        continue;
+      }
+      const next = input.charAt(i + 1);
+      if (next === "\r" || next === "\n" || next === "\f") {
+        if (quote !== "") {
+          i += next === "\r" && input.charAt(i + 2) === "\n" ? 3 : 2;
+        } else {
+          hasInvalidEscape = true;
+          out += "\\";
+          i += 1;
+        }
+        continue;
+      }
+      if (isCssHexDigit(next)) {
+        let j = i + 1;
+        while (j < input.length && j - (i + 1) < 6 && isCssHexDigit(input.charAt(j))) {
+          j += 1;
+        }
+        const cp = Number.parseInt(input.slice(i + 1, j), 16);
+        if (j < input.length) {
+          const after = input.charAt(j);
+          if (after === "\r" && input.charAt(j + 1) === "\n") {
+            j += 2;
+          } else if (isCssWhitespace(after)) {
+            j += 1;
+          }
+        }
+        if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          out += "\ufffd";
+        } else {
+          out += String.fromCodePoint(cp);
+        }
+        i = j;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return { decoded: out, hasInvalidEscape, hasUnclosedQuote: quote !== "" };
+}
+
+function splitStyleDeclarations(rawStyle: string): string[] {
+  const declarations: string[] = [];
+  let quote: "" | "'" | '"' = "";
+  let parenDepth = 0;
+  let start = 0;
+  let i = 0;
+
+  while (i < rawStyle.length) {
+    const ch = rawStyle.charAt(i);
+    if (quote === "" && ch === "/" && i + 1 < rawStyle.length && rawStyle.charAt(i + 1) === "*") {
+      const end = rawStyle.indexOf("*/", i + 2);
+      i = end === -1 ? rawStyle.length : end + 2;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < rawStyle.length) {
+      i += 2;
+      continue;
+    }
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ";" && parenDepth === 0) {
+      declarations.push(rawStyle.slice(start, i));
+      start = i + 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (start < rawStyle.length) {
+    declarations.push(rawStyle.slice(start));
+  }
+  return declarations;
+}
+
+function findStyleDeclarationColon(decl: string): number {
+  let quote: "" | "'" | '"' = "";
+  let parenDepth = 0;
+  let i = 0;
+
+  while (i < decl.length) {
+    const ch = decl.charAt(i);
+    if (quote === "" && ch === "/" && i + 1 < decl.length && decl.charAt(i + 1) === "*") {
+      const end = decl.indexOf("*/", i + 2);
+      i = end === -1 ? decl.length : end + 2;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < decl.length) {
+      i += 2;
+      continue;
+    }
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ":" && parenDepth === 0) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function cssValueReferencesRemoteUrl(decodedValue: string, rawValue: string): boolean {
+  const hasRemoteRef = (candidate: string): boolean => {
+    const compact = stripControlsForSchemeCheck(candidate);
+    const hasLoader =
+      compact.includes("url(") ||
+      compact.includes("image-set(") ||
+      compact.includes("cross-fade(") ||
+      compact.includes("image(") ||
+      compact.includes("src(") ||
+      compact.includes("@import");
+    if (!hasLoader) return false;
+    return (
+      compact.includes("http://") ||
+      compact.includes("https://") ||
+      compact.includes("url(//") ||
+      compact.includes('url("//') ||
+      compact.includes("url('//") ||
+      compact.includes('image-set("//') ||
+      compact.includes("image-set('//")
+    );
+  };
+  return hasRemoteRef(decodedValue) || hasRemoteRef(rawValue);
+}
+
+function isForbiddenCssValue(decodedValue: string): boolean {
+  const compact = stripControlsForSchemeCheck(decodedValue);
+  if (
+    compact.includes("url(") ||
+    compact.includes("image-set(") ||
+    compact.includes("cross-fade(") ||
+    compact.includes("element(") ||
+    compact.includes("image(") ||
+    compact.includes("src(") ||
+    compact.includes("expression(") ||
+    compact.includes("@import") ||
+    compact.includes("javascript:") ||
+    compact.includes("vbscript:") ||
+    compact.includes("data:") ||
+    compact.includes("-moz-binding") ||
+    compact.includes("behavior:")
+  ) {
+    return true;
+  }
+  for (let i = 0; i < decodedValue.length; i++) {
+    const ch = decodedValue.charAt(i);
+    const code = decodedValue.charCodeAt(i);
+    if (
+      ch === ";" ||
+      ch === "\\" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "<" ||
+      ch === ">" ||
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface SanitizedStyleResult {
+  style: string | null;
+  hasRemoteImages: boolean;
+}
+
+function sanitizeStyleAttribute(decodedStyle: string): SanitizedStyleResult {
+  let hasRemoteImages = false;
+  const kept: string[] = [];
+
+  for (const rawDecl of splitStyleDeclarations(decodedStyle)) {
+    const colonIdx = findStyleDeclarationColon(rawDecl);
+    if (colonIdx === -1) {
+      const fullDecoded = decodeCssText(rawDecl);
+      if (cssValueReferencesRemoteUrl(fullDecoded.decoded, rawDecl)) {
+        hasRemoteImages = true;
+      }
+      continue;
+    }
+
+    const rawProp = rawDecl.slice(0, colonIdx);
+    const rawVal = rawDecl.slice(colonIdx + 1);
+    const propDecoded = decodeCssText(rawProp);
+    const valDecoded = decodeCssText(rawVal);
+
+    if (cssValueReferencesRemoteUrl(valDecoded.decoded, rawVal)) {
+      hasRemoteImages = true;
+    }
+
+    const prop = propDecoded.decoded.trim().toLowerCase();
+    if (
+      prop.length === 0 ||
+      propDecoded.hasInvalidEscape ||
+      propDecoded.hasUnclosedQuote ||
+      prop.includes("\\") ||
+      !ALLOWED_STYLE_PROPERTIES.has(prop)
+    ) {
+      continue;
+    }
+
+    const val = valDecoded.decoded.trim();
+    if (
+      val.length === 0 ||
+      valDecoded.hasInvalidEscape ||
+      valDecoded.hasUnclosedQuote ||
+      isForbiddenCssValue(val)
+    ) {
+      continue;
+    }
+
+    kept.push(`${prop}: ${val}`);
+  }
+
+  return {
+    style: kept.length > 0 ? kept.join("; ") : null,
+    hasRemoteImages,
+  };
+}
+
+function stripCssImportant(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed.endsWith("important")) return trimmed;
+  const beforeImportant = trimmed.slice(0, -9).trimEnd();
+  if (beforeImportant.endsWith("!")) {
+    return beforeImportant.slice(0, -1).trim();
+  }
+  return trimmed;
 }
 
 function isHiddenStyle(decodedStyle: string): boolean {
-  const lower = decodedStyle.toLowerCase();
-  if (/display\s*:\s*none/.test(lower)) return true;
-  if (/visibility\s*:\s*hidden/.test(lower)) return true;
-  const opacityMatch = /opacity\s*:\s*([0-9]*\.?[0-9]+)/.exec(lower);
-  if (opacityMatch) {
-    const parsedOpacity = Number.parseFloat(opacityMatch[1] ?? "1");
-    if (Number.isFinite(parsedOpacity) && parsedOpacity === 0) return true;
+  for (const rawDecl of splitStyleDeclarations(decodedStyle)) {
+    const colonIdx = findStyleDeclarationColon(rawDecl);
+    if (colonIdx === -1) continue;
+    const prop = decodeCssText(rawDecl.slice(0, colonIdx)).decoded.trim().toLowerCase();
+    const val = stripCssImportant(decodeCssText(rawDecl.slice(colonIdx + 1)).decoded.toLowerCase());
+    if (prop === "display" && val === "none") return true;
+    if (prop === "visibility" && val === "hidden") return true;
+    if (prop === "opacity") {
+      if (/^[0-9]+(\.[0-9]+)?$/.test(val) || /^\.[0-9]+$/.test(val)) {
+        const parsedOpacity = Number(val);
+        if (Number.isFinite(parsedOpacity) && parsedOpacity === 0) return true;
+      }
+    }
   }
   return false;
 }
@@ -588,7 +983,9 @@ export function sanitizeEmailHtml(rawHtml: string): SanitizedEmailHtml {
         } else if (name === "class") {
           appendAttr(parts, "class", decoded);
         } else if (name === "style") {
-          if (isSafeStyleValue(decoded)) appendAttr(parts, "style", decoded);
+          const sanitizedStyle = sanitizeStyleAttribute(decoded);
+          if (sanitizedStyle.hasRemoteImages) hasRemoteImages = true;
+          if (sanitizedStyle.style !== null) appendAttr(parts, "style", sanitizedStyle.style);
         }
       }
       const hasAlt = decodedByName.has("alt");
@@ -633,15 +1030,22 @@ export function sanitizeEmailHtml(rawHtml: string): SanitizedEmailHtml {
           continue;
         }
         if (name === "target" || name === "rel") continue;
+        if (name === "style") {
+          const sanitizedStyle = sanitizeStyleAttribute(decoded);
+          if (sanitizedStyle.hasRemoteImages) hasRemoteImages = true;
+          if (sanitizedStyle.style !== null) appendAttr(parts, "style", sanitizedStyle.style);
+          continue;
+        }
         if (ANCHOR_ATTRS.has(name) || GLOBAL_ATTRS.has(name)) {
-          if (name === "style" && !isSafeStyleValue(decoded)) continue;
           appendAttr(parts, name, decoded);
         }
         continue;
       }
       if (name === "href" || name === "src") continue;
       if (name === "style") {
-        if (isSafeStyleValue(decoded)) appendAttr(parts, "style", decoded);
+        const sanitizedStyle = sanitizeStyleAttribute(decoded);
+        if (sanitizedStyle.hasRemoteImages) hasRemoteImages = true;
+        if (sanitizedStyle.style !== null) appendAttr(parts, "style", sanitizedStyle.style);
         continue;
       }
       if (GLOBAL_ATTRS.has(name)) {

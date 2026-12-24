@@ -179,6 +179,53 @@ describe("@tower/core transports", () => {
       expect(sendMock).toHaveBeenCalledTimes(1);
     });
 
+    it("returns unknown when an earlier recipient succeeds without a messageId and a later recipient fails", async () => {
+      let permanentCalls = 0;
+      const permanentSendMock = vi.fn(async () => {
+        permanentCalls += 1;
+        if (permanentCalls === 1) return undefined;
+        const err = new Error("second recipient rejected") as Error & { permanent?: boolean };
+        err.permanent = true;
+        throw err;
+      });
+
+      const permanentResult = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: permanentSendMock } },
+      );
+
+      expect(permanentResult.outcome).toBe("unknown");
+      expect(permanentResult.providerMessageId).toBeUndefined();
+      expect(permanentResult.errorCode).toBe("binding_rejected");
+      expect(permanentResult.errorMessage).toContain("second recipient rejected");
+
+      let retryableCalls = 0;
+      const retryableSendMock = vi.fn(async () => {
+        retryableCalls += 1;
+        if (retryableCalls === 1) return {};
+        const err = new Error("second recipient temporary failure") as Error & {
+          retryable?: boolean;
+        };
+        err.retryable = true;
+        throw err;
+      });
+
+      const retryableResult = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: retryableSendMock } },
+      );
+
+      expect(retryableResult.outcome).toBe("unknown");
+    });
+
     it("enforces fixed HTTPS endpoint, redirect:manual, and classifies 5xx as unknown in API mode", async () => {
       const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         expect(init?.redirect).toBe("manual");

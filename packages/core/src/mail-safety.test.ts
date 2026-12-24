@@ -302,4 +302,100 @@ describe("@tower/core mail HTML safety (SEC-14)", () => {
     expect(closed.html).toContain("safe");
     expect(closed.html).not.toContain("evil");
   });
+
+  it("filters inline CSS through a property allowlist, decodes CSS escapes/comments, and flags remote CSS image URLs", () => {
+    const escapedUrl1 = sanitizeMailHtml(
+      '<div style="background: \\75 rl(https://cdn.example/bg.png); color: #222">box</div>',
+    );
+    expect(escapedUrl1.hasRemoteImages).toBe(true);
+    expect(escapedUrl1.html).not.toContain("background:");
+    expect(escapedUrl1.html).not.toContain("cdn.example");
+    expect(escapedUrl1.html).toContain('style="color: #222"');
+
+    const escapedUrl2 = sanitizeMailHtml(
+      '<div style="background-image: u\\72l(http://cdn.example/bg2.png)">box</div>',
+    );
+    expect(escapedUrl2.hasRemoteImages).toBe(true);
+    expect(escapedUrl2.html).not.toContain("style=");
+    expect(escapedUrl2.html).not.toContain("cdn.example");
+
+    const commentUrl = sanitizeMailHtml(
+      '<div style="background-image: u/*c*/rl(https://cdn.example/c.png)">box</div>',
+    );
+    expect(commentUrl.hasRemoteImages).toBe(true);
+    expect(commentUrl.html).not.toContain("style=");
+
+    const imageSet = sanitizeMailHtml(
+      '<div style="background-image: image-set(&quot;https://cdn.example/hi.png&quot; 2x); font-size: 14px">box</div>',
+    );
+    expect(imageSet.hasRemoteImages).toBe(true);
+    expect(imageSet.html).not.toContain("image-set");
+    expect(imageSet.html).not.toContain("cdn.example");
+    expect(imageSet.html).toContain('style="font-size: 14px"');
+
+    const escapedExpr = sanitizeMailHtml(
+      '<div style="width: \\65 xpression(1); padding: 8px; position: fixed; z-index: 9999; content: &quot;x&quot;">box</div>',
+    );
+    expect(escapedExpr.hasRemoteImages).toBe(false);
+    expect(escapedExpr.html).not.toContain("expression");
+    expect(escapedExpr.html).not.toContain("position");
+    expect(escapedExpr.html).not.toContain("z-index");
+    expect(escapedExpr.html).not.toContain("content");
+    expect(escapedExpr.html).toContain('style="padding: 8px"');
+
+    const borderImg = sanitizeMailHtml(
+      '<div style="border-image: url(https://cdn.example/frame.png); border: 1px solid #ccc">box</div>',
+    );
+    expect(borderImg.hasRemoteImages).toBe(true);
+    expect(borderImg.html).not.toContain("border-image");
+    expect(borderImg.html).toContain('style="border: 1px solid #ccc"');
+
+    const safeTypography = sanitizeMailHtml(
+      '<p style="color: #111; background-color: #fafafa; font-family: Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 1.5; margin: 0 0 12px; padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; text-align: left; max-width: 600px">Hello</p>',
+    );
+    expect(safeTypography.hasRemoteImages).toBe(false);
+    expect(safeTypography.html).toContain("color: #111");
+    expect(safeTypography.html).toContain("background-color: #fafafa");
+    expect(safeTypography.html).toContain("font-family: Arial, sans-serif");
+    expect(safeTypography.html).toContain("font-size: 14px");
+    expect(safeTypography.html).toContain("font-weight: 600");
+    expect(safeTypography.html).toContain("line-height: 1.5");
+    expect(safeTypography.html).toContain("margin: 0 0 12px");
+    expect(safeTypography.html).toContain("padding: 8px 12px");
+    expect(safeTypography.html).toContain("border: 1px solid #ddd");
+    expect(safeTypography.html).toContain("border-radius: 4px");
+    expect(safeTypography.html).toContain("text-align: left");
+    expect(safeTypography.html).toContain("max-width: 600px");
+
+    // Decoded CSS values containing ';' cannot split into extra declarations
+    const escapedSemicolon = sanitizeMailHtml(
+      '<div style="color: red\\3b position: fixed; padding: 4px">box</div>',
+    );
+    expect(escapedSemicolon.html).not.toContain("position");
+    expect(escapedSemicolon.html).not.toContain("color: red");
+    expect(escapedSemicolon.html).toContain('style="padding: 4px"');
+
+    const escapedSemicolonRemote = sanitizeMailHtml(
+      '<div style="color: red\\3b background-image: url(https://cdn.example/bg.png)">box</div>',
+    );
+    expect(escapedSemicolonRemote.hasRemoteImages).toBe(true);
+    expect(escapedSemicolonRemote.html).not.toContain("style=");
+    expect(escapedSemicolonRemote.html).not.toContain("cdn.example");
+  });
+
+  it("handles hidden-style tracking pixel checks in linear time on long whitespace values", () => {
+    const padded = `<img style="display:${" ".repeat(40_000)}block" src="cid:inline-1">`;
+    const startedAt = performance.now();
+    const res = sanitizeMailHtml(padded);
+    const elapsedMs = performance.now() - startedAt;
+    expect(res.strippedTrackingPixels).toBe(0);
+    expect(res.html).toContain('src="cid:inline-1"');
+    expect(elapsedMs).toBeLessThan(250);
+
+    const hiddenImportant = sanitizeMailHtml(
+      '<img style="display: none !important" src="https://track.example/p.gif"><img style="opacity: 0 ! important" src="https://track.example/q.gif">',
+    );
+    expect(hiddenImportant.strippedTrackingPixels).toBe(2);
+    expect(hiddenImportant.html).toBe("");
+  });
 });

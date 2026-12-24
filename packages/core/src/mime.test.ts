@@ -553,10 +553,11 @@ describe("@tower/core MIME parser & composer", () => {
       "part body",
       "--hp--",
     ].join("\r\n");
-    // Wire total: UTF-8 byte length of root block + sub-part block.
+    // Wire total: UTF-8 byte length of root block + sub-part block (including CRLF).
     const expectedWireBytes =
       enc.encode('Content-Type: multipart/mixed; boundary="hp"').byteLength +
-      enc.encode(`Content-Type: text/plain; charset=utf-8\nX-Long-Header: ${longValue}`).byteLength;
+      enc.encode(`Content-Type: text/plain; charset=utf-8\r\nX-Long-Header: ${longValue}`)
+        .byteLength;
     const byString = parseMimeMessage(raw, { maxHeaderBytes: 6000 });
     const byBytes = parseMimeMessage(enc.encode(raw), { maxHeaderBytes: 6000 });
     expect(byBytes.text).toContain("part body");
@@ -638,5 +639,172 @@ describe("@tower/core MIME parser & composer", () => {
       "--r2--",
     ].join("\r\n");
     expect(parseMimeMessage(rawNameStar).attachments[0]?.filename).toBe("caf\u00e9.txt");
+  });
+
+  it("splits byte-input headers at the earliest separator when LF headers precede a body containing CRLFCRLF", () => {
+    const bodyText =
+      "Caf\u00e9 \u{1F680} first paragraph\r\n\r\nSecond paragraph \u2014 r\u00e9sum\u00e9";
+    const rawUtf8 = [
+      "From: alice@example.com",
+      "Subject: Mixed line endings",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      bodyText,
+    ].join("\n");
+    const parsedUtf8 = parseMimeMessage(enc.encode(rawUtf8));
+    expect(parsedUtf8.subject).toBe("Mixed line endings");
+    expect(parsedUtf8.text).toBe(bodyText);
+
+    // Also verify non-UTF-8 (ISO-8859-1) body bytes after an LF-delimited header
+    const headerPart = enc.encode(
+      "From: alice@example.com\nSubject: Latin1 body\nContent-Type: text/plain; charset=iso-8859-1\n\n",
+    );
+    const bodyPart = Uint8Array.from([
+      0x63,
+      0x61,
+      0x66,
+      0xe9, // café in ISO-8859-1
+      0x0d,
+      0x0a,
+      0x0d,
+      0x0a, // \r\n\r\n inside body
+      0x6f,
+      0x6b,
+    ]);
+    const combined = new Uint8Array(headerPart.byteLength + bodyPart.byteLength);
+    combined.set(headerPart, 0);
+    combined.set(bodyPart, headerPart.byteLength);
+    const parsedLatin1 = parseMimeMessage(combined);
+    expect(parsedLatin1.subject).toBe("Latin1 body");
+    expect(parsedLatin1.text).toBe("caf\u00e9\r\n\r\nok");
+  });
+
+  it("decodes raw UTF-8 headers in multipart subparts on Uint8Array input with Latin-1 fallback", () => {
+    const rawUtf8Subpart = [
+      "From: sender@example.com",
+      "Subject: Subpart UTF-8",
+      'Content-Type: multipart/mixed; boundary="sub-utf8"',
+      "",
+      "--sub-utf8",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Body text",
+      "--sub-utf8",
+      'Content-Type: application/pdf; name="r\u00e9sum\u00e9-\u{1F680}.pdf"',
+      'Content-Disposition: attachment; filename="r\u00e9sum\u00e9-\u{1F680}.pdf"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      toB64("%PDF-1.7 utf8"),
+      "--sub-utf8--",
+    ].join("\r\n");
+
+    const parsed = parseMimeMessage(enc.encode(rawUtf8Subpart));
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.attachments[0]?.filename).toBe("r\u00e9sum\u00e9-\u{1F680}.pdf");
+    expect(dec.decode(parsed.attachments[0]?.content)).toBe("%PDF-1.7 utf8");
+
+    // Non-UTF-8 Latin-1 filename bytes in a subpart fall back cleanly to Latin-1
+    const latin1Raw = [
+      'Content-Type: multipart/mixed; boundary="sub-l1"',
+      "",
+      "--sub-l1",
+      'Content-Type: application/octet-stream; name="caf\u00e9.bin"',
+      'Content-Disposition: attachment; filename="caf\u00e9.bin"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      toB64("abc"),
+      "--sub-l1--",
+    ].join("\r\n");
+    const latin1Bytes = new Uint8Array(latin1Raw.length);
+    for (let i = 0; i < latin1Raw.length; i++) {
+      latin1Bytes[i] = latin1Raw.charCodeAt(i) & 0xff;
+    }
+    const parsedLatin1 = parseMimeMessage(latin1Bytes);
+    expect(parsedLatin1.attachments).toHaveLength(1);
+    expect(parsedLatin1.attachments[0]?.filename).toBe("caf\u00e9.bin");
+  });
+
+  it("preserves malformed RFC 2231 percent escapes verbatim in filename*", () => {
+    const cases: { header: string; expected: string }[] = [
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''report%4G.txt",
+        expected: "report%4G.txt",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''trailing%",
+        expected: "trailing%",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''short%A",
+        expected: "short%A",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''mix%4G-caf%C3%A9-%A",
+        expected: "mix%4G-caf\u00e9-%A",
+      },
+      {
+        header: "Content-Disposition: attachment; filename*=UTF-8''double%%41.txt",
+        expected: "double%A.txt",
+      },
+    ];
+
+    for (const c of cases) {
+      const raw = [
+        'Content-Type: multipart/mixed; boundary="pct"',
+        "",
+        "--pct",
+        "Content-Type: application/octet-stream",
+        c.header,
+        "Content-Transfer-Encoding: base64",
+        "",
+        toB64("payload"),
+        "--pct--",
+      ].join("\r\n");
+      const parsed = parseMimeMessage(raw);
+      expect(parsed.attachments).toHaveLength(1);
+      expect(parsed.attachments[0]?.filename).toBe(c.expected);
+    }
+  });
+
+  it("preserves CRLF bytes in unencoded multipart subpart bodies and header wire-byte accounting", () => {
+    const raw = [
+      'Content-Type: multipart/mixed; boundary="crlf-b"',
+      "",
+      "--crlf-b",
+      "Content-Type: text/plain; charset=utf-8",
+      "X-Sub-A: one",
+      "X-Sub-B: two",
+      "",
+      "line1\r\nline2\r\n",
+      "--crlf-b",
+      "Content-Type: application/octet-stream",
+      'Content-Disposition: attachment; filename="crlf.bin"',
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      "row1\r\nrow2\r\n\r\nrow3",
+      "--crlf-b--",
+    ].join("\r\n");
+
+    const parsedBytes = parseMimeMessage(enc.encode(raw));
+    const parsedStr = parseMimeMessage(raw);
+
+    // Exact CRLF preserved inside unencoded text and attachment subpart bodies
+    // (only the single CRLF preceding the boundary delimiter is removed per RFC 2046)
+    expect(parsedBytes.text).toBe("line1\r\nline2\r\n");
+    expect(parsedStr.text).toBe("line1\r\nline2\r\n");
+    expect(parsedBytes.attachments).toHaveLength(1);
+    expect(dec.decode(parsedBytes.attachments[0]?.content)).toBe("row1\r\nrow2\r\n\r\nrow3");
+    expect(dec.decode(parsedStr.attachments[0]?.content)).toBe("row1\r\nrow2\r\n\r\nrow3");
+
+    // Cumulative header byte accounting includes CRLF in subpart header blocks
+    const expectedHeaderBytes =
+      enc.encode('Content-Type: multipart/mixed; boundary="crlf-b"').byteLength +
+      enc.encode("Content-Type: text/plain; charset=utf-8\r\nX-Sub-A: one\r\nX-Sub-B: two")
+        .byteLength +
+      enc.encode(
+        'Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="crlf.bin"\r\nContent-Transfer-Encoding: 8bit',
+      ).byteLength;
+    expect(parsedBytes.headerBytes).toBe(expectedHeaderBytes);
+    expect(parsedStr.headerBytes).toBe(expectedHeaderBytes);
   });
 });

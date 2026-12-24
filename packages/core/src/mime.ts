@@ -363,19 +363,58 @@ interface ParsedHeaderParams {
   params: Record<string, string>;
 }
 
+function isAsciiHexDigit(ch: string): boolean {
+  if (ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function decodeHeaderBytes(headerBytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
+  } catch {
+    return bytesToLatin1(headerBytes);
+  }
+}
+
+function findHeaderBodySeparatorBytes(bytes: Uint8Array): { index: number; separator: string } {
+  for (let i = 0; i < bytes.length - 1; i++) {
+    if (
+      bytes[i] === 13 &&
+      bytes[i + 1] === 10 &&
+      i + 3 < bytes.length &&
+      bytes[i + 2] === 13 &&
+      bytes[i + 3] === 10
+    ) {
+      return { index: i, separator: "\r\n\r\n" };
+    }
+    if (bytes[i] === 10 && bytes[i + 1] === 10) {
+      return { index: i, separator: "\n\n" };
+    }
+  }
+  return { index: -1, separator: "" };
+}
+
 function decodeRfc2231Value(charset: string, percentEncoded: string): string {
   const bytes: number[] = [];
   for (let i = 0; i !== percentEncoded.length; i++) {
     const ch = percentEncoded.charAt(i);
     if (ch === "%") {
-      if (percentEncoded.length > i + 2) {
-        const parsed = Number.parseInt(percentEncoded.slice(i + 1, i + 3), 16);
-        if (!Number.isNaN(parsed)) {
-          bytes.push(parsed);
+      if (i + 2 < percentEncoded.length) {
+        const h1 = percentEncoded.charAt(i + 1);
+        const h2 = percentEncoded.charAt(i + 2);
+        if (isAsciiHexDigit(h1) && isAsciiHexDigit(h2)) {
+          bytes.push(Number.parseInt(h1 + h2, 16));
           i += 2;
           continue;
         }
       }
+      bytes.push(0x25);
+      continue;
     }
     const code = ch.charCodeAt(0);
     if (code > 127) {
@@ -559,35 +598,57 @@ function extractListUnsubscribeUrls(rawValues: string[] | undefined): string[] {
 function splitMultipartBody(body: string, boundary: string): string[] {
   const delimiter = `--${boundary}`;
   const closing = `--${boundary}--`;
-  const lines = body.replace(/\r\n/g, "\n").split("\n");
   const parts: string[] = [];
   let inPart = false;
-  let buffer: string[] = [];
+  let partStart = 0;
+  let prevLineEnd = 0;
+  let pos = 0;
 
-  for (const line of lines) {
-    const trimmedRight = line.replace(/[ \t]+$/, "");
-    if (trimmedRight === closing) {
+  while (pos <= body.length) {
+    const lfIdx = body.indexOf("\n", pos);
+    const hasLf = lfIdx !== -1;
+    const lineEndWithCr = hasLf ? lfIdx : body.length;
+    const hasCr = lineEndWithCr > pos && body.charCodeAt(lineEndWithCr - 1) === 13;
+    const lineContentEnd = hasCr ? lineEndWithCr - 1 : lineEndWithCr;
+    const nextPos = hasLf ? lfIdx + 1 : body.length + 1;
+
+    let trimmedEnd = lineContentEnd;
+    while (
+      trimmedEnd > pos &&
+      (body.charCodeAt(trimmedEnd - 1) === 32 || body.charCodeAt(trimmedEnd - 1) === 9)
+    ) {
+      trimmedEnd -= 1;
+    }
+    const lineLen = trimmedEnd - pos;
+
+    const isClosing = lineLen === closing.length && body.startsWith(closing, pos);
+    const isDelimiter =
+      !isClosing && lineLen === delimiter.length && body.startsWith(delimiter, pos);
+
+    if (isClosing) {
       if (inPart) {
-        parts.push(buffer.join("\n"));
+        parts.push(body.slice(partStart, Math.max(partStart, prevLineEnd)));
         inPart = false;
-        buffer = [];
       }
       break;
     }
-    if (trimmedRight === delimiter) {
+    if (isDelimiter) {
       if (inPart) {
-        parts.push(buffer.join("\n"));
+        parts.push(body.slice(partStart, Math.max(partStart, prevLineEnd)));
       }
       inPart = true;
-      buffer = [];
+      partStart = nextPos;
+      prevLineEnd = nextPos;
+      pos = nextPos;
       continue;
     }
-    if (inPart) {
-      buffer.push(line);
-    }
+
+    prevLineEnd = lineContentEnd;
+    pos = nextPos;
   }
-  if (inPart) {
-    parts.push(buffer.join("\n"));
+
+  if (inPart && partStart < body.length) {
+    parts.push(body.slice(partStart));
   }
   return parts;
 }
@@ -628,50 +689,25 @@ export function parseMimeMessage(
     );
   }
 
-  let rawString: string;
+  let rootHeaderBlock: string;
+  let rootBody: string;
   let rootHeaderWireBytes: number | undefined;
   const inputWasBytes = typeof rawInput !== "string";
   if (typeof rawInput === "string") {
-    rawString = rawInput;
+    const split = splitHeaderAndBody(rawInput);
+    rootHeaderBlock = split.headerBlock;
+    rootBody = split.body;
   } else {
-    let headerByteEnd = -1;
-    let separator = "";
-    for (let i = 0; i !== Math.max(0, rawInput.length - 3); i++) {
-      if (
-        rawInput[i] === 13 &&
-        rawInput[i + 1] === 10 &&
-        rawInput[i + 2] === 13 &&
-        rawInput[i + 3] === 10
-      ) {
-        headerByteEnd = i;
-        separator = "\r\n\r\n";
-        break;
-      }
-    }
-    if (headerByteEnd === -1) {
-      for (let i = 0; i !== Math.max(0, rawInput.length - 1); i++) {
-        if (rawInput[i] === 10 && rawInput[i + 1] === 10) {
-          headerByteEnd = i;
-          separator = "\n\n";
-          break;
-        }
-      }
-    }
+    const { index: headerByteEnd, separator } = findHeaderBodySeparatorBytes(rawInput);
     const headerEnd = headerByteEnd === -1 ? rawInput.length : headerByteEnd;
     const headerBytes = rawInput.subarray(0, headerEnd);
-    let headerDecoded: string;
-    try {
-      headerDecoded = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
-    } catch {
-      headerDecoded = bytesToLatin1(headerBytes);
-    }
+    rootHeaderBlock = decodeHeaderBytes(headerBytes);
     // Charge the root header region in original wire bytes on both decode
     // outcomes: UTF-8 re-encoding inflates multi-byte chars, and latin1
     // fallback chars above U+007F would likewise re-encode to 2+ bytes.
     rootHeaderWireBytes = headerBytes.byteLength;
     const bodyByteStart = headerByteEnd === -1 ? rawInput.length : headerByteEnd + separator.length;
-    const bodyLatin1 = bytesToLatin1(rawInput.subarray(bodyByteStart));
-    rawString = headerDecoded + separator + bodyLatin1;
+    rootBody = bytesToLatin1(rawInput.subarray(bodyByteStart));
   }
 
   const state = {
@@ -685,7 +721,6 @@ export function parseMimeMessage(
     attachments: [] as ParsedAttachment[],
   };
 
-  const { headerBlock: rootHeaderBlock, body: rootBody } = splitHeaderAndBody(rawString);
   const rootHeaders = parseHeaderBlock(rootHeaderBlock, state, rootHeaderWireBytes);
 
   function recordAttachment(
@@ -767,10 +802,12 @@ export function parseMimeMessage(
         const split = splitHeaderAndBody(subPart);
         // On the bytes path, sub-part header blocks ride in the latin1
         // body string where one char is exactly one wire byte; charge the
-        // char length. String input keeps the UTF-8 measurement inside
-        // parseHeaderBlock, so both paths charge the same wire total.
+        // char length and apply strict UTF-8 decoding with latin1 fallback.
+        const subHeaderBlock = inputWasBytes
+          ? decodeHeaderBytes(latin1ToBytes(split.headerBlock))
+          : split.headerBlock;
         const subHeaders = parseHeaderBlock(
-          split.headerBlock,
+          subHeaderBlock,
           state,
           inputWasBytes ? split.headerBlock.length : undefined,
         );
