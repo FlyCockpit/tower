@@ -3244,6 +3244,365 @@ describe("Lane G3: Codex Pass 7 Security Remediation Regressions", () => {
     expect(freeAfter).toBeNull();
   });
 
+  it("enforces inbound DL authentication alignment, OOO sender validation and guards, and insert-only feedback suppressions", async () => {
+    const workerMod = await import("../../../apps/web/src/worker.ts");
+    const db = createLocalD1Database({ migrate: true });
+    const mailBucket = new MemoryR2Bucket();
+    const archiveBucket = new MemoryR2Bucket();
+    const outboundQueue = makeMockQueue();
+    const authRepo = new AuthRepository(db);
+    const mailRepo = new MailRepository(db);
+    const opsRepo = new IdpOpsRepository(db);
+
+    const alice = await authRepo.createUser({
+      email: "alice@acme.io",
+      displayName: "Alice",
+      role: "super_admin",
+    });
+    const bob = await authRepo.createUser({
+      email: "bob@acme.io",
+      displayName: "Bob",
+      role: "user",
+    });
+    const domain = await mailRepo.createDomain({
+      hostname: "acme.io",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const aliceMbx = await mailRepo.createMailbox({
+      ownerUserId: alice.id,
+      domainId: domain.id,
+      localPart: "alice",
+      displayName: "Alice",
+    });
+    const bobMbx = await mailRepo.createMailbox({
+      ownerUserId: bob.id,
+      domainId: domain.id,
+      localPart: "bob",
+      displayName: "Bob",
+    });
+    await mailRepo.updateMailbox(aliceMbx.id, {
+      oooEnabled: true,
+      oooSubject: "Away Notice",
+      oooBody: "Currently out of the office.",
+    });
+    await db
+      .prepare(
+        `INSERT INTO outbound_transports (id, name, kind, config_json, is_default, enabled, data_residency_accepted, created_at, updated_at)
+         VALUES ('tr_edge_auth_reg', 'Edge', 'edge_email', '{"mode":"binding"}', 1, 1, 1, ?, ?)`,
+      )
+      .bind(nowIso(), nowIso())
+      .run();
+
+    const workerEnv = {
+      TOWER_DB: db,
+      MAIL_BUCKET: mailBucket,
+      ARCHIVE_BUCKET: archiveBucket,
+      TOWER_ENCRYPTION_KEY: TEST_KEK_V1,
+      TOWER_BOOTSTRAP_SECRET: TEST_BOOTSTRAP_SECRET,
+      TOWER_TRUSTED_AUTHSERV_ID: "mx.tower.test",
+      OUTBOUND_MAIL_QUEUE: outboundQueue,
+    } as unknown as TowerEnvBindings;
+
+    // 1. Org-only distribution list rejects unaligned DKIM pass + failed org DKIM clause,
+    //    and accepts failed third-party DKIM + passing aligned org DKIM clause.
+    await mailRepo.createDistributionList({
+      domainId: domain.id,
+      domainHostname: domain.hostname,
+      localPart: "team",
+      displayName: "Team",
+      ownerUserId: alice.id,
+      sendPolicy: "organization",
+      members: [{ memberType: "mailbox", memberValue: bobMbx.id }],
+    });
+
+    const unalignedDlMail = makeInboundEmail({
+      from: "alice@acme.io",
+      to: "team@acme.io",
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=pass header.d=other.example; dkim=fail header.d=acme.io",
+        "From: alice@acme.io",
+        "To: team@acme.io",
+        "Message-ID: <dl-unaligned-1@acme.io>",
+        "Subject: Unaligned test",
+        "",
+        "Body text.",
+      ].join("\r\n"),
+    });
+    await workerMod.default.email(unalignedDlMail.message, workerEnv);
+    expect(unalignedDlMail.getRejected()).toContain("550 5.7.1");
+
+    const alignedDlMail = makeInboundEmail({
+      from: "alice@acme.io",
+      to: "team@acme.io",
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=fail header.d=other.example; dkim=pass header.d=acme.io",
+        "From: alice@acme.io",
+        "To: team@acme.io",
+        "Message-ID: <dl-aligned-2@acme.io>",
+        "Subject: Aligned test",
+        "",
+        "Body text.",
+      ].join("\r\n"),
+    });
+    await workerMod.default.email(alignedDlMail.message, workerEnv);
+    expect(alignedDlMail.getRejected()).toBeNull();
+    const bobDlMsgs = await db
+      .prepare("SELECT subject FROM mail_messages WHERE mailbox_id = ?")
+      .bind(bobMbx.id)
+      .all<{ subject: string }>();
+    expect(bobDlMsgs.results.map((r) => r.subject)).toEqual(["Aligned test"]);
+
+    // 2. OOO guards: skips null/malformed envelope senders, X-Loop, unauthenticated, unaligned,
+    //    and suspicious mail; replies to valid authenticated aligned envelope sender with fixed subject + X-Loop.
+    const oooBlockedCases: Array<{ from: string; raw: string }> = [
+      // Null envelope sender
+      {
+        from: "",
+        raw: [
+          "Authentication-Results: mx.tower.test; spf=pass smtp.mailfrom=partner.org; dkim=pass header.d=partner.org",
+          "From: sender@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-null-1@partner.org>",
+          "Subject: Hello",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // Malformed envelope sender with comma list
+      {
+        from: "a@partner.org, b@partner.org",
+        raw: [
+          "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+          "From: a@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-malformed-1@partner.org>",
+          "Subject: Hello",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // Malformed envelope sender with angle brackets
+      {
+        from: "<sender@partner.org>",
+        raw: [
+          "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+          "From: sender@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-malformed-2@partner.org>",
+          "Subject: Hello",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // X-Loop header present
+      {
+        from: "loop@partner.org",
+        raw: [
+          "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+          "From: loop@partner.org",
+          "To: alice@acme.io",
+          "X-Loop: loop@partner.org",
+          "Message-ID: <ooo-loop-1@partner.org>",
+          "Subject: Loop test",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // Unauthenticated inbound mail
+      {
+        from: "unauth@partner.org",
+        raw: [
+          "From: unauth@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-unauth-1@partner.org>",
+          "Subject: Unauthenticated",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // Unaligned DKIM pass
+      {
+        from: "unaligned@partner.org",
+        raw: [
+          "Authentication-Results: mx.tower.test; dkim=pass header.d=other.example",
+          "From: unaligned@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-unaligned-1@partner.org>",
+          "Subject: Unaligned",
+          "",
+          "Hello there.",
+        ].join("\r\n"),
+      },
+      // Suspicious spam verdict despite aligned pass
+      {
+        from: "suspicious@partner.org",
+        raw: [
+          "Authentication-Results: mx.tower.test; spf=pass smtp.mailfrom=partner.org; dkim=pass header.d=partner.org",
+          "From: suspicious@partner.org",
+          "Reply-To: collect@other-domain.net",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-suspicious-1@partner.org>",
+          "Subject: URGENT ACTION REQUIRED IMMEDIATELY VERIFY YOUR ACCOUNT NOW",
+          "",
+          "Please check http://198.51.100.42/invoice and confirm your identity.",
+        ].join("\r\n"),
+      },
+    ];
+
+    for (const tc of oooBlockedCases) {
+      await workerMod.default.email(
+        makeInboundEmail({ from: tc.from, to: "alice@acme.io", raw: tc.raw }).message,
+        workerEnv,
+      );
+    }
+    expect(outboundQueue.sent).toHaveLength(0);
+
+    // Valid authenticated aligned sender receives exactly one OOO reply with fixed subject + X-Loop.
+    await workerMod.default.email(
+      makeInboundEmail({
+        from: "colleague@partner.org",
+        to: "alice@acme.io",
+        raw: [
+          "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+          "From: colleague@partner.org",
+          "To: alice@acme.io",
+          "Message-ID: <ooo-valid-1@partner.org>",
+          "Subject: Project sync next week",
+          "",
+          "Are you free on Tuesday for the quarterly review?",
+        ].join("\r\n"),
+      }).message,
+      workerEnv,
+    );
+    expect(outboundQueue.sent).toHaveLength(1);
+    const oooJob = outboundQueue.sent[0] as {
+      type: string;
+      payload: { from: string; to: string[]; subject: string; rawMime: string };
+    };
+    expect(oooJob.type).toBe("outbound_mail");
+    expect(oooJob.payload.to).toEqual(["colleague@partner.org"]);
+    expect(oooJob.payload.subject).toBe("Away Notice");
+    expect(oooJob.payload.rawMime).toContain("X-Loop: alice@acme.io");
+    expect(oooJob.payload.rawMime).toContain("Auto-Submitted: auto-replied");
+
+    // 3. Feedback auto-suppression uses fixed internal source and preserves existing/released rows.
+    const sendFresh = await mailRepo.createQueuedSendAtomic({
+      mailboxId: aliceMbx.id,
+      fromName: "Alice",
+      fromAddress: "alice@acme.io",
+      to: ["new-bounce@customer.org"],
+      subject: "Hello",
+      textBody: "Hi",
+      rfcMessageId: "<fb-fresh-1@acme.io>",
+    });
+    await db
+      .prepare("UPDATE mail_send_jobs SET status = 'sent' WHERE id = ?")
+      .bind(sendFresh.sendJob.id)
+      .run();
+
+    const dsnWithAdminDiagnostic = [
+      "Authentication-Results: mx.tower.test; dkim=pass header.d=customer.org; dmarc=pass header.from=customer.org",
+      "From: mailer-daemon@customer.org",
+      "To: bob@acme.io",
+      "Message-ID: <dsn-fresh-1@customer.org>",
+      "Subject: Undelivered Mail",
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="dsn-src"',
+      "",
+      "--dsn-src",
+      "Content-Type: text/plain",
+      "",
+      "Bounced.",
+      "--dsn-src",
+      "Content-Type: message/delivery-status",
+      "",
+      "Reporting-MTA: dns; customer.org",
+      "Original-Message-ID: <fb-fresh-1@acme.io>",
+      "",
+      "Final-Recipient: rfc822; new-bounce@customer.org",
+      "Action: failed",
+      "Status: 5.1.1",
+      "Diagnostic-Code: smtp; admin",
+      "--dsn-src--",
+    ].join("\r\n");
+    await workerMod.default.email(
+      makeInboundEmail({
+        from: "mailer-daemon@customer.org",
+        to: "bob@acme.io",
+        raw: dsnWithAdminDiagnostic,
+      }).message,
+      workerEnv,
+    );
+
+    const insertedSup = await db
+      .prepare("SELECT reason, source, released_at FROM suppression_list WHERE email = ?")
+      .bind("new-bounce@customer.org")
+      .first<{ reason: string; source: string; released_at: string | null }>();
+    expect(insertedSup?.reason).toBe("hard_bounce");
+    expect(insertedSup?.source).toBe("auto_feedback");
+    expect(insertedSup?.released_at).toBeNull();
+
+    // Release the suppression and send another correlated feedback report; released row must stay untouched.
+    await opsRepo.releaseSuppression("new-bounce@customer.org", alice.id);
+    const beforeSecondFeedback = await db
+      .prepare(
+        "SELECT reason, source, released_at, released_by_user_id FROM suppression_list WHERE email = ?",
+      )
+      .bind("new-bounce@customer.org")
+      .first<{
+        reason: string;
+        source: string;
+        released_at: string | null;
+        released_by_user_id: string | null;
+      }>();
+    expect(beforeSecondFeedback?.released_at).not.toBeNull();
+
+    const secondArf = [
+      "Authentication-Results: mx.tower.test; dkim=pass header.d=customer.org; dmarc=pass header.from=customer.org",
+      "From: feedback@customer.org",
+      "To: bob@acme.io",
+      "Message-ID: <arf-second-1@customer.org>",
+      "Subject: Feedback Report",
+      'Content-Type: multipart/report; report-type=feedback-report; boundary="arf-rel"',
+      "",
+      "--arf-rel",
+      "Content-Type: text/plain",
+      "",
+      "Complaint.",
+      "--arf-rel",
+      "Content-Type: message/feedback-report",
+      "",
+      "Feedback-Type: abuse",
+      "User-Agent: TestFBL/1.0",
+      "Version: 1",
+      "Original-Rcpt-To: new-bounce@customer.org",
+      "Original-Message-ID: <fb-fresh-1@acme.io>",
+      "--arf-rel--",
+    ].join("\r\n");
+    await workerMod.default.email(
+      makeInboundEmail({
+        from: "feedback@customer.org",
+        to: "bob@acme.io",
+        raw: secondArf,
+      }).message,
+      workerEnv,
+    );
+
+    const afterSecondFeedback = await db
+      .prepare(
+        "SELECT reason, source, released_at, released_by_user_id FROM suppression_list WHERE email = ?",
+      )
+      .bind("new-bounce@customer.org")
+      .first<{
+        reason: string;
+        source: string;
+        released_at: string | null;
+        released_by_user_id: string | null;
+      }>();
+    expect(afterSecondFeedback).toEqual(beforeSecondFeedback);
+  });
+
   it("enforces workspace send rate limits for Out-of-Office auto-replies without disrupting inbound delivery", async () => {
     const db = createLocalD1Database({ migrate: true });
     const mailBucket = new MemoryR2Bucket();
@@ -3306,24 +3665,30 @@ describe("Lane G3: Codex Pass 7 Security Remediation Regressions", () => {
     const inbound1 = makeInboundEmail({
       from: "sender1@partner.org",
       to: "ooo@acme.io",
-      raw: composeMimeMessage({
-        from: { name: "Sender One", address: "sender1@partner.org" },
-        to: ["ooo@acme.io"],
-        messageId: "<ooo-rate-in-1@partner.org>",
-        subject: "Question 1",
-        text: "First inbound message",
-      }).raw,
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+        composeMimeMessage({
+          from: { name: "Sender One", address: "sender1@partner.org" },
+          to: ["ooo@acme.io"],
+          messageId: "<ooo-rate-in-1@partner.org>",
+          subject: "Question 1",
+          text: "First inbound message",
+        }).raw,
+      ].join("\r\n"),
     });
     const inbound2 = makeInboundEmail({
       from: "sender2@partner.org",
       to: "ooo@acme.io",
-      raw: composeMimeMessage({
-        from: { name: "Sender Two", address: "sender2@partner.org" },
-        to: ["ooo@acme.io"],
-        messageId: "<ooo-rate-in-2@partner.org>",
-        subject: "Question 2",
-        text: "Second inbound message",
-      }).raw,
+      raw: [
+        "Authentication-Results: mx.tower.test; dkim=pass header.d=partner.org",
+        composeMimeMessage({
+          from: { name: "Sender Two", address: "sender2@partner.org" },
+          to: ["ooo@acme.io"],
+          messageId: "<ooo-rate-in-2@partner.org>",
+          subject: "Question 2",
+          text: "Second inbound message",
+        }).raw,
+      ].join("\r\n"),
     });
 
     await workerMod.default.email(inbound1.message, workerEnv);

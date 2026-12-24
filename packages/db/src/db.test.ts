@@ -4219,4 +4219,327 @@ describe("@tower/db — D1 Schema, Local SQLite Adapter & Repositories", () => {
     const afterRevoke = await chatRepo.listAgentCredentials(agent.id);
     expect(afterRevoke[0]?.revokedAt).not.toBeNull();
   });
+
+  it("correlates feedback only on exact normalized rfc_message_id and exact recipient membership", async () => {
+    const user = await authRepo.bootstrapAdmin({
+      email: "feedback-correlation@tower.local",
+      displayName: "Feedback Correlation",
+      passwordHash: "hash",
+    });
+    const domain = await mailRepo.createDomain({
+      hostname: "tower.local",
+      status: "active",
+      inboundEnabled: true,
+      outboundEnabled: true,
+    });
+    const mailbox = await mailRepo.createMailbox({
+      ownerUserId: user.id,
+      domainId: domain.id,
+      domainHostname: domain.hostname,
+      localPart: "sender",
+      displayName: "Sender",
+    });
+
+    const now = new Date().toISOString();
+    const seedJob = async (
+      suffix: string,
+      rfcMessageId: string | null,
+      to: string[],
+      cc: string[] = [],
+      bcc: string[] = [],
+      providerMessageId: string | null = null,
+    ) => {
+      const messageId = `msg-fb-${suffix}`;
+      const jobId = `job-fb-${suffix}`;
+      await db
+        .prepare(
+          `INSERT INTO mail_messages (
+             id, mailbox_id, thread_id, rfc_message_id, direction, status,
+             from_name, from_address, to_json, cc_json, bcc_json,
+             subject, snippet, received_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'outbound', 'sent', 'Sender', 'sender@tower.local', ?, ?, ?, 'Subject', 'Snippet', ?, ?)`,
+        )
+        .bind(
+          messageId,
+          mailbox.id,
+          `thr-fb-${suffix}`,
+          rfcMessageId,
+          JSON.stringify(to),
+          JSON.stringify(cc),
+          JSON.stringify(bcc),
+          now,
+          now,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO mail_send_jobs (
+             id, mailbox_id, message_id, status, provider_message_id, created_at, updated_at
+           ) VALUES (?, ?, ?, 'sent', ?, ?, ?)`,
+        )
+        .bind(jobId, mailbox.id, messageId, providerMessageId, now, now)
+        .run();
+      return {
+        sendJobId: jobId,
+        messageId,
+        mailboxId: mailbox.id,
+        transactionalAccountId: null,
+      };
+    };
+
+    const exact = await seedJob("a", "<Orig-1@Tower.Local>", ["rcpt@example.org"]);
+    const ccOnly = await seedJob(
+      "b",
+      "<orig-2@tower.local>",
+      ["other@example.org"],
+      ["CC-Rcpt@Example.ORG"],
+    );
+    const bccOnly = await seedJob(
+      "c",
+      "<orig-3@tower.local>",
+      ["other@example.org"],
+      [],
+      ["bcc-rcpt@example.org"],
+    );
+    await seedJob("d", "<orig-4@tower.local>", ["rcpt@example.org.evil"], [], [], null);
+    await seedJob(
+      "e",
+      "<actual-rfc-5@tower.local>",
+      ["rcpt5@example.org"],
+      [],
+      [],
+      "provider-id-5@example.org",
+    );
+
+    // Exact match, stored with brackets/case variants, correlated.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "RCPT@example.org",
+        originalMessageId: "orig-1@tower.local",
+        now,
+      }),
+    ).toEqual(exact);
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        originalMessageId: " <ORIG-1@Tower.Local> ",
+        now,
+      }),
+    ).toEqual(exact);
+
+    // Missing/empty Original-Message-ID never correlates.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        originalMessageId: null,
+        now,
+      }),
+    ).toBeNull();
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        originalMessageId: "  ",
+        now,
+      }),
+    ).toBeNull();
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        now,
+      }),
+    ).toBeNull();
+
+    // Mismatched Message-ID never correlates despite recipient match.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        originalMessageId: "orig-9@tower.local",
+        now,
+      }),
+    ).toBeNull();
+
+    // Matching Message-ID but substring-only / similar recipient does not correlate.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.org",
+        originalMessageId: "orig-4@tower.local",
+        now,
+      }),
+    ).toBeNull();
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt@example.or",
+        originalMessageId: "orig-1@tower.local",
+        now,
+      }),
+    ).toBeNull();
+
+    // Provider message id alone does not correlate; only rfc_message_id counts.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt5@example.org",
+        originalMessageId: "provider-id-5@example.org",
+        now,
+      }),
+    ).toBeNull();
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "rcpt5@example.org",
+        originalMessageId: "actual-rfc-5@tower.local",
+        now,
+      }),
+    ).toMatchObject({ mailboxId: mailbox.id });
+
+    // Recipient in cc / bcc arrays correlates by exact membership.
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "cc-rcpt@example.org",
+        originalMessageId: "ORIG-2@TOWER.LOCAL",
+        now,
+      }),
+    ).toEqual(ccOnly);
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "bcc-rcpt@example.org",
+        originalMessageId: "orig-3@tower.local",
+        now,
+      }),
+    ).toEqual(bccOnly);
+
+    // Candidate crowding (>50 newer rows sharing the same rfc_message_id) must not hide a matching recipient.
+    const nowMs = Date.parse(now);
+    const olderTime = new Date(nowMs - 120_000).toISOString();
+    const targetMsgId = "msg-fb-crowded-target";
+    const targetJobId = "job-fb-crowded-target";
+    await db
+      .prepare(
+        `INSERT INTO mail_messages (
+           id, mailbox_id, thread_id, rfc_message_id, direction, status,
+           from_name, from_address, to_json, cc_json, bcc_json,
+           subject, snippet, received_at, updated_at
+         ) VALUES (?, ?, 'thr-fb-crowded-target', '<shared-id@tower.local>', 'outbound', 'sent', 'Sender', 'sender@tower.local', '["needle@example.org"]', '[]', '[]', 'Subject', 'Snippet', ?, ?)`,
+      )
+      .bind(targetMsgId, mailbox.id, olderTime, olderTime)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO mail_send_jobs (
+           id, mailbox_id, message_id, status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'sent', ?, ?)`,
+      )
+      .bind(targetJobId, mailbox.id, targetMsgId, olderTime, olderTime)
+      .run();
+
+    const crowdingStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 60; i++) {
+      const mId = `msg-fb-crowd-${i}`;
+      const jId = `job-fb-crowd-${i}`;
+      const ts = new Date(nowMs - 60_000 + i * 500).toISOString();
+      crowdingStmts.push(
+        db
+          .prepare(
+            `INSERT INTO mail_messages (
+               id, mailbox_id, thread_id, rfc_message_id, direction, status,
+               from_name, from_address, to_json, cc_json, bcc_json,
+               subject, snippet, received_at, updated_at
+             ) VALUES (?, ?, ?, '<shared-id@tower.local>', 'outbound', 'sent', 'Sender', 'sender@tower.local', ?, '[]', '[]', 'Subject', 'Snippet', ?, ?)`,
+          )
+          .bind(
+            mId,
+            mailbox.id,
+            `thr-crowd-${i}`,
+            JSON.stringify([`other-${i}@example.org`]),
+            ts,
+            ts,
+          ),
+      );
+      crowdingStmts.push(
+        db
+          .prepare(
+            `INSERT INTO mail_send_jobs (
+               id, mailbox_id, message_id, status, created_at, updated_at
+             ) VALUES (?, ?, ?, 'sent', ?, ?)`,
+          )
+          .bind(jId, mailbox.id, mId, ts, ts),
+      );
+    }
+    await db.batch(crowdingStmts);
+
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "needle@example.org",
+        originalMessageId: "<shared-id@tower.local>",
+        now,
+      }),
+    ).toEqual({
+      sendJobId: targetJobId,
+      messageId: targetMsgId,
+      mailboxId: mailbox.id,
+      transactionalAccountId: null,
+    });
+
+    // Stored recipients wrapped in tabs or Unicode whitespace (e.g. NBSP) still normalize and match.
+    const unicodeWs = await seedJob("unicode-ws", "<orig-unicode-ws@tower.local>", [
+      "\t\u00A0recipient@example.com\t",
+    ]);
+    expect(
+      await opsRepo.findCorrelatedOutboundSendJobForFeedback({
+        recipientEmail: "recipient@example.com",
+        originalMessageId: "orig-unicode-ws@tower.local",
+        now,
+      }),
+    ).toEqual(unicodeWs);
+  });
+
+  it("insertFeedbackSuppressionIfAbsent stamps auto_feedback source and preserves existing or released rows", async () => {
+    const opsRepo = new IdpOpsRepository(db);
+    const authRepo = new AuthRepository(db);
+    const admin = await authRepo.createUser({
+      email: "sup-admin@tower.local",
+      displayName: "Sup Admin",
+      role: "super_admin",
+    });
+
+    // Fresh insert creates row with fixed internal source 'auto_feedback'.
+    const fresh = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "hard_bounce",
+      scopeType: "org",
+      scopeId: "",
+      details: { diagnostic: "admin", statusCode: "5.1.1" },
+    });
+    expect(fresh.inserted).toBe(true);
+    expect(fresh.record?.source).toBe("auto_feedback");
+    expect(fresh.record?.reason).toBe("hard_bounce");
+
+    // Existing active suppression row is never overwritten.
+    const existingActive = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "complaint",
+      scopeType: "transactional_account",
+      scopeId: "tx_123",
+      details: { diagnostic: "manual" },
+    });
+    expect(existingActive.inserted).toBe(false);
+    expect(existingActive.record?.reason).toBe("hard_bounce");
+    expect(existingActive.record?.source).toBe("auto_feedback");
+    expect(existingActive.record?.scopeType).toBe("org");
+
+    // Manually released row is never reactivated or modified.
+    const released = await opsRepo.releaseSuppression("fresh-bounce@example.org", admin.id);
+    expect(released).toBe(true);
+
+    const afterRelease = await opsRepo.insertFeedbackSuppressionIfAbsent({
+      email: "fresh-bounce@example.org",
+      reason: "complaint",
+      scopeType: "org",
+      scopeId: "",
+      details: { diagnostic: "5.1.1" },
+    });
+    expect(afterRelease.inserted).toBe(false);
+    expect(afterRelease.record?.releasedAt).not.toBeNull();
+    expect(afterRelease.record?.releasedByUserId).toBe(admin.id);
+    expect(afterRelease.record?.reason).toBe("hard_bounce");
+    expect(afterRelease.record?.source).toBe("auto_feedback");
+  });
 });

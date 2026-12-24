@@ -338,6 +338,7 @@ export async function sendViaCloudflareEdge(
     const rawText =
       typeof payload.rawMime === "string" ? payload.rawMime : new TextDecoder().decode(rawBytes);
     const messageIds: string[] = [];
+    let acceptedCount = 0;
     for (const recipient of recipients) {
       try {
         const messageArg = config.buildRawEmailMessage
@@ -357,6 +358,7 @@ export async function sendViaCloudflareEdge(
                 raw: rawBytes,
               };
         const res = await config.binding.send(messageArg);
+        acceptedCount += 1;
         if (
           res &&
           typeof res === "object" &&
@@ -373,10 +375,20 @@ export async function sendViaCloudflareEdge(
           "permanent" in err &&
           (err as { permanent?: unknown }).permanent === true
         ) {
+          const permanentMessage =
+            err instanceof Error ? err.message.slice(0, 256) : "Binding rejected";
+          if (acceptedCount > 0) {
+            return {
+              outcome: "unknown",
+              ...(messageIds.length > 0 ? { providerMessageId: messageIds.join(",") } : {}),
+              errorCode: "binding_rejected",
+              errorMessage: permanentMessage,
+            };
+          }
           return {
             outcome: "permanent_failed",
             errorCode: "binding_rejected",
-            errorMessage: err instanceof Error ? err.message.slice(0, 256) : "Binding rejected",
+            errorMessage: permanentMessage,
           };
         }
         if (
@@ -384,7 +396,7 @@ export async function sendViaCloudflareEdge(
           typeof err === "object" &&
           "retryable" in err &&
           (err as { retryable?: unknown }).retryable === true &&
-          messageIds.length === 0
+          acceptedCount === 0
         ) {
           return {
             outcome: "retryable_failed",

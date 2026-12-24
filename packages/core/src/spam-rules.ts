@@ -4,6 +4,8 @@
  * automation rule evaluator.
  */
 
+import { parse as parsePublicSuffixDomain } from "tldts";
+
 export interface TrustedAuthResults {
   spf: "pass" | "fail" | "softfail" | "none";
   dkim: "pass" | "fail" | "none";
@@ -12,6 +14,14 @@ export interface TrustedAuthResults {
   trusted?: boolean;
   /** Extracted RFC 8601 `authserv-id` when provenance verification succeeded. */
   authservId?: string;
+  /** Domain from a passing SPF `smtp.mailfrom` propspec, when present and valid. */
+  spfDomain?: string;
+  /** First passing DKIM signing domain, when present and valid. */
+  dkimDomain?: string;
+  /** All passing DKIM signing domains, when at least one is present and valid. */
+  dkimDomains?: string[];
+  /** Domain from a passing DMARC `header.from` propspec, when present and valid. */
+  dmarcDomain?: string;
 }
 
 export interface ParseAuthResultsOptions {
@@ -175,6 +185,20 @@ export function extractTopmostAuthenticationResultsHeader(
   return unfolded.length > 0 ? unfolded : null;
 }
 
+function trimEdgeChars(
+  value: string,
+  trimLeft: (ch: string) => boolean,
+  trimRight: (ch: string) => boolean,
+): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && trimLeft(value.charAt(start))) start += 1;
+  while (end > start && trimRight(value.charAt(end - 1))) end -= 1;
+  return value.slice(start, end);
+}
+
+const isDotChar = (ch: string): boolean => ch === ".";
+
 function matchesTrustedAuthservId(
   actual: string | null,
   expected: string | readonly string[],
@@ -183,7 +207,7 @@ function matchesTrustedAuthservId(
   if (!actual) return false;
   const list = typeof expected === "string" ? [expected] : expected;
   for (const rawTarget of list) {
-    const target = rawTarget.trim().toLowerCase().replace(/^\.+/, "");
+    const target = trimEdgeChars(rawTarget.trim().toLowerCase(), isDotChar, () => false);
     if (!target) continue;
     if (actual === target || (!exactOnly && actual.endsWith(`.${target}`))) {
       return true;
@@ -193,23 +217,26 @@ function matchesTrustedAuthservId(
 }
 
 /**
- * Strips RFC 5322 comments `( ... )` and detects coalesced second headers
- * (e.g., `, evil.mx; dkim=pass` produced by `Headers.get()`) so only the first
- * header field's `resinfo` clauses are parsed.
+ * Strips RFC 5322 comments `( ... )` outside quoted-strings, stops at any coalesced
+ * second header (`, <authserv-id>;` produced by `Headers.get()`), and splits the
+ * first header field's `resinfo` clauses on unquoted semicolons.
  */
-function sanitizeSingleAuthResultsBody(headerValue: string): string {
+function extractSingleAuthResultsClauses(headerValue: string): string[] {
   const firstSemi = headerValue.indexOf(";");
-  if (firstSemi < 0) return "";
+  if (firstSemi < 0) return [];
   const afterAuthserv = headerValue.slice(firstSemi + 1);
 
-  // Strip comments and quoted-strings while watching for unquoted `, <authserv-id>;` coalescing
-  let out = "";
+  const clauses: string[] = [];
+  let current = "";
   let inQuotes = false;
   let commentDepth = 0;
+
   for (let i = 0; i < afterAuthserv.length; i++) {
     const ch = afterAuthserv[i] ?? "";
     if (inQuotes) {
+      current += ch;
       if (ch === "\\" && i + 1 < afterAuthserv.length) {
+        current += afterAuthserv[i + 1] ?? "";
         i += 1;
         continue;
       }
@@ -229,10 +256,12 @@ function sanitizeSingleAuthResultsBody(headerValue: string): string {
     }
     if (ch === '"') {
       inQuotes = true;
+      current += ch;
       continue;
     }
     if (ch === "(") {
       commentDepth = 1;
+      current += " ";
       continue;
     }
     if (ch === ",") {
@@ -250,54 +279,417 @@ function sanitizeSingleAuthResultsBody(headerValue: string): string {
         }
       }
     }
-    out += ch;
+    if (ch === ";") {
+      const trimmed = current.trim();
+      if (trimmed) clauses.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
   }
 
-  return out;
+  const trailing = current.trim();
+  if (trailing) clauses.push(trailing);
+  return clauses;
 }
+
+interface AuthClauseToken {
+  key: string;
+  value: string;
+  wasQuoted: boolean;
+}
+
+/**
+ * Quote-aware RFC 8601 `key=value` / `key="quoted-value"` tokenizer for a single
+ * `Authentication-Results` clause. Keeps quoted-string values distinct from unquoted
+ * method/verdict keywords and preserves quoted propspec domains.
+ */
+function tokenizeAuthClause(clause: string): AuthClauseToken[] {
+  const tokens: AuthClauseToken[] = [];
+  const len = clause.length;
+  let i = 0;
+
+  const isWs = (ch: string): boolean => ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+
+  while (i < len) {
+    while (i < len && isWs(clause[i] ?? "")) i += 1;
+    if (i >= len) break;
+
+    // Skip stray quoted strings that are not part of a key=value token
+    if (clause[i] === '"') {
+      i += 1;
+      while (i < len) {
+        if (clause[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (clause[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    const keyStart = i;
+    while (i < len && !isWs(clause[i] ?? "") && clause[i] !== "=") {
+      i += 1;
+    }
+    const rawKey = clause.slice(keyStart, i).trim().toLowerCase();
+
+    while (i < len && isWs(clause[i] ?? "")) i += 1;
+    if (i >= len || clause[i] !== "=") {
+      continue;
+    }
+    i += 1; // consume '='
+
+    while (i < len && isWs(clause[i] ?? "")) i += 1;
+    if (!rawKey) continue;
+
+    if (i < len && clause[i] === '"') {
+      i += 1; // consume opening '"'
+      let unquoted = "";
+      let closed = false;
+      while (i < len) {
+        const ch = clause[i] ?? "";
+        if (ch === "\\" && i + 1 < len) {
+          unquoted += clause[i + 1] ?? "";
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        unquoted += ch;
+        i += 1;
+      }
+      if (closed) {
+        tokens.push({ key: rawKey, value: unquoted, wasQuoted: true });
+      }
+    } else {
+      const valStart = i;
+      while (i < len && !isWs(clause[i] ?? "")) {
+        i += 1;
+      }
+      tokens.push({
+        key: rawKey,
+        value: clause.slice(valStart, i),
+        wasQuoted: false,
+      });
+    }
+  }
+
+  return tokens;
+}
+
+const AUTH_DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const EMAIL_LOCAL_PART_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i;
+
+function isValidAuthDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  return labels.every((label) => AUTH_DOMAIN_LABEL_RE.test(label));
+}
+
+function parseNormalizedAuthDomain(
+  value: string | null | undefined,
+): { normalized: string; organizationalDomain: string } | null {
+  if (!value) return null;
+  let normalized = value.trim().toLowerCase();
+  if (!normalized || normalized.startsWith(".")) return null;
+  // Strip at most ONE trailing DNS root dot; repeated trailing dots remain invalid.
+  if (normalized.endsWith(".")) {
+    normalized = normalized.slice(0, -1);
+  }
+  if (!isValidAuthDomain(normalized)) return null;
+  const parsed = parsePublicSuffixDomain(normalized, {
+    allowPrivateDomains: true,
+    detectIp: true,
+    mixedInputs: false,
+  });
+  if (parsed.isIp || !parsed.domain || !parsed.publicSuffix) return null;
+  if (parsed.domain === parsed.publicSuffix) return null;
+  return { normalized, organizationalDomain: parsed.domain };
+}
+
+function normalizeComparableAuthDomain(value: string | null | undefined): string {
+  return parseNormalizedAuthDomain(value)?.normalized ?? "";
+}
+
+function normalizeAuthDomainValue(rawValue: string, method: string): string | undefined {
+  let value = rawValue.trim().toLowerCase();
+  if (!value) return undefined;
+  if (method === "smtp.mailfrom" || method === "header.i") {
+    if (value.startsWith("<") && value.endsWith(">")) {
+      value = value.slice(1, -1).trim();
+    }
+    const atIdx = value.lastIndexOf("@");
+    if (atIdx >= 0) {
+      const localPart = value.slice(0, atIdx);
+      if (/[\s<>]/.test(localPart)) return undefined;
+      value = value.slice(atIdx + 1);
+    }
+  }
+  const normalized = normalizeComparableAuthDomain(value);
+  return normalized || undefined;
+}
+
+/**
+ * Validates that `address` is a single well-formed RFC 5321/5322 addr-spec (`local@domain`)
+ * with no whitespace, control characters, angle brackets, quotes, or list delimiters.
+ */
+export function isValidSingleEmailAddress(address: string | null | undefined): boolean {
+  if (!address) return false;
+  const trimmed = address.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) return false;
+  }
+  if (/[<>,;:"'()\\]/.test(trimmed)) return false;
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx <= 0 || atIdx !== trimmed.lastIndexOf("@") || atIdx === trimmed.length - 1) {
+    return false;
+  }
+  const localPart = trimmed.slice(0, atIdx);
+  const domainPart = trimmed.slice(atIdx + 1).toLowerCase();
+  if (
+    localPart.length > 64 ||
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..") ||
+    !EMAIL_LOCAL_PART_RE.test(localPart)
+  ) {
+    return false;
+  }
+  if (domainPart.startsWith(".") || domainPart.endsWith(".") || !isValidAuthDomain(domainPart)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Checks whether `authDomain` aligns with `targetDomain` by relaxed organizational-domain
+ * equality using the full Public Suffix List (ICANN + private domains, wildcards, and
+ * exceptions). Rejects malformed dots (leading, consecutive, multiple trailing), IP
+ * literals, single-label TLDs, and bare public suffixes.
+ */
+export function isAuthDomainAligned(
+  authDomain: string | null | undefined,
+  targetDomain: string | null | undefined,
+): boolean {
+  const a = parseNormalizedAuthDomain(authDomain);
+  const b = parseNormalizedAuthDomain(targetDomain);
+  if (!a || !b) return false;
+  return a.organizationalDomain === b.organizationalDomain;
+}
+
+export function hasAlignedSpfPass(
+  auth: Partial<TrustedAuthResults>,
+  targetDomain: string | null | undefined,
+): boolean {
+  if (!auth || auth.trusted === false) return false;
+  return auth.spf === "pass" && isAuthDomainAligned(auth.spfDomain, targetDomain);
+}
+
+export function hasAlignedDkimPass(
+  auth: Partial<TrustedAuthResults>,
+  targetDomain: string | null | undefined,
+): boolean {
+  if (!auth || auth.trusted === false) return false;
+  if (auth.dkim !== "pass") return false;
+  const domains = auth.dkimDomains ?? (auth.dkimDomain ? [auth.dkimDomain] : []);
+  return domains.some((domain) => isAuthDomainAligned(domain, targetDomain));
+}
+
+export function hasAlignedSpfOrDkimPass(
+  auth: Partial<TrustedAuthResults>,
+  targetDomain: string | null | undefined,
+): boolean {
+  return hasAlignedSpfPass(auth, targetDomain) || hasAlignedDkimPass(auth, targetDomain);
+}
+
+export function hasAlignedDkimOrDmarcPass(
+  auth: Partial<TrustedAuthResults>,
+  targetDomain: string | null | undefined,
+): boolean {
+  if (!auth || auth.trusted === false) return false;
+  if (hasAlignedDkimPass(auth, targetDomain)) return true;
+  if (auth.dmarc !== "pass") return false;
+  return auth.dmarcDomain === undefined || isAuthDomainAligned(auth.dmarcDomain, targetDomain);
+}
+
+export function hasAlignedAuthPass(
+  auth: Partial<TrustedAuthResults>,
+  targetDomain: string | null | undefined,
+): boolean {
+  if (!auth || auth.trusted === false) return false;
+  if (hasAlignedSpfOrDkimPass(auth, targetDomain)) return true;
+  if (auth.dmarc !== "pass") return false;
+  return auth.dmarcDomain !== undefined && isAuthDomainAligned(auth.dmarcDomain, targetDomain);
+}
+
+interface ParsedMethodClause {
+  method: "spf" | "dkim" | "dmarc";
+  verdict: string;
+  spfDomain?: string;
+  dkimHeaderD?: string;
+  dkimHeaderI?: string;
+  dmarcDomain?: string;
+}
+
+const NON_METHOD_CLAUSE_KEYS = new Set(["reason", "action", "policy"]);
 
 function parseRawAuthVerdicts(headerValue: string): {
   spf: TrustedAuthResults["spf"];
   dkim: TrustedAuthResults["dkim"];
   dmarc: TrustedAuthResults["dmarc"];
+  spfDomain?: string;
+  dkimDomain?: string;
+  dkimDomains?: string[];
+  dmarcDomain?: string;
 } {
   const result: {
     spf: TrustedAuthResults["spf"];
     dkim: TrustedAuthResults["dkim"];
     dmarc: TrustedAuthResults["dmarc"];
+    spfDomain?: string;
+    dkimDomain?: string;
+    dkimDomains?: string[];
+    dmarcDomain?: string;
   } = { spf: "none", dkim: "none", dmarc: "none" };
 
-  const body = sanitizeSingleAuthResultsBody(headerValue);
-  if (!body) return result;
+  const rawClauses = extractSingleAuthResultsClauses(headerValue);
+  if (rawClauses.length === 0) return result;
 
-  // Parse RFC 8601 semicolon-delimited resinfo entries (and tolerate space-delimited legacy clauses
-  // inside a single verified header while ignoring propspecs like `header.d=...` or `smtp.mailfrom=...`).
-  const segments = body.split(";");
-  for (const rawSeg of segments) {
-    const seg = rawSeg.trim().toLowerCase();
-    if (!seg || seg === "none") continue;
+  // Parse each semicolon-delimited RFC 8601 resinfo clause independently (while also tolerating
+  // legacy space-delimited method tokens within a single verified header). Propspec domains
+  // stay strictly bound to their own method clause so failed clauses never contribute domains.
+  const parsedClauses: ParsedMethodClause[] = [];
 
-    for (const token of seg.split(/\s+/)) {
-      const eqIdx = token.indexOf("=");
-      if (eqIdx <= 0) continue;
-      const rawMethod = token.slice(0, eqIdx);
-      // Ignore RFC 8601 propspecs (e.g. smtp.mailfrom=..., header.d=..., policy.dkim=...)
-      if (rawMethod.includes(".")) continue;
-      const method = rawMethod.replace(/\/\d+$/, "");
-      const verdict = token.slice(eqIdx + 1).replace(/[^a-z0-9_-].*$/, "");
+  for (const rawClause of rawClauses) {
+    if (rawClause.toLowerCase() === "none") continue;
+    const tokens = tokenizeAuthClause(rawClause);
+    let activeClause: ParsedMethodClause | null = null;
 
-      if (method === "spf" && result.spf === "none") {
-        if (verdict === "pass") result.spf = "pass";
-        else if (verdict === "softfail") result.spf = "softfail";
-        else if (verdict === "fail" || verdict === "hardfail") result.spf = "fail";
-      } else if (method === "dkim" && result.dkim === "none") {
-        if (verdict === "pass") result.dkim = "pass";
-        else if (verdict === "fail" || verdict === "permerror") result.dkim = "fail";
-      } else if (method === "dmarc" && result.dmarc === "none") {
-        if (verdict === "pass" || verdict === "bestguesspass") result.dmarc = "pass";
-        else if (verdict === "fail") result.dmarc = "fail";
+    for (const token of tokens) {
+      if (token.key.includes(".")) {
+        if (!activeClause) continue;
+        const domain = normalizeAuthDomainValue(token.value, token.key);
+        if (!domain) continue;
+        if (
+          activeClause.method === "spf" &&
+          token.key === "smtp.mailfrom" &&
+          activeClause.spfDomain === undefined
+        ) {
+          activeClause.spfDomain = domain;
+        } else if (
+          activeClause.method === "dkim" &&
+          token.key === "header.d" &&
+          activeClause.dkimHeaderD === undefined
+        ) {
+          activeClause.dkimHeaderD = domain;
+        } else if (
+          activeClause.method === "dkim" &&
+          token.key === "header.i" &&
+          activeClause.dkimHeaderI === undefined
+        ) {
+          activeClause.dkimHeaderI = domain;
+        } else if (
+          activeClause.method === "dmarc" &&
+          token.key === "header.from" &&
+          activeClause.dmarcDomain === undefined
+        ) {
+          activeClause.dmarcDomain = domain;
+        }
+        continue;
+      }
+
+      if (token.wasQuoted || NON_METHOD_CLAUSE_KEYS.has(token.key)) {
+        continue;
+      }
+
+      const method = token.key.replace(/\/\d+$/, "");
+      const verdict = token.value.toLowerCase().replace(/[^a-z0-9_-].*$/, "");
+      if (method === "spf" || method === "dkim" || method === "dmarc") {
+        activeClause = { method, verdict };
+        parsedClauses.push(activeClause);
+      } else {
+        // Another RFC 8601 method (e.g. arc, iprev, auth); do not attach its propspecs to prior clauses.
+        activeClause = null;
       }
     }
+  }
+
+  let hasSpfPass = false;
+  let hasSpfFail = false;
+  let hasSpfSoftfail = false;
+  let hasDkimPass = false;
+  let hasDkimFail = false;
+  const passingDkimDomains: string[] = [];
+  let hasDmarcPass = false;
+  let hasDmarcFail = false;
+
+  for (const clause of parsedClauses) {
+    if (clause.method === "spf") {
+      if (clause.verdict === "pass") {
+        hasSpfPass = true;
+        if (clause.spfDomain && result.spfDomain === undefined) {
+          result.spfDomain = clause.spfDomain;
+        }
+      } else if (clause.verdict === "fail" || clause.verdict === "hardfail") {
+        hasSpfFail = true;
+      } else if (clause.verdict === "softfail") {
+        hasSpfSoftfail = true;
+      }
+    } else if (clause.method === "dkim") {
+      if (clause.verdict === "pass") {
+        hasDkimPass = true;
+        const dkimDomain = clause.dkimHeaderD ?? clause.dkimHeaderI;
+        if (dkimDomain && !passingDkimDomains.includes(dkimDomain)) {
+          passingDkimDomains.push(dkimDomain);
+        }
+      } else if (clause.verdict === "fail" || clause.verdict === "permerror") {
+        hasDkimFail = true;
+      }
+    } else if (clause.method === "dmarc") {
+      if (clause.verdict === "pass" || clause.verdict === "bestguesspass") {
+        hasDmarcPass = true;
+        if (clause.dmarcDomain && result.dmarcDomain === undefined) {
+          result.dmarcDomain = clause.dmarcDomain;
+        }
+      } else if (clause.verdict === "fail") {
+        hasDmarcFail = true;
+      }
+    }
+  }
+
+  if (hasSpfPass) {
+    result.spf = "pass";
+  } else if (hasSpfFail) {
+    result.spf = "fail";
+  } else if (hasSpfSoftfail) {
+    result.spf = "softfail";
+  }
+
+  if (hasDkimPass) {
+    result.dkim = "pass";
+    if (passingDkimDomains.length > 0) {
+      result.dkimDomain = passingDkimDomains[0];
+      result.dkimDomains = passingDkimDomains;
+    }
+  } else if (hasDkimFail) {
+    result.dkim = "fail";
+  }
+
+  if (hasDmarcPass) {
+    result.dmarc = "pass";
+  } else if (hasDmarcFail) {
+    result.dmarc = "fail";
   }
 
   return result;
@@ -364,6 +756,45 @@ export function parseTrustedAuthResults(
     return { spf: "none", dkim: "none", dmarc: "none", trusted: false };
   }
   return parseRawAuthVerdicts(headerValue);
+}
+
+export function isAutomatedOrBulkInbound(
+  fromAddress: string,
+  headers: Record<string, string[]>,
+): boolean {
+  const lowerFrom = fromAddress.trim().toLowerCase();
+  if (
+    !lowerFrom ||
+    lowerFrom === String.fromCharCode(60, 62) ||
+    lowerFrom.startsWith("no-reply@") ||
+    lowerFrom.startsWith("noreply@") ||
+    lowerFrom.startsWith("mailer-daemon@") ||
+    lowerFrom.startsWith("postmaster@") ||
+    lowerFrom.startsWith("bounce") ||
+    lowerFrom.includes("autoreply")
+  ) {
+    return true;
+  }
+  if (headers["x-loop"]?.length) {
+    return true;
+  }
+  const autoSubmitted = (headers["auto-submitted"]?.[0] ?? "").trim().toLowerCase();
+  if (autoSubmitted && autoSubmitted !== "no") {
+    return true;
+  }
+  const precedence = (headers.precedence?.[0] ?? "").trim().toLowerCase();
+  if (
+    precedence === "bulk" ||
+    precedence === "junk" ||
+    precedence === "list" ||
+    precedence === "auto_reply"
+  ) {
+    return true;
+  }
+  if (headers["list-id"]?.length || headers["x-auto-response-suppress"]?.length) {
+    return true;
+  }
+  return false;
 }
 
 function extractDomain(email: string | null | undefined): string {
@@ -684,13 +1115,23 @@ export function scoreSpam(input: SpamScoreInput): SpamScoreResult {
 
   if (spf === "fail") add("spf_fail", 15, "SPF authentication failed");
   else if (spf === "softfail") add("spf_softfail", 8, "SPF softfail");
-  else if (spf === "pass") add("spf_pass", -6, "SPF passed");
+  else if (spf === "pass" && input.auth && hasAlignedSpfPass(input.auth, fromDomain)) {
+    add("spf_pass", -6, "SPF passed");
+  }
 
   if (dkim === "fail") add("dkim_fail", 15, "DKIM signature failed");
-  else if (dkim === "pass") add("dkim_pass", -8, "DKIM passed");
+  else if (dkim === "pass" && input.auth && hasAlignedDkimPass(input.auth, fromDomain)) {
+    add("dkim_pass", -8, "DKIM passed");
+  }
 
   if (dmarc === "fail") add("dmarc_fail", 25, "DMARC policy alignment failed");
-  else if (dmarc === "pass") add("dmarc_pass", -10, "DMARC aligned");
+  else if (
+    dmarc === "pass" &&
+    (input.auth?.dmarcDomain === undefined ||
+      isAuthDomainAligned(input.auth.dmarcDomain, fromDomain))
+  ) {
+    add("dmarc_pass", -10, "DMARC aligned");
+  }
 
   // 2. URL analysis
   const combinedBody = `${input.text}\n${input.html ?? ""}`;

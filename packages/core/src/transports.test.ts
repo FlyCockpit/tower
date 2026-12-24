@@ -131,6 +131,101 @@ describe("@tower/core transports", () => {
       expect(result.outcome).toBe("unknown");
     });
 
+    it("returns unknown (preserving earlier message IDs) when a later recipient is permanently rejected", async () => {
+      let calls = 0;
+      const sendMock = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) return { messageId: "ok-1" };
+        const err = new Error("recipient rejected permanently") as Error & { permanent?: boolean };
+        err.permanent = true;
+        throw err;
+      });
+
+      const result = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: sendMock } },
+      );
+
+      // Earlier recipient already succeeded: a blind resend would duplicate their mail.
+      expect(result.outcome).toBe("unknown");
+      expect(result.providerMessageId).toBe("ok-1");
+      expect(result.errorCode).toBe("binding_rejected");
+      expect(result.errorMessage).toContain("recipient rejected permanently");
+    });
+
+    it("still returns permanent_failed when the first recipient is permanently rejected", async () => {
+      const sendMock = vi.fn(async () => {
+        const err = new Error("recipient rejected permanently") as Error & { permanent?: boolean };
+        err.permanent = true;
+        throw err;
+      });
+
+      const result = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: sendMock } },
+      );
+
+      expect(result.outcome).toBe("permanent_failed");
+      expect(result.providerMessageId).toBeUndefined();
+      expect(result.errorCode).toBe("binding_rejected");
+      expect(sendMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns unknown when an earlier recipient succeeds without a messageId and a later recipient fails", async () => {
+      let permanentCalls = 0;
+      const permanentSendMock = vi.fn(async () => {
+        permanentCalls += 1;
+        if (permanentCalls === 1) return undefined;
+        const err = new Error("second recipient rejected") as Error & { permanent?: boolean };
+        err.permanent = true;
+        throw err;
+      });
+
+      const permanentResult = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: permanentSendMock } },
+      );
+
+      expect(permanentResult.outcome).toBe("unknown");
+      expect(permanentResult.providerMessageId).toBeUndefined();
+      expect(permanentResult.errorCode).toBe("binding_rejected");
+      expect(permanentResult.errorMessage).toContain("second recipient rejected");
+
+      let retryableCalls = 0;
+      const retryableSendMock = vi.fn(async () => {
+        retryableCalls += 1;
+        if (retryableCalls === 1) return {};
+        const err = new Error("second recipient temporary failure") as Error & {
+          retryable?: boolean;
+        };
+        err.retryable = true;
+        throw err;
+      });
+
+      const retryableResult = await sendViaCloudflareEdge(
+        {
+          from: "sender@example.com",
+          to: ["a@example.org", "b@example.org"],
+          rawMime: SAMPLE_RAW_MIME,
+        },
+        { mode: "binding", binding: { send: retryableSendMock } },
+      );
+
+      expect(retryableResult.outcome).toBe("unknown");
+    });
+
     it("enforces fixed HTTPS endpoint, redirect:manual, and classifies 5xx as unknown in API mode", async () => {
       const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         expect(init?.redirect).toBe("manual");
