@@ -13,7 +13,7 @@ COPY src ./src
 
 RUN cargo build --release --locked 2>/dev/null || cargo build --release
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S tower \
