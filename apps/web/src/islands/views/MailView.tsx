@@ -1481,7 +1481,8 @@ export function MailView({
 
   // Remember the message shown while no search is active, so the transition
   // into a search can save exactly that copy (render-time ref write, no effect).
-  if (search.trim().length === 0 && rawActiveMessage) {
+  // Null counts too: a deleted last message must not come back with a search.
+  if (search.trim().length === 0) {
     preSearchMessageRef.current = rawActiveMessage;
   }
 
@@ -2194,7 +2195,8 @@ export function MailView({
             await onUpdateMessage(lastId, patch);
           }
         }
-        if (action !== "purge" && patchByAction[action]) {
+        const movedPatch = patchByAction[action];
+        if (movedPatch && isMoveLikeMailPatch(movedPatch)) {
           invalidateKeptOpenSelection(targetIds);
         }
       } else {
