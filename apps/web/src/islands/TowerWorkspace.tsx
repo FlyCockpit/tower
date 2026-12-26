@@ -3066,11 +3066,17 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                 section === "mail" || section === "chat" || section === "calendar"
                   ? "max-w-[1600px]"
                   : "max-w-7xl",
+                // Chat and Mail bound themselves to the page height at lg so their
+                // internal panes scroll instead of stretching <main> (the only
+                // page scroller). Keep the pb/mobileKeyboardOpen ternary intact.
                 section === "chat" && workspace
                   ? "h-[100cqh] max-h-[100cqh] overflow-hidden pb-2.5 md:pb-3.5"
-                  : mobileKeyboardOpen
-                    ? "pb-2 md:pb-3.5"
-                    : "pb-8 md:pb-3.5",
+                  : section === "mail" && workspace
+                    ? "lg:h-[100cqh] lg:max-h-[100cqh] lg:overflow-hidden" +
+                      (mobileKeyboardOpen ? " pb-2 md:pb-3.5" : " pb-8 md:pb-3.5")
+                    : mobileKeyboardOpen
+                      ? "pb-2 md:pb-3.5"
+                      : "pb-8 md:pb-3.5",
               )}
             >
               {/* Room audio sinks for the WHOLE call, docked or not. Docking
@@ -3372,7 +3378,7 @@ export default function TowerWorkspace({ initialPathname }: TowerWorkspaceProps 
                   </div>
                 )
               ) : section === "mail" ? (
-                <div className="flex min-h-[540px] flex-1 flex-col md:h-[var(--app-page-height)]">
+                <div className="flex min-h-[540px] flex-1 flex-col md:h-[var(--app-page-height)] lg:h-auto lg:min-h-0">
                   {liveMailboxes.length > 1 && (
                     <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 md:hidden">
                       <Mail className="size-4 shrink-0 text-primary" aria-hidden="true" />

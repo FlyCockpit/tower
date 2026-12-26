@@ -100,6 +100,8 @@ export interface MailViewProps {
   onLoadMore?: () => Promise<void> | void;
   pendingSendJobs?: PendingSendJob[];
   onSendJobCancelled?: (jobId: string, draftId?: string) => void;
+  /** SSR/test hook: open the message with this id on first render. */
+  initialSelectedId?: string | null;
 }
 
 type MailMessageWithJob = MailMessageView & {
@@ -621,6 +623,114 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/**
+ * A patch that moves a message off the open folder page (status/folder move or
+ * a snooze), so a kept-open copy of it must be dropped.
+ */
+export function isMoveLikeMailPatch(patch: Record<string, unknown>): boolean {
+  const status = patch.status;
+  const statusMoves = typeof status === "string" && status !== "received" && status !== "sent";
+  const folderMoves =
+    (typeof patch.folderId === "string" && patch.folderId.length > 0) || patch.folderId === null;
+  return statusMoves || folderMoves || "snoozedUntil" in patch;
+}
+
+/**
+ * Stable identity of the folder/mailbox page a message was saved from. A
+ * saved copy may only be restored while the sidebar context still matches
+ * the page it was saved on; any folder or mailbox switch invalidates it
+ * (refreshes land on the old page asynchronously, so the guard must be
+ * captured synchronously at save time).
+ */
+export function mailSelectionContext(mailboxId: string, activeFolder: string): string {
+  return `${mailboxId}:${activeFolder}`;
+}
+
+/** Snapshot of the open message to keep across a search, plus the folder/mailbox page it was saved on. */
+export interface MailMessageSnapshot {
+  message: MailMessageView;
+  /** mailSelectionContext() of the page the message was saved on. */
+  context: string;
+}
+
+/**
+ * Resolve the open message for the current list results.
+ * Order: the fresh list copy of the selected id → the full page copy of it
+ * (while a kept-open snapshot still matches the page, e.g. a search that
+ * hides the message) → the kept snapshot (last resort, keeps reading
+ * position when the message left both lists) → the first result (today's
+ * fallback). `null` keeps today's empty-folder behaviour.
+ */
+export function resolveMailActiveMessage(
+  filtered: readonly MailMessageView[],
+  messages: readonly MailMessageView[],
+  selectedId: string | null,
+  selectionContext: string,
+  keptOpen: MailMessageSnapshot | null,
+): MailMessageView | null {
+  if (selectedId) {
+    const inResults = filtered.find((m) => m.id === selectedId);
+    if (inResults) return inResults;
+  }
+  // The kept-open snapshot only applies while the page it was saved on is
+  // still current, so a folder/mailbox switch never revives it. It carries
+  // the open message even while `selectedId` is null (folder entry and
+  // post-move invalidation auto-show the first result without a user pick).
+  if (keptOpen && keptOpen.context === selectionContext) {
+    const wantedId = selectedId ?? keptOpen.message.id;
+    const inResults = filtered.find((m) => m.id === wantedId);
+    if (inResults) return inResults;
+    const pageCopy = messages.find((m) => m.id === wantedId);
+    if (pageCopy) return pageCopy;
+    return keptOpen.message;
+  }
+  return filtered[0] ?? null;
+}
+
+/**
+ * J/K shortcut target from the current open message. While the open message is
+ * outside the results (idx -1) both keys start at the first result; otherwise
+ * the step is clamped to the ends of the list.
+ */
+export function resolveMailShortcutTarget(
+  filtered: readonly MailMessageView[],
+  activeId: string | null | undefined,
+  direction: "next" | "prev",
+): MailMessageView | null {
+  if (filtered.length === 0) return null;
+  const idx = activeId ? filtered.findIndex((m) => m.id === activeId) : -1;
+  if (idx === -1) return filtered[0];
+  const nextIdx = direction === "next" ? idx + 1 : idx - 1;
+  return filtered[Math.min(filtered.length - 1, Math.max(0, nextIdx))] ?? null;
+}
+
+/**
+ * Snapshot a message as the one to keep open while searching, tagged with
+ * the folder/mailbox page it was saved on. The snapshot is taken only from
+ * explicit events — a user pick, or the moment a search starts — never from
+ * whatever happens to be rendered, so a refresh for another page can never
+ * be saved under the new page's context.
+ */
+export function snapshotForMessage(
+  message: MailMessageView,
+  selectionContext: string,
+): MailMessageSnapshot {
+  return { message, context: selectionContext };
+}
+
+/**
+ * Whether starting a search should save the message currently open so it
+ * stays open while the search narrows the results. Only the empty → non-empty
+ * transition matters: edits while already searching must not re-snapshot
+ * whatever the first result became, and clearing the search needs no save.
+ */
+export function keepsOpenSelectionWhenSearchStarts(
+  previousSearch: string,
+  nextSearch: string,
+): boolean {
+  return previousSearch.trim().length === 0 && nextSearch.trim().length > 0;
+}
+
 function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n\0]+/g, " ").trim();
 }
@@ -886,6 +996,8 @@ export function MailView({
   onLoadMore,
   pendingSendJobs = [],
   onSendJobCancelled,
+  /** SSR/test hook: open the message with this id on first render. */
+  initialSelectedId,
 }: MailViewProps) {
   const resolvedMailboxId = activeMailboxId || messages[0]?.mailboxId || "mb_primary";
   const [search, setSearch] = useState("");
@@ -896,7 +1008,9 @@ export function MailView({
   const [searchLoadingMore, setSearchLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState(false);
 
-  const [selectedId, setSelectedId] = useState<string | null>(messages[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialSelectedId ?? messages[0]?.id ?? null,
+  );
   const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkFolderTarget, setBulkFolderTarget] = useState("");
@@ -985,6 +1099,15 @@ export function MailView({
     >
   >({});
   const [loadingBodyId, setLoadingBodyId] = useState<string | null>(null);
+  // Copy of the open message kept across a search so a search that excludes
+  // it cannot replace it. Written only on a user pick (selectMessage) and at
+  // the moment a search starts; cleared on folder/mailbox switches and
+  // whenever the message is moved or purged.
+  const keptOpenRef = useRef<MailMessageSnapshot | null>(null);
+  const [keptOpen, setKeptOpen] = useState<MailMessageSnapshot | null>(null);
+  // The message shown right before the search text became non-empty, so the
+  // search-start effect can save exactly that copy. Written on every render.
+  const preSearchMessageRef = useRef<MailMessageView | null>(null);
   const fetchedBodyIdsRef = useRef<Set<string>>(new Set());
   const attemptedRemoteImagesRef = useRef<Set<string>>(new Set());
   const attemptedCidImagesRef = useRef<Set<string>>(new Set());
@@ -1010,6 +1133,32 @@ export function MailView({
       return Number.isFinite(ts) && ts > Date.now();
     },
     [snoozedUntilById],
+  );
+
+  const selectionContext = mailSelectionContext(resolvedMailboxId, activeFolder);
+
+  // Context a message belongs to, derived from its own mailbox so a copy of a
+  // message from another page is always tagged with that other page (never
+  // with the page it happened to render on).
+  const contextForMessage = useCallback(
+    (msg: MailMessageView) =>
+      mailSelectionContext(
+        msg.mailboxId || activeMailboxId || messages[0]?.mailboxId || "mb_primary",
+        activeFolder,
+      ),
+    [activeMailboxId, activeFolder, messages],
+  );
+
+  // Single entry point for changing the open message: keeps selectedId and
+  // the kept-open snapshot in sync, tagged with the page the user picked on.
+  const selectMessage = useCallback(
+    (msg: MailMessageView) => {
+      const snapshot = snapshotForMessage(msg, contextForMessage(msg));
+      keptOpenRef.current = snapshot;
+      setKeptOpen(snapshot);
+      setSelectedId(msg.id);
+    },
+    [contextForMessage],
   );
 
   // Ensure Starred and Snoozed pills always appear in the folder rail with live counts
@@ -1306,7 +1455,13 @@ export function MailView({
     isMessageSnoozed,
   ]);
 
-  const rawActiveMessage = filtered.find((m) => m.id === selectedId) ?? filtered[0] ?? null;
+  const rawActiveMessage = resolveMailActiveMessage(
+    filtered,
+    messages,
+    selectedId,
+    selectionContext,
+    keptOpen,
+  );
   const cachedActiveBody = rawActiveMessage ? loadedBodiesById[rawActiveMessage.id] : undefined;
   const activeMessage: MailMessageView | null = rawActiveMessage
     ? {
@@ -1323,6 +1478,46 @@ export function MailView({
             : (cachedActiveBody?.attachments ?? rawActiveMessage.attachments),
       }
     : null;
+
+  // Remember the message shown while no search is active, so the transition
+  // into a search can save exactly that copy (render-time ref write, no effect).
+  if (search.trim().length === 0 && rawActiveMessage) {
+    preSearchMessageRef.current = rawActiveMessage;
+  }
+
+  // The moment a search starts (empty → non-empty), save the message that was
+  // open: searching must not replace it. Further edits keep that snapshot;
+  // the pre-search ref refreshes again once the search is cleared.
+  const previousSearchRef = useRef(search);
+  useEffect(() => {
+    const previous = previousSearchRef.current;
+    previousSearchRef.current = search;
+    if (!keepsOpenSelectionWhenSearchStarts(previous, search)) return;
+    const shown = preSearchMessageRef.current;
+    if (!shown) return;
+    const snapshot = snapshotForMessage(shown, contextForMessage(shown));
+    // Never save a message that is not from the current page: a stale refresh
+    // can still render the previous mailbox/folder, and saving its message
+    // under the new context would resurrect it there.
+    if (snapshot.context !== selectionContext) return;
+    keptOpenRef.current = snapshot;
+    setKeptOpen(snapshot);
+    setSelectedId(shown.id);
+  }, [search, selectionContext, contextForMessage]);
+
+  // Track the folder/mailbox page the current state belongs to. Any switch
+  // (MailView stays mounted) must drop the open selection and its kept copy
+  // so a return to the old page cannot revive a stale reader. `selectedId`
+  // resets to null — never to a message of the page being left.
+  const previousContextRef = useRef(selectionContext);
+  useEffect(() => {
+    const previous = previousContextRef.current;
+    if (previous === selectionContext) return;
+    previousContextRef.current = selectionContext;
+    keptOpenRef.current = null;
+    setKeptOpen(null);
+    setSelectedId(null);
+  }, [selectionContext]);
 
   const activeDraft = useMemo(
     () => drafts.find((d) => d.id === selectedDraftId) ?? drafts[0] ?? null,
@@ -1683,11 +1878,26 @@ export function MailView({
     [onNotify],
   );
 
+  // Move-like patches (archive / trash / spam / folder moves / snooze) must not
+  // leave a stale kept-open copy behind: after the refresh the message is no
+  // longer on the open folder page, so today's "next message" behaviour has
+  // to take over.
+  function invalidateKeptOpenSelection(ids: readonly string[]) {
+    const dropped = new Set(ids);
+    const current = keptOpenRef.current;
+    if (current && dropped.has(current.message.id)) {
+      keptOpenRef.current = null;
+      setKeptOpen(null);
+      setSelectedId(null);
+    }
+  }
+
   const updateMessageFlags = useCallback(
     async (id: string, patch: Record<string, unknown>) => {
       // Labels are not part of the typed oRPC messages.update contract
       if ("labels" in patch || !onRefreshMail) {
         await onUpdateMessage(id, patch);
+        if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection([id]);
         return;
       }
 
@@ -1700,6 +1910,7 @@ export function MailView({
         targetMsg.status !== "received"
       ) {
         await onUpdateMessage(id, patch);
+        if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection([id]);
         return;
       }
 
@@ -1746,12 +1957,14 @@ export function MailView({
 
       if (!supportedByRpc) {
         await onUpdateMessage(id, patch);
+        if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection([id]);
         return;
       }
 
       try {
         await towerRpc.mail.messages.update(rpcInput);
         await onRefreshMail();
+        if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection([id]);
       } catch (err) {
         const errMsg = getOrpcErrorMessage(err, "");
         if (/legal hold/i.test(errMsg)) {
@@ -1760,6 +1973,7 @@ export function MailView({
         }
         // Graceful fallback for delegated non-primary mailboxes
         await onUpdateMessage(id, patch);
+        if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection([id]);
       }
     },
     [messages, onRefreshMail, onUpdateMessage, showLegalHoldAlert],
@@ -1808,10 +2022,9 @@ export function MailView({
         }
         if (filtered.length === 0) return;
         e.preventDefault();
-        const idx = filtered.findIndex((m) => m.id === activeMessage?.id);
-        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
+        const next = resolveMailShortcutTarget(filtered, activeMessage?.id, "next");
         if (next) {
-          setSelectedId(next.id);
+          selectMessage(next);
           if (!next.read) void updateMessageFlags(next.id, { read: true });
         }
         return;
@@ -1828,10 +2041,9 @@ export function MailView({
         }
         if (filtered.length === 0) return;
         e.preventDefault();
-        const idx = filtered.findIndex((m) => m.id === activeMessage?.id);
-        const prev = filtered[Math.max(0, idx - 1)];
+        const prev = resolveMailShortcutTarget(filtered, activeMessage?.id, "prev");
         if (prev) {
-          setSelectedId(prev.id);
+          selectMessage(prev);
           if (!prev.read) void updateMessageFlags(prev.id, { read: true });
         }
       }
@@ -1845,6 +2057,7 @@ export function MailView({
     drafts,
     activeDraft,
     isDraftsView,
+    selectMessage,
     updateMessageFlags,
     keyboardShortcutsEnabled,
   ]);
@@ -1971,6 +2184,7 @@ export function MailView({
 
       if (bulkSucceeded) {
         setLegalHoldWarning(null);
+        if (action === "purge") invalidateKeptOpenSelection(targetIds);
         if (onRefreshMail) {
           await onRefreshMail();
         } else {
@@ -1980,12 +2194,16 @@ export function MailView({
             await onUpdateMessage(lastId, patch);
           }
         }
+        if (action !== "purge" && patchByAction[action]) {
+          invalidateKeptOpenSelection(targetIds);
+        }
       } else {
         const patch = patchByAction[action];
         if (patch) {
           for (const id of targetIds) {
             await onUpdateMessage(id, patch);
           }
+          if (isMoveLikeMailPatch(patch)) invalidateKeptOpenSelection(targetIds);
         } else {
           const errMsg = bulkFailedMessage ?? "Could not permanently purge selected messages.";
           showBriefNotice(errMsg);
@@ -2028,6 +2246,7 @@ export function MailView({
       }
       if (res.ok) {
         setLegalHoldWarning(null);
+        invalidateKeptOpenSelection([msg.id]);
         if (onRefreshMail) await onRefreshMail();
         showBriefNotice("Message permanently purged");
         onNotify?.("Message permanently purged", "warning");
@@ -3262,8 +3481,9 @@ export function MailView({
                     </button>
                     <button
                       type="button"
+                      aria-label={`Open message: ${msg.subject}`}
                       onClick={() => {
-                        setSelectedId(msg.id);
+                        selectMessage(msg);
                         setMobileShowReader(true);
                         setSpamPanelOpen(false);
                         setLabelPopoverOpen(false);
