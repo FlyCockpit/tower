@@ -165,6 +165,7 @@
   html {
     @apply font-sans;
     font-size: clamp(100%, calc(100% + (max(100vw, 100vh) - 1920px) / 240), 150%);
+    /* biome-ignore lint/complexity/noImportantStyles: single-scroller shell contract requires the document background to win over layered utilities */
     background-color: var(--background) !important;
     height: 100%;
     overscroll-behavior: none;
@@ -232,8 +233,11 @@
   *,
   *::before,
   *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must win over component animation/transition durations */
     animation-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must win over component animation iteration counts */
     animation-iteration-count: 1 !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must win over component transition durations */
     transition-duration: 0.01ms !important;
   }
 }

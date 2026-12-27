@@ -5399,8 +5399,7 @@ export default {
         const recipientNormalized = recipientTrimmed.trim().toLowerCase();
         const fromDomainForDmarc = fromAddress.includes("@") ? fromAddress.split("@")[1] : "";
         if (
-          !configuredDomain ||
-          configuredDomain.status !== "active" ||
+          configuredDomain?.status !== "active" ||
           !ruaAddresses.has(recipientNormalized) ||
           !hasAlignedSpfOrDkimPass(auth, fromDomainForDmarc)
         ) {

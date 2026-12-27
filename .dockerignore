@@ -1,0 +1,19 @@
+# Keep the optional Rust gateway image builds (repo-root context) lean and
+# reproducible. Only packages/gateways/rust/** is COPY-ed by
+# packages/gateways/rust/Dockerfile.
+.git
+**/node_modules
+**/.turbo
+**/dist
+**/.astro
+**/.wrangler
+**/target
+apps
+packages/api
+packages/config
+packages/contracts
+packages/core
+packages/db
+packages/ui
+scripts
+custom
